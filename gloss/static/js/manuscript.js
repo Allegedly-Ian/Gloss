@@ -34,7 +34,20 @@ let msCallbacks = {
   onCompanionModeChanged: () => {},
 };
 
-let lastReadingSelection = { readingId: null, text: "", locator: "" };
+let lastReadingSelection = { paperId: null, readingId: null, text: "", locator: "" };
+let lastCompanionPaperId = null;
+
+function clearLastReadingSelection() {
+  lastReadingSelection = { paperId: null, readingId: null, text: "", locator: "" };
+}
+
+function syncSelectionPaperScope(paper) {
+  const nextPaperId = paper ? Number(paper.id) : null;
+  if (nextPaperId !== lastCompanionPaperId) {
+    clearLastReadingSelection();
+    lastCompanionPaperId = nextPaperId;
+  }
+}
 
 export function configureManuscriptCallbacks(cbs) {
   msCallbacks = { ...msCallbacks, ...cbs };
@@ -48,6 +61,19 @@ function resolveDisplayActivePart(paper) {
   }
   const ordered = getOrderedPartRefs(paper);
   return ordered.length > 0 ? ordered[0] : null;
+}
+
+function resolveManuscriptActivePartId(paper, explicitPartId = state.focusedPartId) {
+  if (!paper) return null;
+  if (explicitPartId !== null && explicitPartId !== undefined) {
+    const found = findPartInPaper(paper, Number(explicitPartId));
+    if (found) return Number(found.part.id);
+  }
+  if (state.viewMode === "split") {
+    const fallback = resolveDisplayActivePart(paper);
+    return fallback ? Number(fallback.part.id) : null;
+  }
+  return null;
 }
 
 function describeReadingScope(paper, scopeType, scopeId) {
@@ -99,6 +125,8 @@ export function syncManuscriptActivePart(
   const root = document.getElementById("manuscript-preview-root");
   if (!pane || !root) return false;
 
+  const effectivePartId = resolveManuscriptActivePartId(state.currentPaper, partId);
+
   if (
     state.viewMode === "split" &&
     state.companionMode === "manuscript" &&
@@ -108,24 +136,24 @@ export function syncManuscriptActivePart(
     const existingAnchor = root.querySelector(".is-active-empty-anchor");
     const staleAnchor =
       existingAnchor &&
-      (partId == null || Number(existingAnchor.dataset.msPartId) !== Number(partId));
+      (effectivePartId == null || Number(existingAnchor.dataset.msPartId) !== effectivePartId);
     const missingTarget =
-      partId != null &&
-      !root.querySelector(`[data-ms-part-id="${Number(partId)}"]`) &&
-      Boolean(findPartInPaper(state.currentPaper, partId));
+      effectivePartId != null &&
+      !root.querySelector(`[data-ms-part-id="${effectivePartId}"]`) &&
+      Boolean(findPartInPaper(state.currentPaper, effectivePartId));
     if (staleAnchor || missingTarget) {
-      renderManuscriptPreview({ syncScroll: false });
+      renderManuscriptPreview({ syncScroll: false, activePartId: effectivePartId });
     }
   }
 
   root.querySelectorAll(".is-active-part").forEach((node) => {
-    if (partId == null || Number(node.dataset.msPartId) !== Number(partId)) {
+    if (effectivePartId == null || Number(node.dataset.msPartId) !== effectivePartId) {
       node.classList.remove("is-active-part");
     }
   });
 
-  if (partId === null || partId === undefined) return false;
-  const target = root.querySelector(`[data-ms-part-id="${Number(partId)}"]`);
+  if (effectivePartId === null || effectivePartId === undefined) return false;
+  const target = root.querySelector(`[data-ms-part-id="${effectivePartId}"]`);
   if (!target) return false;
   target.classList.add("is-active-part");
 
@@ -330,11 +358,12 @@ function createFootnoteCollector(paper) {
   return { entries, collectForPart, collectForScope, renderMarkers };
 }
 
-export function renderManuscriptPreview({ syncScroll = false } = {}) {
+export function renderManuscriptPreview({ syncScroll = false, activePartId: overridePartId } = {}) {
   const root = document.getElementById("manuscript-preview-root");
   if (!root) return;
 
   const paper = state.currentPaper;
+  syncSelectionPaperScope(paper);
   if (!paper) {
     root.innerHTML = `<p style="color: var(--ink-muted); text-align: center;">No paper loaded.</p>`;
     updateCompanionActivePartBadge();
@@ -344,7 +373,10 @@ export function renderManuscriptPreview({ syncScroll = false } = {}) {
   const includePlaceholders = state.includePlaceholders;
   const annotated = state.exportMode === "annotated";
   const footnotes = state.includeFootnotes ? createFootnoteCollector(paper) : null;
-  const activePartId = state.focusedPartId != null ? Number(state.focusedPartId) : null;
+  const activePartId = resolveManuscriptActivePartId(
+    paper,
+    overridePartId !== undefined ? overridePartId : state.focusedPartId
+  );
   const html = [];
 
   html.push(`<h1 class="ms-title">${escapeHtml(paper.title || "Untitled Paper")}</h1>`);
@@ -611,7 +643,7 @@ export function renderManuscriptPreview({ syncScroll = false } = {}) {
   root.innerHTML = html.join("");
   updateCompanionActivePartBadge();
   if (syncScroll) {
-    syncManuscriptActivePart(state.focusedPartId, { scroll: true });
+    syncManuscriptActivePart(activePartId, { scroll: true });
   }
 }
 
@@ -620,7 +652,9 @@ export function renderPinnedReadingPane() {
   if (!root) return;
 
   const paper = state.currentPaper;
+  syncSelectionPaperScope(paper);
   if (!paper) {
+    clearLastReadingSelection();
     root.innerHTML = `<div class="pinned-empty-state">No paper loaded.</div>`;
     return;
   }
@@ -631,6 +665,7 @@ export function renderPinnedReadingPane() {
   const activeCode = activeRef ? activeRef.code : "";
 
   if (!pinned || readings.length === 0) {
+    clearLastReadingSelection();
     root.innerHTML = `
       <div class="pinned-reading-empty-card">
         <h3 class="pinned-empty-title">No Attached Readings Yet</h3>
@@ -643,6 +678,14 @@ export function renderPinnedReadingPane() {
       </div>
     `;
     return;
+  }
+
+  if (
+    !String(pinned.content_text || "").trim() ||
+    (lastReadingSelection.readingId !== null &&
+      Number(lastReadingSelection.readingId) !== Number(pinned.id))
+  ) {
+    clearLastReadingSelection();
   }
 
   const optionsHtml = readings
@@ -700,6 +743,7 @@ export function renderPinnedReadingPane() {
 }
 
 export function renderCompanionPane({ syncScroll = false } = {}) {
+  syncSelectionPaperScope(state.currentPaper);
   syncCompanionModeUi();
   renderManuscriptPreview({
     syncScroll: syncScroll && state.companionMode === "manuscript",
@@ -709,33 +753,39 @@ export function renderCompanionPane({ syncScroll = false } = {}) {
   }
 }
 
+function findPassageLocatorForNode(node) {
+  if (!node) return "";
+  const el = node.nodeType === 1 ? node : node.parentElement;
+  const card = el?.closest?.("[data-passage-locator]");
+  return card?.dataset?.passageLocator ? card.dataset.passageLocator.trim() : "";
+}
+
 function captureCurrentReadingSelection(pinnedRoot, pinnedReading) {
   if (!pinnedRoot || !pinnedReading || typeof window === "undefined") return null;
+  const passagesList = pinnedRoot.querySelector("#pinned-passages-list");
+  if (!passagesList) return null;
   const sel = window.getSelection?.();
   if (!sel || sel.isCollapsed) return null;
-  const raw = String(sel.toString() || "").replace(/\s+/g, " ").trim();
-  if (!raw) return null;
   const anchorNode = sel.anchorNode;
   const focusNode = sel.focusNode;
-  const inside =
-    (anchorNode && pinnedRoot.contains(anchorNode)) ||
-    (focusNode && pinnedRoot.contains(focusNode));
-  if (!inside) return null;
+  if (!anchorNode || !focusNode) return null;
+  if (!passagesList.contains(anchorNode) || !passagesList.contains(focusNode)) {
+    return null;
+  }
+  const raw = String(sel.toString() || "").replace(/\s+/g, " ").trim();
+  if (!raw) return null;
 
-  let locator = "";
-  const candidateEl =
-    anchorNode && anchorNode.nodeType === 1 ? anchorNode : anchorNode?.parentElement;
-  const card = candidateEl?.closest?.("[data-passage-locator]");
-  if (card && card.dataset.passageLocator) {
-    locator = card.dataset.passageLocator;
-  } else {
+  let locator =
+    findPassageLocatorForNode(anchorNode) || findPassageLocatorForNode(focusNode);
+  if (!locator) {
     const passages = parseReadingPassages(
       pinnedReading.content_text || "",
       pinnedReading.locator || ""
     );
     locator = findSelectionLocator(raw, passages, pinnedReading.locator || "");
   }
-  return { readingId: pinnedReading.id, text: raw, locator };
+  const paperId = state.currentPaper ? Number(state.currentPaper.id) : null;
+  return { paperId, readingId: pinnedReading.id, text: raw, locator };
 }
 
 export function attachManuscriptEvents() {
@@ -766,7 +816,10 @@ export function attachManuscriptEvents() {
   if (pinnedRoot) {
     const recordSel = () => {
       const pinned = syncPinnedReading(state.currentPaper);
-      if (!pinned) return;
+      if (!pinned || !String(pinned.content_text || "").trim()) {
+        clearLastReadingSelection();
+        return;
+      }
       const captured = captureCurrentReadingSelection(pinnedRoot, pinned);
       if (captured) {
         lastReadingSelection = captured;
@@ -793,7 +846,7 @@ export function attachManuscriptEvents() {
     pinnedRoot.addEventListener("change", (ev) => {
       if (ev.target.id === "pinned-reading-select") {
         setPinnedReadingId(Number(ev.target.value));
-        lastReadingSelection = { readingId: null, text: "", locator: "" };
+        clearLastReadingSelection();
         renderPinnedReadingPane();
       }
     });
@@ -810,6 +863,7 @@ export function attachManuscriptEvents() {
 
       const pinned = syncPinnedReading(state.currentPaper);
       if (!pinned) {
+        clearLastReadingSelection();
         showToast("Attach and pin a reading extract first.", "info");
         return;
       }
@@ -833,9 +887,12 @@ export function attachManuscriptEvents() {
 
       if (action === "insert-selected-quote") {
         const live = captureCurrentReadingSelection(pinnedRoot, pinned);
+        const curPaperId = state.currentPaper ? Number(state.currentPaper.id) : null;
         const chosen =
           live ||
-          (lastReadingSelection.readingId === pinned.id && lastReadingSelection.text
+          (lastReadingSelection.paperId === curPaperId &&
+          lastReadingSelection.readingId === pinned.id &&
+          lastReadingSelection.text
             ? lastReadingSelection
             : null);
         if (!chosen || !chosen.text) {
@@ -845,7 +902,7 @@ export function attachManuscriptEvents() {
           );
           return;
         }
-        lastReadingSelection = { readingId: null, text: "", locator: "" };
+        clearLastReadingSelection();
         msCallbacks.onInsertQuote(chosen.text, {
           source: pinned.doc_title || pinned.doc_id || "",
           docTitle: pinned.doc_title || "",

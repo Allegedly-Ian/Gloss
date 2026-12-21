@@ -2522,7 +2522,11 @@ export function insertQuoteIntoActivePart(
     draftEl.value = next.text;
   }
   partDraftSelection.set(partId, { start: next.selectionStart, end: next.selectionEnd });
-  state.focusedPartId = partId;
+  if (state.focusedPartId !== partId) {
+    setFocusedPart(partId, { updateFocusDom: false });
+  } else {
+    state.focusedPartId = partId;
+  }
   recomputePaperTallies();
   updateParagraphRollupInState(found.paragraph.id);
   patchPartSubviews(partId);
@@ -3036,6 +3040,9 @@ export function attachEditorEvents() {
       const ownerPaper = paper;
       const found = findPartInPaper(ownerPaper, partId);
       if (!found) return;
+      if (state.focusedPartId !== partId) {
+        setFocusedPart(partId, { updateFocusDom: false });
+      }
       const val = target.value;
       if (typeof target.selectionStart === "number") {
         partDraftSelection.set(partId, {
@@ -3241,6 +3248,7 @@ export function attachEditorEvents() {
               `[data-field="part-draft"][data-part-id="${partId}"]`
             );
             if (draftEl) draftEl.value = res.part.draft_text || "";
+            partDraftSelection.delete(partId);
             if (res.paragraph_rollup) {
               updateParagraphRollupInState(res.part.paragraph_id, res.paragraph_rollup);
             }
@@ -3268,6 +3276,7 @@ export function attachEditorEvents() {
               `[data-field="part-draft"][data-part-id="${partId}"]`
             );
             if (draftEl) draftEl.value = res.part.draft_text || "";
+            partDraftSelection.delete(partId);
             if (res.paragraph_rollup) {
               updateParagraphRollupInState(res.part.paragraph_id, res.paragraph_rollup);
             }

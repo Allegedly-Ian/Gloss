@@ -333,7 +333,7 @@ export function computeParagraphJobRollup(parts) {
     if (satisfied_parts === total_parts) {
       status = "satisfied";
       summary = `All ${total_parts} parts satisfy their jobs.`;
-    } else if (drafted_parts === 0 && satisfied_parts === 0 && partial_parts === 0) {
+    } else if (drafted_parts === 0) {
       status = "not_started";
       summary = `0/${total_parts} parts drafted.`;
     } else {

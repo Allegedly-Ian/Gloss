@@ -9,22 +9,29 @@
 import { escapeHtml } from "./state.js";
 
 const PAGE_BANNER_RE =
-  /^-{2,}\s*page\s+(\d+)(?:\s*\(\s*printed(?:\s+pp?\.?|\s+pages?)?\s*[:#]?\s*([^)]+?)\s*\))?\s*-{2,}$/i;
+  /^-{2,}\s*page\s+(\d+)(?:\s*\(\s*printed(?:\s+pages?\b|\s+pp?(?:\.(?!\w)|(?=\s|\d|[:#])))?\s*[:#]?\s*([^)]+?)\s*\))?\s*-{2,}$/i;
 const PAGE_BANNER_INLINE_RE =
-  /-{2,}\s*page\s+(\d+)(?:\s*\(\s*printed(?:\s+pp?\.?|\s+pages?)?\s*[:#]?\s*([^)]+?)\s*\))?\s*-{2,}/i;
+  /-{2,}\s*page\s+(\d+)(?:\s*\(\s*printed(?:\s+pages?\b|\s+pp?(?:\.(?!\w)|(?=\s|\d|[:#])))?\s*[:#]?\s*([^)]+?)\s*\))?\s*-{2,}/i;
 const BRACKET_PAGE_PREFIX_RE =
-  /^\[\s*(?:printed\s+)?(pp?\.?\s*(?:\d+(?:\s*[-\u2013\u2014]\s*\d+)?|[ivxlcdm]+(?:\s*[-\u2013\u2014]\s*[ivxlcdm]+)?))\s*\]\s*/i;
+  /^\[\s*(?:printed\s+)?((?:pages?\s+|pp?\.?\s*)\d+(?:\s*[-\u2013\u2014]\s*\d+)?|(?:pages?\s+|pp?(?:\.\s*|\s+))[ivxlcdm]+(?:\s*[-\u2013\u2014]\s*[ivxlcdm]+)?)\s*\]\s*/i;
 const BRACKET_PAGE_INLINE_RE =
-  /\[\s*(?:printed\s+)?(pp?\.?\s*(?:\d+(?:\s*[-\u2013\u2014]\s*\d+)?|[ivxlcdm]+(?:\s*[-\u2013\u2014]\s*[ivxlcdm]+)?))\s*\]/i;
+  /\[\s*(?:printed\s+)?((?:pages?\s+|pp?\.?\s*)\d+(?:\s*[-\u2013\u2014]\s*\d+)?|(?:pages?\s+|pp?(?:\.\s*|\s+))[ivxlcdm]+(?:\s*[-\u2013\u2014]\s*[ivxlcdm]+)?)\s*\]/i;
 const PRINTED_INLINE_RE =
-  /\bprinted(?:\s+pp?\.?|\s+pages?)?\s*[:#]?\s*(\d+(?:\s*[-\u2013\u2014]\s*\d+)?)\b/i;
+  /\bprinted(?:\s+pages?\b|\s+pp?(?:\.(?!\w)|(?=\s|\d|[:#])))?\s*[:#]?\s*(\d+(?:\s*[-\u2013\u2014]\s*\d+)?)\b/i;
 const NUMBERED_SEARCH_HIT_RE =
-  /^\d+\.\s+[^:\n]+?\(\s*((?:printed\s+(?:pp?\.?\s*)?|pp?\.?\s*)\d+(?:\s*[-\u2013\u2014]\s*\d+)?)\s*\)\s*:\s*/i;
+  /^\d+\.\s+[^:\n]+?\(\s*((?:printed\s+(?:pages?\s+|pp?\.?\s*)?|pages?\s+|pp?\.?\s*)\d+(?:\s*[-\u2013\u2014]\s*\d+)?)\s*\)\s*:\s*/i;
 
 const STRICT_ROMAN_RE =
   /^(?=.)m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$/i;
 const TRAILING_QUOTE_ABBREV_RE =
   /\b(?:et\s+al|etc|ibid|e\.g|i\.e|cf|vs|pp|p|vol|no|ch|sec|fig|ed|trans|st|dr|mr|ms|prof)\.$/i;
+
+function isStrictRomanRange(raw) {
+  const m = String(raw ?? "").match(/^([ivxlcdm]+)(?:\s*[-\u2013\u2014]\s*([ivxlcdm]+))?$/i);
+  return Boolean(
+    m && STRICT_ROMAN_RE.test(m[1]) && (!m[2] || STRICT_ROMAN_RE.test(m[2]))
+  );
+}
 
 /**
  * Normalize a raw page or locator token into canonical scholarly page notation
@@ -36,13 +43,16 @@ export function formatPageLocator(raw, { allowBareRoman = false } = {}) {
     .replace(/\s+/g, " ");
   if (!clean) return "";
 
-  const hadPrintedPrefix = /^printed\s+/i.test(clean);
+  const hadPrintedPrefix = /^printed(?:\s*[:#]\s*|\s+)/i.test(clean);
   if (hadPrintedPrefix) {
-    const rest = clean.replace(/^printed\s+/i, "").trim();
+    const rest = clean.replace(/^printed(?:\s*[:#]\s*|\s+)/i, "").trim();
+    const romanPrefixed = rest.match(
+      /^(?:pages?\s+|pp?(?:\.\s*|\s+))([ivxlcdm]+(?:\s*[-\u2013\u2014]\s*[ivxlcdm]+)?)$/i
+    );
     if (
-      /^(?:pp?\.?|pages?)?\s*\d/i.test(rest) ||
-      /^(?:pp?\.?|pages?)\s*[ivxlcdm]+(?:\s*[-\u2013\u2014]\s*[ivxlcdm]+)?$/i.test(rest) ||
-      STRICT_ROMAN_RE.test(rest)
+      /^(?:pages?\s+|pp?\.?\s*)?\d+(?:\s*[-\u2013\u2014]\s*\d+)?$/i.test(rest) ||
+      (romanPrefixed && isStrictRomanRange(romanPrefixed[1])) ||
+      isStrictRomanRange(rest)
     ) {
       clean = rest;
     }
@@ -63,9 +73,22 @@ export function formatPageLocator(raw, { allowBareRoman = false } = {}) {
     return `p. ${bareSingle[1]}`;
   }
 
-  // Bare strict roman numeral when explicitly marked as a printed page: "xii" -> "p. xii"
-  if ((allowBareRoman || hadPrintedPrefix) && STRICT_ROMAN_RE.test(clean)) {
-    return `p. ${clean.toLowerCase()}`;
+  // Bare strict roman numeral or range when explicitly marked as a printed page:
+  // "xii" -> "p. xii", "xii-xiv" -> "pp. xii-xiv"
+  if (allowBareRoman || hadPrintedPrefix) {
+    const bareRoman = clean.match(/^([ivxlcdm]+)(?:\s*[-\u2013\u2014]\s*([ivxlcdm]+))?$/i);
+    if (
+      bareRoman &&
+      STRICT_ROMAN_RE.test(bareRoman[1]) &&
+      (!bareRoman[2] || STRICT_ROMAN_RE.test(bareRoman[2]))
+    ) {
+      const start = bareRoman[1].toLowerCase();
+      const end = bareRoman[2] ? bareRoman[2].toLowerCase() : "";
+      if (end && end !== start) {
+        return `pp. ${start}-${end}`;
+      }
+      return `p. ${start}`;
+    }
   }
 
   // Bare integer range: "518-524" -> "pp. 518-524" (or "p. 518" if start === end)
@@ -84,16 +107,21 @@ export function formatPageLocator(raw, { allowBareRoman = false } = {}) {
     return `p. ${prefixed[1]}`;
   }
 
-  const prefixedRoman = clean.match(/^pp?\.?\s*([ivxlcdm]+)(?:\s*[-\u2013\u2014]\s*([ivxlcdm]+))?$/i);
+  // Explicit page/pages or p./pp. (dot or whitespace required before roman letters so "pi"/"pm" stay untouched)
+  const prefixedRoman = clean.match(
+    /^(?:pages?\s+|pp?(?:\.\s*|\s+))([ivxlcdm]+)(?:\s*[-\u2013\u2014]\s*([ivxlcdm]+))?$/i
+  );
   if (
     prefixedRoman &&
     STRICT_ROMAN_RE.test(prefixedRoman[1]) &&
     (!prefixedRoman[2] || STRICT_ROMAN_RE.test(prefixedRoman[2]))
   ) {
-    if (prefixedRoman[2] && prefixedRoman[2].toLowerCase() !== prefixedRoman[1].toLowerCase()) {
-      return `pp. ${prefixedRoman[1].toLowerCase()}-${prefixedRoman[2].toLowerCase()}`;
+    const start = prefixedRoman[1].toLowerCase();
+    const end = prefixedRoman[2] ? prefixedRoman[2].toLowerCase() : "";
+    if (end && end !== start) {
+      return `pp. ${start}-${end}`;
     }
-    return `p. ${prefixedRoman[1].toLowerCase()}`;
+    return `p. ${start}`;
   }
 
   return clean;
@@ -141,9 +169,9 @@ export function extractPrintedPageLocator(text, fallbackLocator = "") {
 function normalizePageNum(raw) {
   return String(raw ?? "")
     .trim()
-    .replace(/^printed\s+/i, "")
-    .replace(/^pp?\.?\s*/i, "")
+    .replace(/^printed(?:\s*[:#]\s*|\s+)/i, "")
     .replace(/^pages?\s+/i, "")
+    .replace(/^pp?(?:\.\s*|\s+|(?=[\d]))/i, "")
     .replace(/\s*[-\u2013\u2014]\s*/g, "-")
     .trim();
 }
