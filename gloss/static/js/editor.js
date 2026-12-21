@@ -2059,12 +2059,16 @@ export function renderOutlineEditor() {
   if (!paper) {
     state.focusMode = false;
     state.focusedPartId = null;
+    state.openMovePartId = null;
     root.innerHTML = `<div class="paper-header-card"><p>Create or import a paper to begin.</p></div>`;
     renderStatusStrip();
     renderNavigatorRail();
     renderCompanionPane({ syncScroll: false });
     applyFocusModeDom();
     return;
+  }
+  if (state.openMovePartId !== null && !findPartInPaper(paper, state.openMovePartId)) {
+    state.openMovePartId = null;
   }
 
   const html = [];
@@ -3191,9 +3195,9 @@ export function attachEditorEvents() {
             paragraph_id: targetParagraphId,
             position: targetPosition,
           });
-          state.openMovePartId = null;
-          state.focusedPartId = partId;
           if (state.currentPaper?.id === paperId) {
+            state.openMovePartId = null;
+            state.focusedPartId = partId;
             await callbacks.onReloadPaper(paperId);
             focusPartById(partId, { focusDraft: false, scroll: true });
             const movedFound = findPartInPaper(state.currentPaper, partId);
