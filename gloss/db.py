@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
+import threading
+import time
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -393,6 +395,23 @@ def _compute_split_draft(
     return left, right
 
 
+_DB_INIT_REGISTRY_LOCK = threading.Lock()
+_DB_INIT_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_db_init_lock(db_path: Path) -> Any:
+    raw = str(db_path)
+    if raw == ":memory:":
+        return nullcontext()
+    key = str(db_path.resolve())
+    with _DB_INIT_REGISTRY_LOCK:
+        lock = _DB_INIT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DB_INIT_LOCKS[key] = lock
+        return lock
+
+
 class Database:
     """Thread-safe SQLite access layer using short-lived connections and `BEGIN IMMEDIATE` writes."""
 
@@ -427,27 +446,38 @@ class Database:
                 pass
 
     def _initialize(self) -> None:
-        if str(self.db_path) != ":memory:":
-            if self.db_path.exists():
-                self._chmod_db_files(include_sidecars=True)
-            else:
+        with _get_db_init_lock(self.db_path):
+            if str(self.db_path) != ":memory:":
+                if self.db_path.exists():
+                    self._chmod_db_files(include_sidecars=True)
+                else:
+                    try:
+                        fd = os.open(str(self.db_path), os.O_RDWR | os.O_CREAT, 0o600)
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    self._chmod_db_files(include_sidecars=True)
+
+            max_attempts = 20
+            for attempt in range(max_attempts):
+                conn = self._open_connection()
                 try:
-                    fd = os.open(str(self.db_path), os.O_RDWR | os.O_CREAT, 0o600)
-                    os.close(fd)
-                except OSError:
-                    pass
-                self._chmod_db_files(include_sidecars=True)
-        conn = self._open_connection()
-        try:
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
-            conn.executescript(SCHEMA_SQL)
-            conn.execute("PRAGMA foreign_keys = ON;")
-            self._run_migrations(conn)
+                    conn.execute("PRAGMA journal_mode = WAL;")
+                    conn.execute("PRAGMA synchronous = NORMAL;")
+                    conn.executescript(SCHEMA_SQL)
+                    conn.execute("PRAGMA foreign_keys = ON;")
+                    self._run_migrations(conn)
+                    self._chmod_db_files(include_sidecars=True)
+                    break
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if attempt + 1 < max_attempts and ("locked" in msg or "busy" in msg):
+                        time.sleep(min(0.01 * (1.5**attempt), 0.25))
+                        continue
+                    raise
+                finally:
+                    conn.close()
             self._chmod_db_files(include_sidecars=True)
-        finally:
-            conn.close()
-        self._chmod_db_files(include_sidecars=True)
 
     @staticmethod
     def _ensure_column_conn(
@@ -502,6 +532,15 @@ class Database:
                 conn.execute(
                     "UPDATE parts SET quote_verified_at = quote_checked_at "
                     "WHERE quote_verified_at IS NULL AND quote_checked_at IS NOT NULL;"
+                )
+                conn.execute(
+                    "UPDATE parts "
+                    "SET quote_verified_at = accuracy_checked_at, "
+                    "    quote_checked_at = accuracy_checked_at "
+                    "WHERE quote_verified_at IS NULL "
+                    "  AND quote_checked_at IS NULL "
+                    "  AND accuracy_checked_at IS NOT NULL "
+                    "  AND TRIM(COALESCE(quote_verifications, '')) NOT IN ('', '[]');"
                 )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
             conn.execute("COMMIT;")

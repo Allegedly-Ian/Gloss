@@ -1773,6 +1773,158 @@ class LLMAndCoachingTests(unittest.TestCase):
             self.assertEqual(ev_payload["part_id"], part_id)
             self.assertNotIn("sk-midstream-del-secret", json.dumps(ev_payload))
 
+    def test_adversarial_sse_preamble_braces_and_cascade_or_presave_part_deletion(self) -> None:
+        mode = {"phase": "preamble_stream"}
+        chunk1_sent = threading.Event()
+        release_chunk2 = threading.Event()
+
+        def responder(provider: str, model: str, headers: dict[str, str], body: dict[str, Any]) -> Any:
+            if mode["phase"] == "preamble_stream":
+                # Emit mathematical `{M, g}` AND incidental JSON `{"M": "manifold"}` preamble across chunks
+                s1 = 'For Lorentzian model {M, g} and mapping {"M": "manifold"}:\n```json\n{"job_state": "partial", '
+                s2 = '"fulfilled": ["Defined {M, g}."], "what_else_to_write": ["State Leibniz Equivalence."], '
+                s3 = '"sentence_note": "1 of 3 target sentences."}\n```'
+                if provider == "gemini":
+                    return {
+                        "sse_chunks": [
+                            f'data: {json.dumps({"candidates": [{"content": {"parts": [{"text": s1}]}}]})}\n\n',
+                            f'data: {json.dumps({"candidates": [{"content": {"parts": [{"text": s2}]}}]})}\n\n',
+                            f'data: {json.dumps({"candidates": [{"content": {"parts": [{"text": s3}]}}]})}\n\n',
+                        ]
+                    }
+                if provider == "anthropic":
+                    return {
+                        "sse_chunks": [
+                            f'event: content_block_delta\ndata: {json.dumps({"type": "content_block_delta", "delta": {"type": "text_delta", "text": s1}})}\n\n',
+                            f'event: content_block_delta\ndata: {json.dumps({"type": "content_block_delta", "delta": {"type": "text_delta", "text": s2}})}\n\n',
+                            f'event: content_block_delta\ndata: {json.dumps({"type": "content_block_delta", "delta": {"type": "text_delta", "text": s3}})}\n\n',
+                            'event: message_stop\ndata: {"type": "message_stop"}\n\n',
+                        ]
+                    }
+                return {
+                    "sse_chunks": [
+                        f'data: {json.dumps({"choices": [{"delta": {"content": s1}}]})}\n\n',
+                        f'data: {json.dumps({"choices": [{"delta": {"content": s2}}]})}\n\n',
+                        f'data: {json.dumps({"choices": [{"delta": {"content": s3}}]})}\n\n',
+                        "data: [DONE]\n\n",
+                    ]
+                }
+
+            def gated() -> Any:
+                p1 = '{"job_state": "partial", "fulfilled": ["Opened."], '
+                p2 = '"what_else_to_write": ["Conclude."], "sentence_note": "1 of 3."}'
+                yield f'data: {json.dumps({"choices": [{"delta": {"content": p1}}]})}\n\n'
+                chunk1_sent.set()
+                release_chunk2.wait(timeout=5.0)
+                yield f'data: {json.dumps({"choices": [{"delta": {"content": p2}}]})}\n\n'
+                yield "data: [DONE]\n\n"
+
+            return {"sse_chunks": gated()}
+
+        with (
+            MockLLMServer(responder=responder) as llm_srv,
+            RunningGlossServer(enable_scheduler=False, seed_if_empty=True) as srv,
+        ):
+            _, papers = srv.request_json("GET", "/api/papers")
+            paper_id = papers["papers"][0]["id"]
+            _, paper = srv.request_json("GET", f"/api/papers/{paper_id}")
+            sec0_id = paper["sections"][0]["id"]
+            part_id = paper["sections"][0]["paragraphs"][0]["parts"][0]["id"]
+
+            # 1. End-to-end SSE streaming with `{M, g}` and `{"M": "manifold"}` preamble across all 3 providers
+            for seq_num, (prov, mod) in enumerate(
+                [
+                    ("gemini", "gemini-2.5-flash"),
+                    ("anthropic", "claude-3-5-haiku-latest"),
+                    ("openai", "gpt-4.1-mini"),
+                ],
+                start=1,
+            ):
+                srv.request_json(
+                    "PUT",
+                    "/api/settings",
+                    {
+                        "fast": {"provider": prov, "model": mod, "base_url": llm_srv.base_url},
+                        "api_keys": {prov: f"sk-preamble-{prov}-secret"},
+                    },
+                )
+                st, _, resp = srv.open_sse(
+                    "POST",
+                    f"/api/parts/{part_id}/coach/stream",
+                    {"draft_text": f"Let {{M, g}} be a Lorentzian manifold ({prov}).", "seq": seq_num},
+                )
+                try:
+                    self.assertEqual(st, 200)
+                    events = list(srv.iter_sse_events(resp))
+                finally:
+                    resp.close()
+                deltas = [d for ev, d in events if ev == "delta"]
+                self.assertGreaterEqual(len(deltas), 2)
+                self.assertEqual(deltas[0]["partial"].get("job_state"), "partial")
+                self.assertEqual(deltas[-1]["partial"].get("fulfilled"), ["Defined {M, g}."])
+                self.assertEqual(events[-1][0], "done")
+                self.assertFalse(events[-1][1]["stale"])
+                self.assertEqual(events[-1][1]["coach_feedback"]["job_state"], "partial")
+
+            # 2. Mid-stream CASCADE deletion via `DELETE /api/sections/{sec0_id}` emits 404 not_found (never 500)
+            mode["phase"] = "gated"
+            chunk1_sent.clear()
+            release_chunk2.clear()
+            st_cas, _, resp_cas = srv.open_sse(
+                "POST",
+                f"/api/parts/{part_id}/coach/stream",
+                {"draft_text": "Cascade section deletion mid-stream.", "seq": 10},
+            )
+            try:
+                self.assertEqual(st_cas, 200)
+                it_cas = srv.iter_sse_events(resp_cas)
+                self.assertEqual(next(it_cas)[0], "meta")
+                self.assertEqual(next(it_cas)[0], "delta")
+                self.assertTrue(chunk1_sent.wait(timeout=5.0))
+
+                del_sec_st, _ = srv.request_json("DELETE", f"/api/sections/{sec0_id}")
+                self.assertEqual(del_sec_st, 200)
+
+                release_chunk2.set()
+                tail_cas = list(it_cas)
+            finally:
+                resp_cas.close()
+
+            self.assertEqual(len(tail_cas), 1)
+            self.assertEqual(tail_cas[0][0], "error")
+            self.assertEqual(tail_cas[0][1]["status"], 404)
+            self.assertEqual(tail_cas[0][1]["code"], "not_found")
+
+            # 3. Post-stream / pre-save Part deletion right as `save_coach_result` executes -> 404 not_found
+            _, paper_rem = srv.request_json("GET", f"/api/papers/{paper_id}")
+            target_pt_id = paper_rem["sections"][0]["paragraphs"][0]["parts"][0]["id"]
+            mode["phase"] = "preamble_stream"
+            assert srv.app is not None
+            orig_save = srv.app.db.save_coach_result
+
+            def delete_then_save(pid: int, *args: Any, **kwargs: Any) -> Any:
+                srv.app.db.delete_part(pid)  # type: ignore[union-attr]
+                return orig_save(pid, *args, **kwargs)
+
+            srv.app.db.save_coach_result = delete_then_save  # type: ignore[method-assign]
+            try:
+                st_ps, _, resp_ps = srv.open_sse(
+                    "POST",
+                    f"/api/parts/{target_pt_id}/coach/stream",
+                    {"draft_text": "Deleted right before save_coach_result.", "seq": 1},
+                )
+                try:
+                    self.assertEqual(st_ps, 200)
+                    ps_events = list(srv.iter_sse_events(resp_ps))
+                finally:
+                    resp_ps.close()
+            finally:
+                srv.app.db.save_coach_result = orig_save  # type: ignore[method-assign]
+
+            self.assertEqual(ps_events[-1][0], "error")
+            self.assertEqual(ps_events[-1][1]["status"], 404)
+            self.assertEqual(ps_events[-1][1]["code"], "not_found")
+
 
 if __name__ == "__main__":
     unittest.main()

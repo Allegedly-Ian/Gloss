@@ -225,6 +225,15 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             return message
 
+    def _redact_value(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self._redact_text(value)
+        if isinstance(value, list):
+            return [self._redact_value(item) for item in value]
+        if isinstance(value, dict):
+            return {k: self._redact_value(v) for k, v in value.items()}
+        return value
+
     def _send_error_json(self, status: int, message: str, code: str = "error") -> None:
         self._send_json(status, {"error": self._redact_text(message), "code": code})
 
@@ -397,7 +406,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/scheduler/run-now" and method == "POST":
             body = self._read_json_body(allow_empty=True)
-            force = bool(body.get("force", False))
+            force = _opt_bool(body, "force", False)
             summary = app.scheduler.run_now(force=force)
             self._send_json(200, {"summary": summary, "scheduler": app.scheduler.get_status()})
             return
@@ -426,7 +435,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                     title=str(body.get("title") or ""),
                     thesis=str(body.get("thesis") or ""),
                     author=str(body.get("author") or ""),
-                    init_structure=bool(body.get("init_structure", True)),
+                    init_structure=_opt_bool(body, "init_structure", True),
                 )
                 self._send_json(201, paper)
                 return
@@ -590,7 +599,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 title=str(body.get("title") or ""),
                 job=str(body.get("job") or ""),
                 position=int(body["position"]) if body.get("position") is not None else None,
-                init_children=bool(body.get("init_children", True)),
+                init_children=_opt_bool(body, "init_children", True),
             )
             self._send_json(201, section)
             return
@@ -599,7 +608,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
         if m and method == "POST":
             paper_id = int(m.group(1))
             body = self._read_json_body(allow_empty=True)
-            only_missing = bool(body.get("only_missing", True))
+            only_missing = _opt_bool(body, "only_missing", True)
             slot_name = str(body["slot"]) if body.get("slot") else None
             res = app.examples.generate_paper_examples(
                 paper_id,
@@ -613,7 +622,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
         if m and method == "POST":
             paper_id = int(m.group(1))
             body = self._read_json_body(allow_empty=True)
-            force = bool(body.get("force", False))
+            force = _opt_bool(body, "force", False)
             res = app.accuracy.sweep_paper(
                 paper_id,
                 force=force,
@@ -679,7 +688,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 section_id=section_id,
                 job=str(body.get("job") or ""),
                 position=int(body["position"]) if body.get("position") is not None else None,
-                init_children=bool(body.get("init_children", True)),
+                init_children=_opt_bool(body, "init_children", True),
             )
             self._send_json(201, para)
             return
@@ -690,7 +699,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body(allow_empty=True)
             res = app.examples.generate_section_examples(
                 section_id,
-                only_missing=bool(body.get("only_missing", True)),
+                only_missing=_opt_bool(body, "only_missing", True),
                 slot_name=str(body["slot"]) if body.get("slot") else None,
             )
             self._send_json(200, res)
@@ -922,7 +931,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
         if m and method == "POST":
             part_id = int(m.group(1))
             body = self._read_json_body(allow_empty=True)
-            force = bool(body.get("force", True))
+            force = _opt_bool(body, "force", True)
             res = app.accuracy.evaluate_part(
                 part_id,
                 force=force,
@@ -1022,7 +1031,9 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
         # PDF Library MCP Endpoints
         if path == "/api/library/connect" and method == "POST":
             body = self._read_json_body(allow_empty=True)
-            res = app.library.connect_and_verify(force_reauth=bool(body.get("force_reauth", False)))
+            res = app.library.connect_and_verify(
+                force_reauth=_opt_bool(body, "force_reauth", False)
+            )
             self._send_json(200, res)
             return
 
@@ -1055,7 +1066,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 folder=str(body.get("folder") or ""),
                 limit=int(body.get("limit", 20)),
                 offset=int(body.get("offset", 0)),
-                by_work=bool(body.get("by_work", False)),
+                by_work=_opt_bool(body, "by_work", False),
             )
             self._send_json(200, res)
             return
@@ -1081,7 +1092,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 doc_id=str(body.get("doc_id") or ""),
                 start_page=int(body["start_page"]),
                 end_page=int(body["end_page"]) if body.get("end_page") is not None else None,
-                raw=bool(body.get("raw", False)),
+                raw=_opt_bool(body, "raw", False),
             )
             self._send_json(200, res)
             return
@@ -1098,7 +1109,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 doc_title=str(body.get("doc_title") or doc_id),
                 tool_output=res,
             )
-            self._send_json(200, {**res, "verification": interpreted})
+            self._send_json(200, self._redact_value({**res, "verification": interpreted}))
             return
 
         self._send_error_json(404, f"API route not found: {method} {path}", code="not_found")

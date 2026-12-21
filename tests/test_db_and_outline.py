@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import stat
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 from gloss.config import ConfigStore, resolve_data_paths
 from gloss.db import SCHEMA_VERSION, Database, NotFoundError, ValidationError, compute_paragraph_job_rollup
-from gloss.export import render_paper_latex, render_paper_markdown
+from gloss.export import render_paper_latex, render_paper_markdown, strip_leading_section_number
 from gloss.outline_io import (
     export_outline_json,
     parse_outline,
@@ -25,6 +27,8 @@ from gloss.seed import (
     list_templates,
     seed_sample_paper,
 )
+from gloss.server import AppContext
+from tests.helpers import MockLLMServer, build_authentic_wave1_data_dir
 
 
 class DatabaseAndOutlineTests(unittest.TestCase):
@@ -1780,6 +1784,417 @@ Putnam (1967, p. 242) leverages tilted hyperplanes to deduce eternalism. Stein (
             "Important prose that must survive bad replace.",
         )
         self.assertEqual([r["id"] for r in self.db.list_readings(paper["id"])], [r_sec["id"]])
+
+    def test_preexisting_wave1_sqlite_concurrent_upgrade_permissions_and_lossless_stress(self) -> None:
+        """Stress-test concurrent multi-threaded upgrade of an authentic 0644 DELETE-mode Wave-1 directory."""
+        with (
+            tempfile.TemporaryDirectory(prefix="gloss-wave1-stress-") as tmpdir,
+            MockLLMServer() as llm_srv,
+        ):
+            fixture = build_authentic_wave1_data_dir(
+                tmpdir,
+                llm_base_url=llm_srv.base_url,
+                library_base_url="https://library.wave1.example.org",
+            )
+            w1_dir: Path = fixture["data_dir"]
+            w1_db_path: Path = fixture["db_path"]
+            w1_secrets_path: Path = fixture["secrets_path"]
+            wal_path = Path(f"{w1_db_path}-wal")
+            shm_path = Path(f"{w1_db_path}-shm")
+
+            # Confirm pre-upgrade Wave-1 physical state (0644 files, user_version=0, DELETE mode, no WAL sidecars)
+            self.assertEqual(stat.S_IMODE(w1_db_path.stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(w1_secrets_path.stat().st_mode), 0o644)
+            self.assertFalse(wal_path.exists())
+            self.assertFalse(shm_path.exists())
+
+            # 1. Concurrent 12-thread Database() upgrade from user_version=0 + DELETE -> WAL
+            num_threads = 12
+            barrier = threading.Barrier(num_threads)
+            errors: list[str] = []
+            thread_results: list[tuple[int, int, int]] = []
+            res_lock = threading.Lock()
+
+            def upgrade_worker() -> None:
+                try:
+                    barrier.wait(timeout=5.0)
+                    db_inst = Database(w1_db_path)
+                    ver = db_inst.get_schema_version()
+                    papers = db_inst.list_papers()
+                    t101 = db_inst.get_paper_tree(101)
+                    t102 = db_inst.get_paper_tree(102)
+                    evals_401 = db_inst.list_part_evaluations(401)
+                    settings_map = db_inst.get_all_settings()
+                    assert len(settings_map) == 6
+                    with res_lock:
+                        thread_results.append(
+                            (
+                                ver,
+                                len(papers),
+                                t101["part_count"] + t102["part_count"] + len(evals_401),
+                            )
+                        )
+                except BaseException as exc:
+                    with res_lock:
+                        errors.append(repr(exc))
+
+            threads = [threading.Thread(target=upgrade_worker) for _ in range(num_threads)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+
+            self.assertEqual(errors, [], f"Concurrent Wave-1 upgrade hit errors: {errors}")
+            self.assertEqual(len(thread_results), num_threads)
+            self.assertTrue(all(r == (SCHEMA_VERSION, 2, 9) for r in thread_results))
+
+            # 2. Boot full AppContext(seed_if_empty=True): must NOT insert a duplicate sample paper
+            app = AppContext(
+                data_dir=w1_dir,
+                enable_scheduler=False,
+                seed_if_empty=True,
+            )
+            try:
+                self.assertEqual(app.db.count_papers(), 2)
+
+                # Hold an active read cursor + no-op write so -wal and -shm sidecars are live on disk
+                with app.db.read_conn() as rconn:
+                    jmode = str(rconn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+                    self.assertEqual(jmode, "wal")
+                    self.assertEqual(
+                        str(rconn.execute("PRAGMA integrity_check;").fetchone()[0]).lower(),
+                        "ok",
+                    )
+                    self.assertEqual(rconn.execute("PRAGMA foreign_key_check;").fetchall(), [])
+                    app.db.set_settings({"example_slot": "frontier"})
+
+                    self.assertTrue(wal_path.exists())
+                    self.assertTrue(shm_path.exists())
+                    self.assertEqual(stat.S_IMODE(w1_dir.stat().st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(w1_db_path.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(wal_path.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(shm_path.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(w1_secrets_path.stat().st_mode), 0o600)
+
+                # 3. Verify zero data loss across settings, secrets, OAuth session, papers, readings, and evaluations
+                pub = app.config.get_public_settings()
+                self.assertEqual(pub["frontier"]["provider"], "openai")
+                self.assertEqual(pub["frontier"]["model"], "gpt-4.1")
+                self.assertEqual(pub["fast"]["provider"], "anthropic")
+                self.assertEqual(pub["fast"]["model"], "claude-3-5-haiku-latest")
+                self.assertEqual(pub["example_slot"], "frontier")
+                self.assertEqual(pub["library_url"], fixture["norm_library_url"])
+                self.assertFalse(pub["scheduler_enabled"])
+                self.assertEqual(pub["scheduler_interval_seconds"], 1800)
+                self.assertTrue(pub["library_has_password"])
+                self.assertTrue(pub["library_connected"])
+                for prov in ("gemini", "anthropic", "openai"):
+                    self.assertTrue(pub["providers"][prov]["has_key"])
+                    self.assertNotIn(fixture["api_keys"][prov], json.dumps(pub))
+                creds = app.config.get_library_credentials()
+                self.assertEqual(creds["oauth_session"]["access_token"], fixture["oauth_access_token"])
+                self.assertEqual(creds["oauth_session"]["refresh_token"], fixture["oauth_refresh_token"])
+
+                tree101 = app.db.get_paper_tree(101)
+                self.assertEqual(tree101["template_id"], "")
+                self.assertEqual(tree101["part_count"], 4)
+                self.assertEqual(tree101["drafted_part_count"], 3)
+                self.assertEqual(tree101["over_budget_part_count"], 1)
+                self.assertEqual(
+                    tree101["accuracy_counts"],
+                    {"green": 1, "yellow": 1, "red": 1, "ungraded": 1},
+                )
+                self.assertEqual(len(tree101["readings"]), 5)
+                self.assertEqual(
+                    {r["scope_type"] for r in tree101["readings"]},
+                    {"paper", "section", "paragraph", "part"},
+                )
+                self.assertEqual(
+                    {r["kind"] for r in tree101["readings"]},
+                    {"pages", "concordance", "search"},
+                )
+
+                para301 = tree101["sections"][0]["paragraphs"][0]
+                rollup301 = para301["job_rollup"]
+                self.assertEqual(rollup301["rollup_state"], "partial")
+                self.assertEqual(rollup301["total_parts"], 4)
+                self.assertEqual(rollup301["drafted_parts"], 3)
+                self.assertEqual(rollup301["satisfied_parts"], 1)
+                self.assertEqual(rollup301["partial_parts"], 1)
+                self.assertEqual(rollup301["not_started_parts"], 1)
+                self.assertEqual(rollup301["uncoached_parts"], 1)
+                self.assertEqual(rollup301["over_budget_parts"], 1)
+                self.assertIn(
+                    "Trim from 4 sentences down to 3 sentences.",
+                    rollup301["remaining_gaps"],
+                )
+
+                parts301 = {pt["id"]: pt for pt in para301["parts"]}
+                self.assertEqual(
+                    [parts301[pid]["evaluation_count"] for pid in (401, 402, 403, 404)],
+                    [3, 2, 1, 0],
+                )
+                self.assertEqual(
+                    [parts301[pid]["coach_seq"] for pid in (401, 402, 403, 404)],
+                    [4, 7, 2, 1],
+                )
+                # Wave-1 parts with non-empty quote_verifications backfilled quote_verified_at & quote_checked_at
+                for pid_with_qv in (401, 402, 403):
+                    self.assertIsNotNone(parts301[pid_with_qv]["quote_verified_at"])
+                    self.assertEqual(
+                        parts301[pid_with_qv]["quote_checked_at"],
+                        parts301[pid_with_qv]["quote_verified_at"],
+                    )
+                self.assertIsNone(parts301[404]["quote_verified_at"])
+                self.assertIsNone(parts301[404]["quote_checked_at"])
+
+                # Cascade order preserved across all 4 scopes
+                cascaded_401 = app.db.list_readings(101, part_id=401)
+                self.assertEqual([r["id"] for r in cascaded_401], [501, 502, 503, 504])
+                eval_ids_401 = [e["id"] for e in app.db.list_part_evaluations(401)]
+                self.assertEqual(eval_ids_401, [603, 602, 601])
+
+                # 4. Byte-identical Wave-1 grade-hash deduplication -> ZERO LLM calls on accuracy sweep!
+                for pid_graded in (401, 402, 403):
+                    pt = parts301[pid_graded]
+                    self.assertEqual(pt["last_graded_hash"], fixture["hashes"][pid_graded])
+                    self.assertEqual(pt["current_grade_hash"], fixture["hashes"][pid_graded])
+                    self.assertFalse(pt["accuracy_stale"])
+
+                tree102 = app.db.get_paper_tree(102)
+                pt405 = tree102["sections"][0]["paragraphs"][0]["parts"][0]
+                self.assertEqual(pt405["current_grade_hash"], fixture["hashes"][405])
+                self.assertFalse(pt405["accuracy_stale"])
+                self.assertEqual(pt405["evaluation_count"], 2)
+                self.assertEqual(tree102["sections"][0]["paragraphs"][0]["job_rollup"]["satisfied_parts"], 1)
+
+                sweep101 = app.accuracy.sweep_paper(101, force=False)
+                self.assertEqual(sweep101["evaluated_count"], 0)
+                self.assertEqual(sweep101["skipped_unchanged_count"], 3)
+                self.assertEqual(sweep101["skipped_empty_count"], 1)
+                self.assertEqual(len(llm_srv.requests), 0)
+            finally:
+                app.close()
+
+    def test_adversarial_outline_roman_alpha_mixed_markdown_prose_and_export_footnotes(self) -> None:
+        # 1. I. / A. / B. / C. / D. indented AND unindented (including H. -> I. continuation)
+        indented_abcd = (
+            "Title: Spacetime Modal Profiles\n"
+            "I. The Hole Argument\n"
+            "  A. Define bare manifold M\n"
+            "    - Identify spacetime points primitive haecceities.\n"
+            "  B. Construct hole diffeomorphism d\n"
+            "    - Restrict d to open region H.\n"
+            "  C. State Leibniz Equivalence\n"
+            "    - Diffeomorphic models represent one world.\n"
+            "  D. Derive physical indeterminism\n"
+            "    - Underdetermination follows inside H.\n"
+            "II. Structuralist Resolution\n"
+            "  A. Replace haecceities with structural roles\n"
+            "    - Individuate points via metric relations.\n"
+        )
+        t_abcd = parse_raw_outline_deterministic(indented_abcd)
+        self.assertEqual(len(t_abcd["sections"]), 2)
+        self.assertEqual(t_abcd["sections"][0]["title"], "I. The Hole Argument")
+        self.assertEqual(len(t_abcd["sections"][0]["paragraphs"]), 4)
+        self.assertEqual(
+            [p["job"] for p in t_abcd["sections"][0]["paragraphs"]],
+            [
+                "Define bare manifold M",
+                "Construct hole diffeomorphism d",
+                "State Leibniz Equivalence",
+                "Derive physical indeterminism",
+            ],
+        )
+        self.assertEqual(t_abcd["sections"][1]["title"], "II. Structuralist Resolution")
+
+        unindented_a_to_i = (
+            "I. Nine Objections\n"
+            "A. First objection\n"
+            "B. Second objection\n"
+            "C. Third objection\n"
+            "D. Fourth objection\n"
+            "E. Fifth objection\n"
+            "F. Sixth objection\n"
+            "G. Seventh objection\n"
+            "H. Eighth objection\n"
+            "I. Ninth objection\n"
+            "II. Replies\n"
+            "A. Unified reply\n"
+        )
+        t_nine = parse_raw_outline_deterministic(unindented_a_to_i)
+        self.assertEqual(len(t_nine["sections"]), 2)
+        self.assertEqual(len(t_nine["sections"][0]["paragraphs"]), 9)
+        self.assertEqual(t_nine["sections"][0]["paragraphs"][2]["job"], "Third objection")
+        self.assertEqual(t_nine["sections"][0]["paragraphs"][3]["job"], "Fourth objection")
+        self.assertEqual(t_nine["sections"][0]["paragraphs"][8]["job"], "Ninth objection")
+
+        # 2. Scholar-initial prose lines must preserve initials without splitting into alpha/Roman headings
+        scholar_prose = (
+            "I. Historical Lineage\n"
+            "W. V. O. Quine (1948) critiques bloated modal commitments. "
+            "J. Earman (1989) sistematizes spacetime symmetries.\n"
+            "D. Lewis (1986, p. 2) defends genuine modal realism. "
+            "I. Newton (1687) introduces the rotating bucket.\n"
+        )
+        t_scholar = parse_raw_outline_deterministic(scholar_prose)
+        self.assertEqual(len(t_scholar["sections"]), 1)
+        all_jobs = [
+            pt["job"]
+            for para in t_scholar["sections"][0]["paragraphs"]
+            for pt in para["parts"]
+        ]
+        self.assertTrue(any(j.startswith("W. V. O. Quine (1948)") for j in all_jobs))
+        self.assertTrue(any(j.startswith("J. Earman (1989)") for j in all_jobs))
+        self.assertTrue(any(j.startswith("D. Lewis (1986, p. 2)") for j in all_jobs))
+        self.assertTrue(any(j.startswith("I. Newton (1687)") for j in all_jobs))
+
+        # 3. Mixed Markdown ## / ### headings + plain prose blocks + bullets
+        mixed_md_prose = (
+            "# Relativity and Presentism\n"
+            "Thesis: Frame-dependent simultaneity refutes presentism.\n\n"
+            "## 1. Einstein Synchrony\n"
+            "Job: Establish foliation dependence.\n\n"
+            "### Paragraph 1: Operational Definition\n"
+            "Inertial observers synchronize clocks by symmetric light signals (cf. Einstein 1905, sec. 1). "
+            "Spacelike-separated events reverse temporal order across boosted frames.\n\n"
+            "### Paragraph 2: Putnam's Argument\n"
+            "- State transitivity of co-reality across inertial observers.\n"
+            "- Deduce four-dimensional eternalism.\n"
+        )
+        t_mixed = parse_raw_outline_deterministic(mixed_md_prose)
+        self.assertEqual(t_mixed["title"], "Relativity and Presentism")
+        self.assertEqual(len(t_mixed["sections"]), 1)
+        sec_m = t_mixed["sections"][0]
+        self.assertEqual(sec_m["job"], "Establish foliation dependence.")
+        self.assertEqual(len(sec_m["paragraphs"]), 2)
+        p1_jobs = [pt["job"] for pt in sec_m["paragraphs"][0]["parts"]]
+        self.assertEqual(len(p1_jobs), 2)
+        self.assertIn("Einstein 1905, sec. 1", p1_jobs[0])
+        self.assertIn("Spacelike-separated events", p1_jobs[1])
+        self.assertEqual(len(sec_m["paragraphs"][1]["parts"]), 2)
+
+        # 4. Roman section prefix stripping for LaTeX without touching normal English words
+        self.assertEqual(strip_leading_section_number("I. The Hole Argument"), "The Hole Argument")
+        self.assertEqual(strip_leading_section_number("Section IV: Objections"), "Objections")
+        self.assertEqual(
+            strip_leading_section_number("In Defense of Presentism"),
+            "In Defense of Presentism",
+        )
+        self.assertEqual(strip_leading_section_number("Vague Boundaries"), "Vague Boundaries")
+
+        # 5. Empty/jobless sections & paragraphs + stale-quote suppression in exports
+        paper = self.db.create_paper("Adversarial Footnote Paper", init_structure=False)
+        empty_sec = self.db.create_section(
+            paper["id"],
+            "I. Empty Jobless Section",
+            job="",
+            init_children=False,
+        )
+        para_empty_sec = self.db.create_section(
+            paper["id"],
+            "II. Jobless Paragraph Section",
+            job="",
+            init_children=False,
+        )
+        empty_para = self.db.create_paragraph(
+            para_empty_sec["id"],
+            job="",
+            init_children=False,
+        )
+        active_sec = self.db.create_section(
+            paper["id"],
+            "III. Stale Quote Section",
+            job="Test stale quote filtering.",
+            init_children=False,
+        )
+        active_para = self.db.create_paragraph(
+            active_sec["id"],
+            job="Edit quote out of draft.",
+            init_children=False,
+        )
+        q_orig = "Diffeomorphic models represent the same physical situation."
+        pt = self.db.create_part(
+            active_para["id"],
+            job="Quote then paraphrase.",
+            draft_text=f'Earman writes "{q_orig}"',
+        )
+        self.db.record_accuracy_evaluation(
+            paper_id=paper["id"],
+            part_id=pt["id"],
+            graded_hash="h-stale-fn",
+            draft_snapshot=pt["draft_text"],
+            job_snapshot=pt["job"],
+            provider="openai",
+            model="gpt-4.1",
+            status="green",
+            summary="Verified quote.",
+            rationale="Exact match on p. 518.",
+            citations=[],
+            quote_verifications=[
+                {
+                    "quote": q_orig,
+                    "best_match": "exact",
+                    "matched_doc_id": "earman-norton-1987",
+                    "matched_doc_title": "Earman & Norton (1987)",
+                    "page": "518",
+                }
+            ],
+            trigger_source="manual",
+        )
+        # Edit pt to a non-empty paraphrase that NO LONGER contains q_orig!
+        self.db.update_part(
+            pt["id"],
+            draft_text="Earman paraphrases general covariance without any direct quotation.",
+        )
+
+        # Attach scoped readings to empty_sec and empty_para
+        self.db.create_reading(
+            paper_id=paper["id"],
+            scope_type="section",
+            scope_id=empty_sec["id"],
+            doc_id="stein-1967",
+            doc_title="Stein (1967)",
+            kind="pages",
+            locator="p. 175",
+            content_text="Empty section reading.",
+        )
+        self.db.create_reading(
+            paper_id=paper["id"],
+            scope_type="paragraph",
+            scope_id=empty_para["id"],
+            doc_id="maudlin-1988",
+            doc_title="Maudlin (1988)",
+            kind="pages",
+            locator="p. 86",
+            content_text="Empty paragraph reading.",
+        )
+
+        tree = self.db.get_paper_tree(paper["id"])
+
+        # Clean & annotated exports MUST NOT emit phantom stale verified-quote footnotes for Earman & Norton p. 518
+        clean_md = render_paper_markdown(tree, mode="clean", include_footnotes=True)
+        clean_tex = render_paper_latex(tree, mode="clean", include_footnotes=True)
+        self.assertNotIn("verified exact quote", clean_md)
+        self.assertNotIn("Earman & Norton", clean_md)
+        self.assertNotIn("verified exact quote", clean_tex)
+
+        ann_md = render_paper_markdown(tree, mode="annotated", include_footnotes=True)
+        ann_tex = render_paper_latex(tree, mode="annotated", include_footnotes=True)
+        self.assertNotIn("verified exact quote", ann_md)
+        self.assertNotIn("verified exact quote", ann_tex)
+
+        # Every [^n]: definition in annotated Markdown MUST be referenced in the body (zero orphaned footnotes!)
+        body_md, _, defs_md = ann_md.partition("\n---\n")
+        def_nums = re.findall(r"^\[\^(\d+)\]:", defs_md, flags=re.MULTILINE)
+        self.assertEqual(len(def_nums), 2)
+        for num in def_nums:
+            self.assertIn(f"[^{num}]", body_md, f"Orphaned Markdown footnote [^{num}] in:\n{ann_md}")
+
+        # Both empty-section and empty-paragraph footnotes MUST appear in annotated LaTeX (zero dropped footnotes!)
+        self.assertIn(r"\section{Empty Jobless Section}", ann_tex)
+        self.assertIn(r"\footnote{Stein (1967), p. 175}", ann_tex)
+        self.assertIn(r"\footnote{Maudlin (1988), p. 86}", ann_tex)
 
 
 if __name__ == "__main__":

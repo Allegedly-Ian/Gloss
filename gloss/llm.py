@@ -63,6 +63,22 @@ def redact_secret(text: str, secret: str) -> str:
     return text
 
 
+_GLOSS_SCHEMA_HINT_KEYS: frozenset[str] = frozenset(
+    {
+        "job_state",
+        "complete_for_job",
+        "what_else_to_write",
+        "missing_next",
+        "status",
+        "rollup_state",
+        "example_text",
+        "example",
+        "sections",
+        "job",
+    }
+)
+
+
 def extract_json_object(raw_text: str) -> dict[str, Any]:
     """Parse a JSON object from LLM text, stripping markdown code fences if present."""
     if not isinstance(raw_text, str) or not raw_text.strip():
@@ -84,11 +100,15 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
     candidates.append(cleaned)
 
     decoder = json.JSONDecoder()
+    first_dict: dict[str, Any] | None = None
     for candidate in candidates:
         try:
             parsed = json.loads(candidate)
             if isinstance(parsed, dict):
-                return parsed
+                if _GLOSS_SCHEMA_HINT_KEYS.intersection(parsed.keys()):
+                    return parsed
+                if first_dict is None:
+                    first_dict = parsed
         except json.JSONDecodeError:
             pass
 
@@ -97,10 +117,16 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
             try:
                 parsed, _ = decoder.raw_decode(candidate[brace_idx:])
                 if isinstance(parsed, dict):
-                    return parsed
+                    if _GLOSS_SCHEMA_HINT_KEYS.intersection(parsed.keys()):
+                        return parsed
+                    if first_dict is None:
+                        first_dict = parsed
             except json.JSONDecodeError:
                 pass
             brace_idx = candidate.find("{", brace_idx + 1)
+
+    if first_dict is not None:
+        return first_dict
 
     raise LLMSchemaError("Failed to parse a valid JSON object from model response.")
 

@@ -21,7 +21,7 @@ from gloss.services import (
     ReadingService,
     extract_scholarly_terms,
 )
-from tests.helpers import MockLibraryServer, MockLLMServer
+from tests.helpers import MockLibraryServer, MockLLMServer, build_authentic_wave1_data_dir
 
 
 class AccuracyAndSchedulerTests(unittest.TestCase):
@@ -835,6 +835,131 @@ class AccuracyAndSchedulerTests(unittest.TestCase):
         finally:
             scheduler.stop()
             self.accuracy.sweep_all_papers = orig_sweep_all  # type: ignore[method-assign]
+
+    def test_adversarial_oauth_token_redaction_in_persisted_sqlite_quotes_and_wave1_sweep_dedup(
+        self,
+    ) -> None:
+        lib_pw = "pw-oauth-adv-7001"
+        oai_key = "sk-oai-oauth-adv-7002"
+        gem_key = "sk-gem-oauth-adv-7003"
+
+        def llm_responder(
+            provider: str,
+            model: str,
+            headers: dict[str, str],
+            body: dict[str, Any],
+        ) -> str:
+            return json.dumps(
+                {
+                    "status": "yellow",
+                    "summary": "Evaluated cleanly after quote scrubbing.",
+                    "rationale": "Checked quote verification output.",
+                    "citations": [{"source": "Earman & Norton (1987)", "locator": "p. 518"}],
+                }
+            )
+
+        with (
+            MockLibraryServer(password=lib_pw) as lib_srv,
+            MockLLMServer(responder=llm_responder) as llm_srv,
+        ):
+            self.config.update_settings(
+                {
+                    "frontier": {"provider": "openai", "model": "gpt-4.1", "base_url": llm_srv.base_url},
+                    "api_keys": {"openai": oai_key, "gemini": gem_key},
+                    "library_url": lib_srv.base_url,
+                    "library_password": lib_pw,
+                }
+            )
+            # Perform live OAuth 2.1 + PKCE login so access_token and refresh_token are stored in secrets.json
+            conn_info = self.library.connect_and_verify()
+            self.assertTrue(conn_info["connected"])
+            oauth_sess = self.config.get_library_credentials()["oauth_session"]
+            access_tok = oauth_sess["access_token"]
+            refresh_tok = oauth_sess["refresh_token"]
+            all_secrets = (lib_pw, oai_key, gem_key, access_tok, refresh_tok)
+
+            paper = self.db.create_paper("OAuth Quote Scrub Paper", init_structure=True)
+            sec_id = paper["sections"][0]["id"]
+            part_id = paper["sections"][0]["paragraphs"][0]["parts"][0]["id"]
+            self.db.update_part(
+                part_id,
+                draft_text='Earman states "Diffeomorphic models represent the same physical situation."',
+            )
+            self.db.create_reading(
+                paper_id=paper["id"],
+                scope_type="section",
+                scope_id=sec_id,
+                doc_id="earman-norton-1987",
+                doc_title="Earman & Norton (1987)",
+                kind="pages",
+                locator="p. 518",
+                content_text="Diffeomorphic models represent the same physical situation.",
+            )
+
+            # Have MockLibraryServer return a non-error verify_quote JSON detail echoing ALL secrets + OAuth tokens!
+            def leaky_verify_hook(tool_name: str, args: dict[str, Any]) -> str | None:
+                if tool_name == "verify_quote":
+                    return json.dumps(
+                        {
+                            "status": "near",
+                            "similarity": 0.91,
+                            "doc_id": args.get("doc_id"),
+                            "printed_page": "518",
+                            "detail": (
+                                f"NEAR MATCH diagnostic dump: at={access_tok} rt={refresh_tok} "
+                                f"pw={lib_pw} oai={oai_key} gem={gem_key}"
+                            ),
+                        }
+                    )
+                return None
+
+            lib_srv.tool_hook = leaky_verify_hook
+            vq_res = self.accuracy.verify_part_quotes(part_id)
+            ev_res = self.accuracy.evaluate_part(part_id, force=True)
+            lib_srv.tool_hook = None
+
+            for payload in (json.dumps(vq_res), json.dumps(ev_res)):
+                for s in all_secrets:
+                    self.assertNotIn(s, payload)
+                self.assertIn("[REDACTED]", payload)
+
+            with self.db.read_conn() as conn:
+                raw_pt_qv = conn.execute(
+                    "SELECT quote_verifications FROM parts WHERE id = ?", (part_id,)
+                ).fetchone()["quote_verifications"]
+                raw_eval_qv = conn.execute(
+                    "SELECT quote_verifications_json FROM evaluation_runs WHERE part_id = ?",
+                    (part_id,),
+                ).fetchone()["quote_verifications_json"]
+
+            for raw_col in (raw_pt_qv, raw_eval_qv):
+                for s in all_secrets:
+                    self.assertNotIn(s, raw_col)
+                self.assertIn("[REDACTED]", raw_col)
+
+            # 2. Multi-paper upgraded Wave-1 sweep_all_papers skips all 4 unchanged Wave-1 graded parts
+            # and evaluates ONLY the 1 ungraded drafted part (Part 406 on Paper 102)!
+            llm_srv.requests.clear()
+            with tempfile.TemporaryDirectory(prefix="gloss-w1-sweep-dedup-") as w1_tmp:
+                build_authentic_wave1_data_dir(
+                    w1_tmp,
+                    llm_base_url=llm_srv.base_url,
+                    library_base_url=lib_srv.base_url,
+                    library_password=lib_pw,
+                    register_library_oauth_on=lib_srv,
+                )
+                _, w1_db_path, w1_sec_path = resolve_data_paths(data_dir=w1_tmp)
+                w1_db = Database(w1_db_path)
+                w1_cfg = ConfigStore(w1_db, w1_sec_path)
+                w1_lib = LibraryMCPClient(w1_cfg, timeout_seconds=10.0)
+                w1_acc = AccuracyService(w1_db, w1_cfg, self.llm, w1_lib)
+
+                summary = w1_acc.sweep_all_papers(force=False, trigger_source="scheduler")
+                self.assertEqual(summary["paper_count"], 2)
+                self.assertEqual(summary["skipped_unchanged_count"], 4)
+                self.assertEqual(summary["skipped_empty_count"], 1)
+                self.assertEqual(summary["evaluated_count"], 1)
+                self.assertEqual(len(llm_srv.requests), 1)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from gloss.server import STATIC_DIR
-from tests.helpers import MockLibraryServer, MockLLMServer, RunningGlossServer
+from tests.helpers import (
+    MockLibraryServer,
+    MockLLMServer,
+    RunningGlossServer,
+    build_authentic_wave1_data_dir,
+)
 
 
 class HTTPAndUIContractTests(unittest.TestCase):
@@ -1560,6 +1566,493 @@ class HTTPAndUIContractTests(unittest.TestCase):
                     proc.stdout.close()
                 if proc.stderr:
                     proc.stderr.close()
+
+    def test_end_to_end_http_wave2_features_on_upgraded_wave1_data_directory(self) -> None:
+        """Boot GlossHTTPServer over an authentic 0644 Wave-1 directory and execute every Wave-2 HTTP feature."""
+
+        def llm_responder(
+            provider: str,
+            model: str,
+            headers: dict[str, str],
+            body: dict[str, Any],
+        ) -> Any:
+            if provider == "anthropic":
+                user_msg = body["messages"][0]["content"]
+                if "TARGET PARAGRAPH JOB:" in user_msg:
+                    return json.dumps(
+                        {
+                            "rollup_state": "partial",
+                            "summary": "Parts 1-2 substantiate the core exchange; Part 4 conclusion remains unwritten.",
+                            "fulfilled_aspects": ["Leibniz Equivalence quoted.", "Maudlin reply summarized."],
+                            "remaining_gaps": ["Draft Part 4 structuralist synthesis."],
+                            "coherence_note": "Strong exegetical progression.",
+                        }
+                    )
+                if "INSERTION PLACEMENT:" in user_msg:
+                    return json.dumps(
+                        {
+                            "job": "Bridge from Leibniz Equivalence and Maudlin's reply to the red misattribution check.",
+                            "example_text": "Before weighing structuralism, we must discard straw-man caricatures.",
+                        }
+                    )
+                return json.dumps(
+                    {
+                        "job_state": "partial",
+                        "fulfilled": ["Quoted Maudlin (1988, p. 86)."],
+                        "what_else_to_write": ["Split or trim the fourth sentence."],
+                        "sentence_note": "4 sentences exceeds the 3-sentence budget.",
+                    }
+                )
+            return json.dumps(
+                {
+                    "status": "green",
+                    "summary": "Verified.",
+                    "rationale": "Consistent.",
+                    "citations": [],
+                }
+            )
+
+        with (
+            tempfile.TemporaryDirectory(prefix="gloss-http-wave1-e2e-") as w1_tmp,
+            MockLibraryServer(password="wave1-http-lib-pw") as lib_srv,
+            MockLLMServer(responder=llm_responder) as llm_srv,
+        ):
+            fixture = build_authentic_wave1_data_dir(
+                w1_tmp,
+                llm_base_url=llm_srv.base_url,
+                library_base_url=lib_srv.base_url,
+                library_password="wave1-http-lib-pw",
+                register_library_oauth_on=lib_srv,
+            )
+
+            with RunningGlossServer(
+                enable_scheduler=False,
+                seed_if_empty=True,
+                data_dir=fixture["data_dir"],
+            ) as srv:
+                # 1. Upgraded permissions (0700 dir, 0600 db/wal/shm/secrets), zero duplicate seed paper, masked settings
+                st_papers, papers_payload = srv.request_json("GET", "/api/papers")
+                self.assertEqual(st_papers, 200)
+                self.assertEqual({p["id"] for p in papers_payload["papers"]}, {101, 102})
+
+                st_set, pub_set = srv.request_json("GET", "/api/settings")
+                self.assertEqual(st_set, 200)
+                self.assertTrue(pub_set["library_connected"])
+                self.assertEqual(pub_set["example_slot"], "frontier")
+                for secret_val in (
+                    *fixture["api_keys"].values(),
+                    fixture["library_password"],
+                    fixture["oauth_access_token"],
+                    fixture["oauth_refresh_token"],
+                ):
+                    self.assertNotIn(secret_val, json.dumps(pub_set))
+
+                assert srv.app is not None
+                with srv.app.db.read_conn() as rconn:
+                    rconn.execute("SELECT COUNT(*) FROM papers;").fetchone()
+                    for fpath in (
+                        fixture["db_path"],
+                        Path(f"{fixture['db_path']}-wal"),
+                        Path(f"{fixture['db_path']}-shm"),
+                        fixture["secrets_path"],
+                    ):
+                        if fpath.exists():
+                            self.assertEqual(stat.S_IMODE(fpath.stat().st_mode), 0o600)
+
+                # 2. Byte-identical Wave-1 grade-hash deduplication on accuracy-sweep (ZERO LLM calls!)
+                sw_st, sw_res = srv.request_json(
+                    "POST",
+                    "/api/papers/101/accuracy-sweep",
+                    {"force": False},
+                )
+                self.assertEqual(sw_st, 200)
+                self.assertEqual(sw_res["evaluated_count"], 0)
+                self.assertEqual(sw_res["skipped_unchanged_count"], 3)
+                self.assertEqual(sw_res["skipped_empty_count"], 1)
+                self.assertEqual(len(llm_srv.requests), 0)
+
+                # 3. Multi-run Wave-1 evaluations history endpoint
+                ev401_st, ev401 = srv.request_json("GET", "/api/parts/401/evaluations")
+                self.assertEqual(ev401_st, 200)
+                self.assertEqual([e["id"] for e in ev401["evaluations"]], [603, 602, 601])
+
+                # 4. Zero-LLM verify-quotes using migrated Wave-1 OAuth session, preserving accuracy_status & hash!
+                vq_st, vq_res = srv.request_json("POST", "/api/parts/401/verify-quotes", {})
+                self.assertEqual(vq_st, 200)
+                self.assertEqual(len(llm_srv.requests), 0)
+                self.assertEqual(len(lib_srv.login_calls), 0)  # Reused migrated Wave-1 OAuth access_token!
+                self.assertEqual(vq_res["quote_verifications"][0]["best_match"], "exact")
+                self.assertEqual(vq_res["part"]["accuracy_status"], "green")
+                self.assertEqual(vq_res["part"]["last_graded_hash"], fixture["hashes"][401])
+                self.assertFalse(vq_res["part"]["accuracy_stale"])
+
+                # 5. Suggest readings on upgraded Wave-1 part + attach
+                sr_st, sr_res = srv.request_json("POST", "/api/parts/401/suggest-readings", {})
+                self.assertEqual(sr_st, 200)
+                self.assertEqual(sr_res["warnings"], [])
+                self.assertTrue(
+                    any(
+                        s["doc_id"] == "earman-norton-1987" and s["already_attached"]
+                        for s in sr_res["suggestions"]
+                    )
+                )
+
+                # 6. SSE coach/stream respecting Wave-1 coach_seq=7 on Part 402
+                st_stale, _, resp_stale = srv.open_sse(
+                    "POST",
+                    "/api/parts/402/coach/stream",
+                    {"seq": 7},
+                )
+                try:
+                    self.assertEqual(st_stale, 200)
+                    stale_evs = list(srv.iter_sse_events(resp_stale))
+                finally:
+                    resp_stale.close()
+                self.assertEqual([ev for ev, _ in stale_evs], ["meta", "stale", "done"])
+                self.assertTrue(stale_evs[-1][1]["stale"])
+                self.assertEqual(len(llm_srv.requests), 0)
+
+                st_live, _, resp_live = srv.open_sse(
+                    "POST",
+                    "/api/parts/402/coach/stream",
+                    {"seq": 8},
+                )
+                try:
+                    self.assertEqual(st_live, 200)
+                    live_evs = list(srv.iter_sse_events(resp_live))
+                finally:
+                    resp_live.close()
+                self.assertEqual(live_evs[0][0], "meta")
+                self.assertTrue(any(ev == "delta" for ev, _ in live_evs))
+                self.assertEqual(live_evs[-1][0], "done")
+                self.assertFalse(live_evs[-1][1]["stale"])
+                self.assertEqual(live_evs[-1][1]["part"]["coach_seq"], 8)
+
+                # 7. Paragraph rollup GET & POST (with hash cache deduplication) on Wave-1 Paragraph 301
+                rg_st, rg_res = srv.request_json("GET", "/api/paragraphs/301/rollup")
+                self.assertEqual(rg_st, 200)
+                self.assertEqual(rg_res["rollup"]["over_budget_parts"], 1)
+
+                llm_before_rollup = len(llm_srv.requests)
+                rp1_st, rp1_res = srv.request_json("POST", "/api/paragraphs/301/rollup", {})
+                self.assertEqual(rp1_st, 200)
+                self.assertEqual(rp1_res["source"], "ai")
+                self.assertTrue(rp1_res["evaluated"])
+                self.assertEqual(len(llm_srv.requests), llm_before_rollup + 1)
+
+                rp2_st, rp2_res = srv.request_json("POST", "/api/paragraphs/301/rollup", {})
+                self.assertEqual(rp2_st, 200)
+                self.assertTrue(rp2_res["cached"])
+                self.assertEqual(len(llm_srv.requests), llm_before_rollup + 1)
+
+                # 8. Split 4-sentence Wave-1 Part 402, then merge Part 402 into Part 401 preserving readings & evaluation_runs
+                sp_st, sp_res = srv.request_json(
+                    "POST",
+                    "/api/parts/402/split",
+                    {"sentence_index": 2},
+                )
+                self.assertEqual(sp_st, 200)
+                self.assertEqual(sp_res["left_part"]["sentence_count"], 2)
+                self.assertEqual(sp_res["right_part"]["sentence_count"], 2)
+                self.assertEqual(len(sp_res["left_part"]["quote_verifications"]), 1)
+                self.assertEqual(sp_res["right_part"]["quote_verifications"], [])
+                self.assertEqual(
+                    srv.request_json("GET", "/api/papers/101")[1]["over_budget_part_count"],
+                    0,
+                )
+
+                # Merge Part 402 (left half, owning reading 505 and evals 604, 605) into Part 401 (owning reading 504 and evals 601..603)
+                mg_st, mg_res = srv.request_json(
+                    "POST",
+                    "/api/parts/402/merge",
+                    {"direction": "prev"},
+                )
+                self.assertEqual(mg_st, 200)
+                self.assertEqual(mg_res["surviving_part_id"], 401)
+                self.assertEqual(mg_res["rebound_readings_count"], 1)
+                self.assertEqual(mg_res["rebound_evaluations_count"], 2)
+                self.assertEqual(mg_res["part"]["evaluation_count"], 5)
+                self.assertEqual(len(mg_res["part"]["quote_verifications"]), 2)
+
+                _, evals_merged = srv.request_json("GET", "/api/parts/401/evaluations")
+                self.assertEqual(
+                    {e["id"] for e in evals_merged["evaluations"]},
+                    {601, 602, 603, 604, 605},
+                )
+                _, readings_401 = srv.request_json("GET", "/api/papers/101/readings?part_id=401")
+                self.assertEqual(
+                    [r["id"] for r in readings_401["readings"]],
+                    [501, 502, 503, 504, 505],
+                )
+
+                # 9. Insert-bridge after Part 401
+                br_st, br_res = srv.request_json(
+                    "POST",
+                    "/api/parts/401/insert-bridge",
+                    {"placement": "after", "use_ai": True},
+                )
+                self.assertEqual(br_st, 201)
+                self.assertEqual(br_res["source"], "ai")
+                self.assertEqual(br_res["part"]["position"], 1)
+
+                # 10. Parse-outline preview & replace on Wave-1 Paper 102 preserving Wave-1 paper reading 506
+                outline_102 = (
+                    "I. Bucket Mechanics\n"
+                    "  A. Initial Spin\n"
+                    "    - Flat water during relative rotation.\n"
+                    "  B. Co-rotation\n"
+                    "    - Concave water at relative rest.\n"
+                    "  C. Affine Diagnosis\n"
+                    "    - Worldline curvature explains concavity.\n"
+                    "  D. Modal Moral\n"
+                    "    - Reject both absolute rest and strict relationism.\n"
+                )
+                pv_st, pv_res = srv.request_json(
+                    "POST",
+                    "/api/papers/102/parse-outline",
+                    {"raw_text": outline_102, "mode": "deterministic", "apply": False},
+                )
+                self.assertEqual(pv_st, 200)
+                self.assertFalse(pv_res["applied"])
+                self.assertEqual(pv_res["summary"], {"section_count": 1, "paragraph_count": 4, "part_count": 4})
+                self.assertEqual(len(srv.request_json("GET", "/api/papers/102/readings")[1]["readings"]), 4)
+
+                rep_st, rep_res = srv.request_json(
+                    "POST",
+                    "/api/papers/102/parse-outline",
+                    {
+                        "raw_text": outline_102,
+                        "mode": "deterministic",
+                        "strategy": "replace",
+                        "apply": True,
+                    },
+                )
+                self.assertEqual(rep_st, 200)
+                self.assertTrue(rep_res["applied"])
+                self.assertEqual(rep_res["deleted_scoped_readings"], 3)
+                self.assertEqual([r["id"] for r in rep_res["paper"]["readings"]], [506])
+
+                # 11. Annotated & clean/manuscript Markdown and LaTeX exports with PDF Library footnotes
+                md_st, _, md_bytes = srv.request(
+                    "GET",
+                    "/api/papers/101/export?format=markdown&mode=annotated&include_footnotes=1",
+                )
+                self.assertEqual(md_st, 200)
+                md_txt = md_bytes.decode("utf-8")
+                self.assertIn("Earman & Norton (1987), p. 518", md_txt)
+                self.assertIn("Maudlin (1988), p. 86", md_txt)
+                body_md, _, defs_md = md_txt.partition("\n---\n")
+                for fn_num in re.findall(r"^\[\^(\d+)\]:", defs_md, flags=re.MULTILINE):
+                    self.assertIn(f"[^{fn_num}]", body_md)
+
+                tex_st, _, tex_bytes = srv.request(
+                    "GET",
+                    "/api/papers/101/export?format=latex&mode=annotated&include_footnotes=1",
+                )
+                self.assertEqual(tex_st, 200)
+                tex_txt = tex_bytes.decode("utf-8")
+                self.assertIn(r"\footnote{Earman \& Norton (1987), p. 518", tex_txt)
+                self.assertIn(r"\footnote{Maudlin (1988), p. 86", tex_txt)
+                self.assertIsNone(
+                    re.search(r"(?<!\\)[%&$#_]", tex_txt),
+                    f"Unescaped LaTeX special character in:\n{tex_txt}",
+                )
+
+    def test_adversarial_http_strict_booleans_oauth_degraded_redaction_outline_and_footnotes(
+        self,
+    ) -> None:
+        oai_secret = "sk-adv-http-oai-8101"
+        lib_pw = "pw-adv-http-lib-8102"
+
+        with (
+            MockLibraryServer(password=lib_pw) as lib_srv,
+            MockLLMServer() as llm_srv,
+            RunningGlossServer(enable_scheduler=False, seed_if_empty=True) as srv,
+        ):
+            srv.request_json(
+                "PUT",
+                "/api/settings",
+                {
+                    "frontier": {"provider": "openai", "model": "gpt-4.1", "base_url": llm_srv.base_url},
+                    "fast": {"provider": "openai", "model": "gpt-4.1-mini", "base_url": llm_srv.base_url},
+                    "api_keys": {"openai": oai_secret},
+                    "library_url": lib_srv.base_url,
+                    "library_password": lib_pw,
+                },
+            )
+            # Connect Library over HTTP so live OAuth access_token & refresh_token exist in secrets.json
+            c_st, c_res = srv.request_json("POST", "/api/library/connect", {"force_reauth": False})
+            self.assertEqual(c_st, 200)
+            self.assertTrue(c_res["connected"])
+            assert srv.app is not None
+            oauth_sess = srv.app.config.get_library_credentials()["oauth_session"]
+            access_tok = oauth_sess["access_token"]
+            refresh_tok = oauth_sess["refresh_token"]
+            all_secrets = (oai_secret, lib_pw, access_tok, refresh_tok)
+
+            _, papers = srv.request_json("GET", "/api/papers")
+            paper_id = papers["papers"][0]["id"]
+            _, paper = srv.request_json("GET", f"/api/papers/{paper_id}")
+            sec0_id = paper["sections"][0]["id"]
+            para0_id = paper["sections"][0]["paragraphs"][0]["id"]
+            pt0_id = paper["sections"][0]["paragraphs"][0]["parts"][0]["id"]
+
+            # 1. Strict boolean rejection ('false' -> 400 validation_error, zero side effects / zero LLM calls)
+            llm_srv.requests.clear()
+            boolean_cases = [
+                ("POST", f"/api/papers/{paper_id}/parse-outline", {"raw_text": "I. S\n - P", "apply": "false"}),
+                ("POST", f"/api/parts/{pt0_id}/insert-bridge", {"use_ai": "false"}),
+                ("POST", f"/api/parts/{pt0_id}/suggest-readings", {"include_concordance": "false"}),
+                ("POST", f"/api/paragraphs/{para0_id}/rollup", {"use_ai": "false"}),
+                ("POST", f"/api/paragraphs/{para0_id}/rollup", {"force": "false"}),
+                ("POST", f"/api/papers/{paper_id}/accuracy-sweep", {"force": "false"}),
+                ("POST", f"/api/parts/{pt0_id}/accuracy-check", {"force": "false"}),
+                ("POST", "/api/scheduler/run-now", {"force": "false"}),
+                ("POST", f"/api/papers/{paper_id}/generate-examples", {"only_missing": "false"}),
+                ("POST", f"/api/sections/{sec0_id}/generate-examples", {"only_missing": "false"}),
+                ("POST", "/api/library/connect", {"force_reauth": "false"}),
+            ]
+            for method, route, payload in boolean_cases:
+                with self.subTest(route=route, payload=payload):
+                    b_st, b_err = srv.request_json(method, route, payload)
+                    self.assertEqual(b_st, 400)
+                    self.assertEqual(b_err["code"], "validation_error")
+            self.assertEqual(len(llm_srv.requests), 0)
+
+            # 2. HTTP 200 degraded warnings & persisted SQLite quote details scrub ALL secrets + OAuth tokens
+            q_exact = "Diffeomorphic models represent the same physical situation."
+            srv.request_json("PATCH", f"/api/parts/{pt0_id}", {"draft_text": f'Earman writes "{q_exact}"'})
+            srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/readings",
+                {
+                    "scope_type": "section",
+                    "scope_id": sec0_id,
+                    "kind": "pages",
+                    "doc_id": "earman-norton-1987",
+                    "doc_title": "Earman & Norton (1987)",
+                    "locator": "p. 518",
+                    "content_text": q_exact,
+                    "pull": False,
+                },
+            )
+
+            secret_leak_str = f"tokens=({access_tok},{refresh_tok},{lib_pw},{oai_secret})"
+
+            def leaky_mcp_hook(tool_name: str, args: dict[str, Any]) -> str | None:
+                if tool_name == "concordance":
+                    raise RuntimeError(f"unused")
+                if tool_name == "verify_quote":
+                    return json.dumps(
+                        {
+                            "status": "exact",
+                            "doc_id": args.get("doc_id"),
+                            "printed_page": "518",
+                            "detail": f"EXACT MATCH {secret_leak_str}",
+                        }
+                    )
+                return None
+
+            # Degraded concordance error on suggest-readings + leaky verify_quote detail on verify-quotes
+            orig_conc = srv.app.library.concordance
+            srv.app.library.concordance = lambda *a, **kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
+                srv.app.library._scrub_test_exc(secret_leak_str)
+                if hasattr(srv.app.library, "_scrub_test_exc")
+                else __import__("gloss.library_mcp", fromlist=["LibraryToolError"]).LibraryToolError(
+                    f"Concordance failed {secret_leak_str}"
+                )
+            )
+            lib_srv.tool_hook = leaky_mcp_hook
+            try:
+                sr_deg_st, sr_deg = srv.request_json("POST", f"/api/parts/{pt0_id}/suggest-readings", {})
+                vq_deg_st, vq_deg = srv.request_json("POST", f"/api/parts/{pt0_id}/verify-quotes", {})
+                lvq_st, lvq_res = srv.request_json(
+                    "POST",
+                    "/api/library/verify-quote",
+                    {"doc_id": "earman-norton-1987", "quote": q_exact},
+                )
+            finally:
+                srv.app.library.concordance = orig_conc  # type: ignore[method-assign]
+                lib_srv.tool_hook = None
+
+            self.assertEqual(sr_deg_st, 200)
+            self.assertTrue(sr_deg["warnings"])
+            self.assertEqual(vq_deg_st, 200)
+            self.assertEqual(lvq_st, 200)
+
+            for http_payload in (json.dumps(sr_deg), json.dumps(vq_deg), json.dumps(lvq_res)):
+                for s in all_secrets:
+                    self.assertNotIn(s, http_payload)
+                self.assertIn("[REDACTED]", http_payload)
+
+            with srv.app.db.read_conn() as rconn:
+                persisted_qv = rconn.execute(
+                    "SELECT quote_verifications FROM parts WHERE id = ?", (pt0_id,)
+                ).fetchone()["quote_verifications"]
+            for s in all_secrets:
+                self.assertNotIn(s, persisted_qv)
+            self.assertIn("[REDACTED]", persisted_qv)
+
+            # 3. HTTP parse-outline on I./A./B./C./D. + mixed Markdown+prose, and empty-section/stale-quote exports
+            mixed_outline = (
+                "## 1. Mixed Markdown Prose Section\n"
+                "### Paragraph 1: First Move\n"
+                "First prose sentence on manifold M. Second prose sentence on diffeomorphism d.\n"
+                "### Paragraph 2: Second Move\n"
+                "- Explicit bullet step.\n"
+            )
+            po_mix_st, po_mix = srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/parse-outline",
+                {"raw_text": mixed_outline, "mode": "deterministic", "apply": False},
+            )
+            self.assertEqual(po_mix_st, 200)
+            self.assertEqual(po_mix["summary"], {"section_count": 1, "paragraph_count": 2, "part_count": 3})
+
+            # Edit pt0_id removing q_exact, add an empty jobless section with a section reading, and check HTTP exports
+            srv.request_json(
+                "PATCH",
+                f"/api/parts/{pt0_id}",
+                {"draft_text": "Paraphrased without direct quotation."},
+            )
+            _, empty_sec = srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/sections",
+                {"title": "IV. Empty Appendix", "job": "", "init_children": False},
+            )
+            srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/readings",
+                {
+                    "scope_type": "section",
+                    "scope_id": empty_sec["id"],
+                    "kind": "pages",
+                    "doc_id": "maudlin-1988",
+                    "doc_title": "Maudlin (1988)",
+                    "locator": "p. 86",
+                    "content_text": "Appendix reading.",
+                    "pull": False,
+                },
+            )
+
+            _, _, exp_md_raw = srv.request(
+                "GET",
+                f"/api/papers/{paper_id}/export?format=markdown&mode=annotated&include_footnotes=1",
+            )
+            exp_md = exp_md_raw.decode("utf-8")
+            self.assertNotIn("verified exact quote", exp_md)
+            md_body, _, md_defs = exp_md.partition("\n---\n")
+            for num in re.findall(r"^\[\^(\d+)\]:", md_defs, flags=re.MULTILINE):
+                self.assertIn(f"[^{num}]", md_body)
+
+            _, _, exp_tex_raw = srv.request(
+                "GET",
+                f"/api/papers/{paper_id}/export?format=latex&mode=annotated&include_footnotes=1",
+            )
+            exp_tex = exp_tex_raw.decode("utf-8")
+            self.assertNotIn("verified exact quote", exp_tex)
+            self.assertIn(r"\section{Empty Appendix}", exp_tex)
+            self.assertIn(r"\footnote{Maudlin (1988), p. 86}", exp_tex)
 
 
 if __name__ == "__main__":

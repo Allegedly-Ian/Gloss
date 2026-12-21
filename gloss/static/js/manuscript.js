@@ -109,10 +109,13 @@ function createFootnoteCollector(paper) {
     const add = (n) => {
       if (n !== null && !nums.includes(n)) nums.push(n);
     };
+    const normDraft = String(pt.draft_text || "").trim().replace(/\s+/g, " ");
     for (const qv of pt.quote_verifications || []) {
       if (!qv || typeof qv !== "object") continue;
       const mt = String(qv.best_match || qv.match_type || "").toLowerCase();
       if (mt !== "exact" && mt !== "near") continue;
+      const qNorm = String(qv.quote || "").trim().replace(/\s+/g, " ");
+      if (!normDraft || !qNorm || !normDraft.includes(qNorm)) continue;
       const src = qv.matched_doc_title || qv.doc_title || qv.matched_doc_id || qv.doc_id || "";
       const did = qv.matched_doc_id || qv.doc_id || "";
       const page = qv.page || qv.locator || "";
@@ -274,13 +277,31 @@ export function renderManuscriptPreview() {
           `);
         });
 
+        if (footnotes && combinedParaNums.length > 0) {
+          partHtmls.push(
+            `<div class="ms-annotated-job ms-annotated-para-job"><strong>Scoped Readings:</strong> ${recordMarkers(
+              combinedParaNums
+            )}</div>`
+          );
+          combinedParaNums = [];
+        }
+
         paraHtmls.push(`<div class="ms-annotated-para">${paraJobHtml}${partHtmls.join("")}</div>`);
       });
+
+      const remSecHtml =
+        footnotes && secNums.length > 0
+          ? `<div class="ms-annotated-job ms-annotated-sec-job"><strong>Section Readings:</strong> ${recordMarkers(
+              secNums
+            )}</div>`
+          : "";
+      secNums = [];
 
       html.push(`
         <section class="ms-section ms-section-annotated">
           <h2 class="ms-section-title">${escapeHtml(sec.title || `Section ${sIdx + 1}`)}</h2>
           ${secJobHtml}
+          ${remSecHtml}
           ${paraHtmls.join("")}
         </section>
       `);

@@ -313,11 +313,14 @@ _RAW_SECTION_LABEL_RE = re.compile(
     re.IGNORECASE,
 )
 _RAW_ROMAN_UPPER_RE = re.compile(
-    r"^((?:M{0,3})(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))\s*([.):]|[\-\u2013\u2014]\s)\s*(.+)$"
+    r"^((?:X{0,3})(?:IX|IV|V?I{0,3}))\s*([.):]|[\-\u2013\u2014]\s)\s*(.+)$"
 )
 _RAW_DECIMAL_SUB_RE = re.compile(r"^(\d+\.\d+(?:\.\d+)*)\s*[.):\-\u2013\u2014]?\s+(.+)$")
 _RAW_NUMBER_RE = re.compile(r"^(\d+)\s*[.):]\s+(.+)$")
-_RAW_ALPHA_UPPER_RE = re.compile(r"^([A-Z])\s*[.):]\s+(.+)$")
+_RAW_ALPHA_UPPER_RE = re.compile(r"^([A-Z])\s*([.):])\s+(.+)$")
+_SCHOLAR_INITIAL_BODY_RE = re.compile(
+    r"^(?:[A-Z]\.\s+[A-Z]|[A-Z][a-zA-Z\-]+\s*\(\d{4}[a-z]?(?:[,;)\s]))"
+)
 _RAW_ROMAN_LOWER_RE = re.compile(r"^((?:x{0,2})(?:ix|iv|v?i{1,3}))\s*[.):]\s+(.+)$")
 _RAW_ALPHA_LOWER_RE = re.compile(r"^([a-z])\s*[.):]\s+(.+)$")
 _RAW_BULLET_RE = re.compile(r"^(?:[-*+\u2022\u2013\u2014])\s+(.+)$")
@@ -467,9 +470,16 @@ def _classify_messy_line(raw_line: str) -> tuple[int, str, str, str]:
     m_rom_u = _RAW_ROMAN_UPPER_RE.match(text)
     if m_rom_u and m_rom_u.group(1):
         roman = m_rom_u.group(1)
+        delim = m_rom_u.group(2)
         body = m_rom_u.group(3).strip()
-        # Distinguish "I." as Roman numeral section header at indent 0-2 from indented "I." or pronoun.
-        if body and (len(roman) > 1 or indent <= 2):
+        is_scholar_init = (
+            len(roman) == 1
+            and delim.startswith(".")
+            and bool(_SCHOLAR_INITIAL_BODY_RE.match(body))
+        )
+        # Single-letter Roman numerals (I, V, X) are top-level sections only at indent 0;
+        # indented single letters ('  C.', '  D.', '  I.') classify as alpha_upper paragraphs.
+        if body and not is_scholar_init and (len(roman) > 1 or indent == 0):
             return indent, "roman_upper", f"{roman}.", f"{roman}. {body}"
 
     m_dec = _RAW_DECIMAL_SUB_RE.match(text)
@@ -478,7 +488,12 @@ def _classify_messy_line(raw_line: str) -> tuple[int, str, str, str]:
 
     m_alpha_u = _RAW_ALPHA_UPPER_RE.match(text)
     if m_alpha_u:
-        return indent, "alpha_upper", f"{m_alpha_u.group(1)}.", m_alpha_u.group(2).strip()
+        letter = m_alpha_u.group(1)
+        delim = m_alpha_u.group(2)
+        body = m_alpha_u.group(3).strip()
+        if delim == "." and _SCHOLAR_INITIAL_BODY_RE.match(body):
+            return indent, "prose", "", text
+        return indent, "alpha_upper", f"{letter}.", body
 
     m_num = _RAW_NUMBER_RE.match(text)
     if m_num:
@@ -495,9 +510,13 @@ def _classify_messy_line(raw_line: str) -> tuple[int, str, str, str]:
     m_bul = _RAW_BULLET_RE.match(text)
     if m_bul:
         b_txt = m_bul.group(1).strip()
-        m_pt = _PART_HEADING_PREFIX_RE.match(b_txt)
-        if m_pt:
-            b_txt = m_pt.group(1).strip()
+        m_job_bul = _JOB_LINE_RE.match(b_txt)
+        if m_job_bul:
+            b_txt = m_job_bul.group(1).strip()
+        else:
+            m_pt = _PART_HEADING_PREFIX_RE.match(b_txt)
+            if m_pt:
+                b_txt = m_pt.group(1).strip()
         return indent, "bullet", "-", b_txt
 
     # Short colon-terminated heading at top level (e.g., "Introduction:" or "OBJECTIONS:")
@@ -514,6 +533,8 @@ def _collect_leaf_parts(node: dict[str, Any]) -> list[dict[str, str]]:
     prose_blocks = node.get("prose_blocks") or []
 
     if children:
+        for blk in prose_blocks:
+            parts.extend(_prose_block_to_parts(blk))
         for ch in children:
             parts.extend(_collect_leaf_parts(ch))
         if not parts and node.get("text"):
@@ -551,6 +572,34 @@ def _collect_leaf_parts(node: dict[str, Any]) -> list[dict[str, str]]:
     return parts
 
 
+def _is_strict_markdown_only(raw: str) -> bool:
+    """Return True iff every non-empty body line is handled natively by `_parse_markdown_outline`."""
+    in_body = False
+    saw_title_fallback = False
+    for raw_line in raw.splitlines():
+        line = raw_line.rstrip()
+        if not line.strip():
+            continue
+        if _H1_RE.match(line) and not in_body:
+            continue
+        if _H2_RE.match(line) or _H3_RE.match(line) or _H4_RE.match(line):
+            in_body = True
+            continue
+        if not in_body and (_THESIS_LINE_RE.match(line) or _AUTHOR_LINE_RE.match(line)):
+            continue
+        if _EXAMPLE_LINE_RE.match(line) or _DRAFT_LINE_RE.match(line) or _JOB_LINE_RE.match(line):
+            continue
+        if _BULLET_RE.match(line):
+            in_body = True
+            continue
+        if not in_body and not saw_title_fallback:
+            saw_title_fallback = True
+            continue
+        # Plain prose or Roman/alpha markers would be dropped by `_parse_markdown_outline`.
+        return False
+    return True
+
+
 def parse_raw_outline_deterministic(
     raw_text: str | dict[str, Any],
     *,
@@ -572,12 +621,12 @@ def parse_raw_outline_deterministic(
         if isinstance(parsed_json, dict) and isinstance(parsed_json.get("sections"), list):
             return _normalize_json_tree(parsed_json)
 
-    # Delegate cleanly to the strict Markdown parser when standard `##` + `###`/`-` structure is present.
+    # Delegate cleanly to the strict Markdown parser only when no prose/Roman/alpha lines would be dropped.
     has_h2 = bool(re.search(r"^\s*##\s+", stripped_all, re.MULTILINE))
     has_h3_or_bullet = bool(
         re.search(r"^\s*(?:###\s+|####\s+|[-*+]\s+|\d+[.)]\s+)", stripped_all, re.MULTILINE)
     )
-    if has_h2 and has_h3_or_bullet:
+    if has_h2 and has_h3_or_bullet and _is_strict_markdown_only(stripped_all):
         try:
             md_parsed = _parse_markdown_outline(stripped_all)
             if md_parsed["title"] == "Imported Philosophy Outline" and fallback_title.strip():
@@ -639,6 +688,33 @@ def parse_raw_outline_deterministic(
             continue
 
         indent, kind, label, text = _classify_messy_line(line)
+        # Keep unindented single-letter 'I.', 'V.', 'X.' inside an active alphabetical run (H. -> I., U. -> V.).
+        if kind == "roman_upper" and len(label) == 2 and label[0] in ("I", "V", "X"):
+            prev_alpha = next(
+                (
+                    t["label"][0]
+                    for t in reversed(tokens)
+                    if t["kind"] not in ("prose", "meta_job", "meta_example", "meta_draft")
+                ),
+                "",
+            )
+            prev_struct = next(
+                (
+                    t
+                    for t in reversed(tokens)
+                    if t["kind"] not in ("prose", "meta_job", "meta_example", "meta_draft")
+                ),
+                None,
+            )
+            if (
+                prev_struct is not None
+                and prev_struct["kind"] == "alpha_upper"
+                and ord(label[0]) == ord(prev_alpha) + 1
+            ):
+                kind = "alpha_upper"
+                prefix = f"{label} "
+                if text.startswith(prefix):
+                    text = text[len(prefix) :].strip()
         started_body = True
         tokens.append(
             {
@@ -886,10 +962,10 @@ def parse_raw_outline_deterministic(
                 if has_grandchildren:
                     for ch in children:
                         ch_parts: list[dict[str, Any]] = []
-                        for gc in ch["children"]:
-                            ch_parts.extend(_collect_leaf_parts(gc))
                         for blk in ch["prose_blocks"]:
                             ch_parts.extend(_prose_block_to_parts(blk))
+                        for gc in ch["children"]:
+                            ch_parts.extend(_collect_leaf_parts(gc))
                         if not ch_parts:
                             ch_parts.append(
                                 {

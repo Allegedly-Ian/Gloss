@@ -8,8 +8,11 @@ from typing import Any
 from .db import ValidationError
 
 _LATEX_LEADING_SEC_NUM_RE = re.compile(
-    r"^\s*(?:Section\s+)?\d+(?:\.\d+)*\s*[.:)\-\u2013\u2014]\s*",
-    re.IGNORECASE,
+    r"^\s*(?:"
+    r"(?i:Section\s+)?\d+(?:\.\d+)*\s*[.:)\-\u2013\u2014]\s*"
+    r"|(?i:Section\s+(?:(?:X{0,3})(?:IX|IV|V?I{1,3})|(?:X{1,3})(?:IX|IV|V?I{0,3})))\s*[.:)\-\u2013\u2014]\s*"
+    r"|(?:(?:X{0,3})(?:IX|IV|V?I{1,3})|(?:X{1,3})(?:IX|IV|V?I{0,3}))\s*[.:)]\s+"
+    r")"
 )
 
 _LATEX_CHAR_MAP: dict[str, str] = {
@@ -190,12 +193,16 @@ class _FootnoteRegistry:
             if num is not None and num not in nums:
                 nums.append(num)
 
-        # 1. Verified direct quotes (exact or near match against PDF Library)
+        # 1. Verified direct quotes (exact or near match currently present in draft_text)
+        norm_draft = " ".join(str(part.get("draft_text") or "").split())
         for qv in part.get("quote_verifications") or []:
             if not isinstance(qv, dict):
                 continue
             match_type = str(qv.get("best_match") or qv.get("match_type") or "").strip().lower()
             if match_type not in ("exact", "near"):
+                continue
+            q_norm = " ".join(str(qv.get("quote") or "").split()).strip()
+            if not norm_draft or not q_norm or q_norm not in norm_draft:
                 continue
             src = str(
                 qv.get("matched_doc_title")
@@ -420,6 +427,17 @@ def render_paper_markdown(
                         lines.append("")
                         lines.append(f"- **Accuracy ({status.upper()}):** {acc_summary}")
 
+                if footnotes is not None and combined_para_nums:
+                    lines.append(
+                        f"> **Scoped Readings:** {footnotes.format_md_markers(combined_para_nums)}"
+                    )
+                    combined_para_nums = []
+
+            if footnotes is not None and sec_nums:
+                lines.append("")
+                lines.append(f"> **Section Readings:** {footnotes.format_md_markers(sec_nums)}")
+                sec_nums = []
+
         if footnotes is not None:
             paper_nums = footnotes.collect_for_scope("paper", paper_id)
             if paper_nums:
@@ -597,6 +615,18 @@ def render_paper_latex(
                         lines.append(
                             rf"\noindent\textit{{Accuracy ({escape_latex(status.upper())}): {escape_latex(acc_summary)}}}\par"
                         )
+
+                if footnotes is not None and combined_para_nums:
+                    rem_para_fn = footnotes.format_tex_footnotes(combined_para_nums)
+                    combined_para_nums = []
+                    if rem_para_fn:
+                        lines.append(rf"\noindent\textbf{{Scoped Readings}}{rem_para_fn}\par")
+
+            if footnotes is not None and sec_nums:
+                rem_sec_fn = footnotes.format_tex_footnotes(sec_nums)
+                sec_nums = []
+                if rem_sec_fn:
+                    lines.append(rf"\noindent\textbf{{Section Readings}}{rem_sec_fn}\par")
 
         if footnotes is not None:
             paper_nums = footnotes.collect_for_scope("paper", paper_id)

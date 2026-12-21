@@ -679,7 +679,12 @@ def compute_paragraph_rollup_hash(
             if isinstance(fb.get("job_state"), str):
                 fb_state = fb["job_state"].strip().lower()
             elif isinstance(fb.get("complete_for_job"), bool):
-                fb_state = "satisfied" if fb["complete_for_job"] else "partial"
+                has_draft = bool(str(pt.get("draft_text") or "").strip())
+                fb_state = (
+                    "satisfied"
+                    if fb["complete_for_job"]
+                    else ("partial" if has_draft else "not_started")
+                )
         part_entries.append(
             {
                 "pos": int(pt.get("position", idx)),
