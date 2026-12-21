@@ -7,8 +7,10 @@ import re
 import unittest
 
 from gloss import text_metrics
+from gloss.db import compute_paragraph_job_rollup
 from gloss.server import STATIC_DIR
 from gloss.text_metrics import (
+    compute_paragraph_rollup_hash,
     compute_part_grade_hash,
     compute_readings_digest,
     count_academic_sentences,
@@ -367,6 +369,97 @@ class TextMetricsTests(unittest.TestCase):
                 len(split_academic_sentences(sample)),
                 count_academic_sentences(sample),
             )
+
+    def test_paragraph_rollup_hash_matches_legacy_complete_for_job_semantics(self) -> None:
+        # Legacy {complete_for_job: False} on empty/whitespace draft_text MUST hash identically
+        # to modern {job_state: "not_started"}, matching compute_paragraph_job_rollup().
+        for empty_draft in ("", "   \n\t "):
+            legacy_empty = [
+                {
+                    "id": 1,
+                    "position": 0,
+                    "job": "State the hole diffeomorphism.",
+                    "draft_text": empty_draft,
+                    "sentence_count": 0,
+                    "coach_feedback": {"complete_for_job": False},
+                }
+            ]
+            modern_empty = [
+                {
+                    "id": 1,
+                    "position": 0,
+                    "job": "State the hole diffeomorphism.",
+                    "draft_text": empty_draft,
+                    "sentence_count": 0,
+                    "coach_feedback": {"job_state": "not_started"},
+                }
+            ]
+            blank_state_empty = [
+                {
+                    "id": 1,
+                    "position": 0,
+                    "job": "State the hole diffeomorphism.",
+                    "draft_text": empty_draft,
+                    "sentence_count": 0,
+                    "coach_feedback": {"job_state": "  ", "complete_for_job": False},
+                }
+            ]
+            self.assertEqual(
+                compute_paragraph_job_rollup(legacy_empty)["not_started_parts"],
+                1,
+            )
+            self.assertEqual(
+                compute_paragraph_job_rollup(legacy_empty)["partial_parts"],
+                0,
+            )
+            h_legacy = compute_paragraph_rollup_hash("Define the hole argument.", legacy_empty)
+            h_modern = compute_paragraph_rollup_hash("Define the hole argument.", modern_empty)
+            h_blank = compute_paragraph_rollup_hash("Define the hole argument.", blank_state_empty)
+            self.assertEqual(h_legacy, h_modern)
+            self.assertEqual(h_blank, h_modern)
+
+        # On non-empty draft_text, legacy {complete_for_job: False} maps to 'partial',
+        # and {complete_for_job: True} maps to 'satisfied'.
+        legacy_partial = [
+            {
+                "id": 1,
+                "position": 0,
+                "job": "State the hole diffeomorphism.",
+                "draft_text": "Consider active diffeomorphism d.",
+                "sentence_count": 1,
+                "coach_feedback": {"complete_for_job": False},
+            }
+        ]
+        modern_partial = [
+            {**legacy_partial[0], "coach_feedback": {"job_state": "partial"}}
+        ]
+        self.assertEqual(
+            compute_paragraph_job_rollup(legacy_partial)["partial_parts"],
+            1,
+        )
+        self.assertEqual(
+            compute_paragraph_rollup_hash("Define the hole argument.", legacy_partial),
+            compute_paragraph_rollup_hash("Define the hole argument.", modern_partial),
+        )
+
+        legacy_sat = [
+            {**legacy_partial[0], "coach_feedback": {"complete_for_job": True}}
+        ]
+        modern_sat = [
+            {**legacy_partial[0], "coach_feedback": {"job_state": "satisfied"}}
+        ]
+        self.assertEqual(
+            compute_paragraph_job_rollup(legacy_sat)["satisfied_parts"],
+            1,
+        )
+        self.assertEqual(
+            compute_paragraph_rollup_hash("Define the hole argument.", legacy_sat),
+            compute_paragraph_rollup_hash("Define the hole argument.", modern_sat),
+        )
+        self.assertNotEqual(
+            compute_paragraph_rollup_hash("Define the hole argument.", legacy_partial),
+            compute_paragraph_rollup_hash("Define the hole argument.", legacy_sat),
+        )
 
 
 if __name__ == "__main__":

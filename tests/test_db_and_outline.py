@@ -2519,6 +2519,172 @@ Putnam (1967, p. 242) leverages tilted hyperplanes to deduce eternalism. Stein (
         self.assertIn(r"\footnote{Earman (1989), p. 46}", ann_tex)
         self.assertIsNone(re.search(r"(?<!\\)[%&$#_]", ann_tex))
 
+    def test_idempotent_quote_timestamp_backfill_on_v3_and_short_quote_split_merge_and_scholar_prose(
+        self,
+    ) -> None:
+        # 1. Already-v3 DB with NULL quote_verified_at/quote_checked_at, non-NULL accuracy_checked_at,
+        #    and non-empty quote_verifications idempotently backfills on reopen (leaving '[]' NULL).
+        with tempfile.TemporaryDirectory(prefix="gloss-v3-backfill-") as tmpdir:
+            v3_path = Path(tmpdir) / "v3_backfill.db"
+            db1 = Database(v3_path)
+            paper = db1.create_paper("Backfill Paper", init_structure=False)
+            sec = db1.create_section(paper["id"], "1. Sec", init_children=False)
+            para = db1.create_paragraph(sec["id"], job="Para", init_children=False)
+            pt_with_qv = db1.create_part(para["id"], job="Has quote", draft_text='See "bare manifold".')
+            pt_empty_qv = db1.create_part(para["id"], job="No quote", draft_text="Plain paraphrase.")
+            acc_ts = "2026-01-15T10:00:00.000+00:00"
+            with db1.write_tx() as wconn:
+                wconn.execute(
+                    """
+                    UPDATE parts
+                    SET quote_verifications = ?,
+                        quote_verified_at = NULL,
+                        quote_checked_at = NULL,
+                        accuracy_checked_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        json.dumps([{"quote": "bare manifold", "best_match": "exact", "page": "518"}]),
+                        acc_ts,
+                        pt_with_qv["id"],
+                    ),
+                )
+                wconn.execute(
+                    """
+                    UPDATE parts
+                    SET quote_verifications = '[]',
+                        quote_verified_at = NULL,
+                        quote_checked_at = NULL,
+                        accuracy_checked_at = ?
+                    WHERE id = ?
+                    """,
+                    (acc_ts, pt_empty_qv["id"]),
+                )
+            self.assertEqual(db1.get_schema_version(), SCHEMA_VERSION)
+
+            # Reopen -> idempotent backfill populates pt_with_qv and keeps pt_empty_qv NULL
+            db2 = Database(v3_path)
+            p_filled = db2.get_part(pt_with_qv["id"])
+            p_empty = db2.get_part(pt_empty_qv["id"])
+            self.assertEqual(p_filled["quote_verified_at"], acc_ts)
+            self.assertEqual(p_filled["quote_checked_at"], acc_ts)
+            self.assertIsNone(p_empty["quote_verified_at"])
+            self.assertIsNone(p_empty["quote_checked_at"])
+
+            # 2. Short (<20 char) direct quotes survive split_part() and merge_parts() with tie-breaking dedup
+            short_q = "bare manifold"
+            pt_short = db2.create_part(
+                para["id"],
+                job="Short quote part",
+                draft_text=f'Earman critiques "{short_q}". Maudlin agrees.',
+            )
+            db2.save_part_quote_verifications(
+                pt_short["id"],
+                expected_draft_text=pt_short["draft_text"],
+                quote_verifications=[{"quote": short_q, "best_match": "exact", "page": ""}],
+            )
+            sp = db2.split_part(pt_short["id"], sentence_index=1)
+            self.assertEqual([q["quote"] for q in sp["left_part"]["quote_verifications"]], [short_q])
+            self.assertIsNotNone(sp["left_part"]["quote_verified_at"])
+            self.assertEqual(sp["right_part"]["quote_verifications"], [])
+            self.assertIsNone(sp["right_part"]["quote_verified_at"])
+
+            # Give right half the same quote WITH a page locator and merge -> prefers entry with page!
+            db2.update_part(sp["right_part"]["id"], draft_text=f'Maudlin also rejects "{short_q}".')
+            db2.save_part_quote_verifications(
+                sp["right_part"]["id"],
+                expected_draft_text=f'Maudlin also rejects "{short_q}".',
+                quote_verifications=[{"quote": short_q, "best_match": "exact", "page": "86"}],
+            )
+            mg = db2.merge_parts(sp["left_part"]["id"], direction="next")
+            self.assertEqual(len(mg["part"]["quote_verifications"]), 1)
+            self.assertEqual(mg["part"]["quote_verifications"][0]["page"], "86")
+
+            # Verify non-empty update_part() does NOT clear existing quote_verifications
+            edited = db2.update_part(mg["part"]["id"], draft_text="Non-empty edited prose without quotes.")
+            self.assertEqual(len(edited["quote_verifications"]), 1)
+
+        # 3. Multi-sentence indent-0 scholar-initial prose (without year citations) + rich author patterns
+        for prose_line in (
+            "W. V. O. Quine critiques bloated modal commitments.",
+            "J. Earman (1989) frames the hole argument.",
+            "D. Lewis (1986) defends modal realism.",
+            "J. Earman rejects bare manifold substantivalism. He endorses Leibniz Equivalence.",
+            "D. Lewis defends counterpart theory. Bare haecceitism collapses.",
+            "I. Newton describes the rotating bucket in the Scholium. Water becomes concave.",
+            "V. Fock analyzed harmonic coordinates. His account challenged general covariance.",
+            "J. Earman et al. (1987) reject bare points.",
+            "N. Kemp Smith (1929) translates Kant's Critique.",
+            "B. van Fraassen (1980) defends constructive empiricism.",
+            "A. Einstein, B. Podolsky, and N. Rosen (1935) formulate EPR.",
+            "I. Newton (1687/1999) introduces the bucket.",
+        ):
+            with self.subTest(prose_line=prose_line):
+                _, kind, _, txt = _classify_messy_line(prose_line)
+                self.assertEqual(kind, "prose")
+                self.assertEqual(txt, prose_line)
+
+        pure_scholar_notes = (
+            "J. Earman rejects bare manifold substantivalism. He endorses Leibniz Equivalence.\n\n"
+            "I. Newton introduces the rotating bucket. Water climbs the bucket walls.\n"
+        )
+        parsed_notes = parse_raw_outline_deterministic(pure_scholar_notes, fallback_title="Scholar Notes")
+        self.assertEqual(len(parsed_notes["sections"]), 1)
+        self.assertEqual(len(parsed_notes["sections"][0]["paragraphs"]), 2)
+        self.assertEqual(
+            [pt["job"] for pt in parsed_notes["sections"][0]["paragraphs"][0]["parts"]],
+            [
+                "J. Earman rejects bare manifold substantivalism.",
+                "He endorses Leibniz Equivalence.",
+            ],
+        )
+        self.assertEqual(
+            [pt["job"] for pt in parsed_notes["sections"][0]["paragraphs"][1]["parts"]],
+            [
+                "I. Newton introduces the rotating bucket.",
+                "Water climbs the bucket walls.",
+            ],
+        )
+
+        # 4. Numbered sections with indented C./D./I./V./X. paragraphs stay nested under enclosing section
+        num_sec_outline = (
+            "1. Core Debate\n"
+            "  A. Alpha move\n"
+            "    - Detail A.\n"
+            "  B. Beta move\n"
+            "  C. Gamma move\n"
+            "  D. Delta move\n"
+            "  I. Iota move\n"
+            "  V. Vee move\n"
+            "  X. Ex move\n"
+            "2. Closing Reply\n"
+            "  A. Final point\n"
+        )
+        t_num = parse_raw_outline_deterministic(num_sec_outline)
+        self.assertEqual([s["title"] for s in t_num["sections"]], ["1. Core Debate", "2. Closing Reply"])
+        self.assertEqual(
+            [p["job"] for p in t_num["sections"][0]["paragraphs"]],
+            ["Alpha move", "Beta move", "Gamma move", "Delta move", "Iota move", "Vee move", "Ex move"],
+        )
+        self.assertEqual([p["job"] for p in t_num["sections"][1]["paragraphs"]], ["Final point"])
+
+        # 5. strip_leading_section_number() extended Roman/Sec prefixes vs untouched normal/hyphenated words
+        for raw_title, expected in (
+            ("I. The Hole Argument", "The Hole Argument"),
+            ("II. Maudlin's Reply", "Maudlin's Reply"),
+            ("Section II: Objections", "Objections"),
+            ("Sec. II: Objections", "Objections"),
+            ("II - Replies", "Replies"),
+            ("II \u2014 Replies", "Replies"),
+            ("In Defense of Presentism", "In Defense of Presentism"),
+            ("I-language and Syntax", "I-language and Syntax"),
+            ("V-shaped Trajectories", "V-shaped Trajectories"),
+            ("X-ray Astronomy", "X-ray Astronomy"),
+            ("I.E. Notation", "I.E. Notation"),
+        ):
+            with self.subTest(raw_title=raw_title):
+                self.assertEqual(strip_leading_section_number(raw_title), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

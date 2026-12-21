@@ -319,10 +319,14 @@ _RAW_ROMAN_UPPER_RE = re.compile(
 _RAW_DECIMAL_SUB_RE = re.compile(r"^(\d+\.\d+(?:\.\d+)*)\s*[.):\-\u2013\u2014]?\s+(.+)$")
 _RAW_NUMBER_RE = re.compile(r"^(\d+)\s*[.):]\s+(.+)$")
 _RAW_ALPHA_UPPER_RE = re.compile(r"^([A-Z])\s*([.):])\s+(.+)$")
+_SCHOLAR_SURNAME_PART = r"(?:(?:van|von|de|del|della|du|la|le|di|da)\s+)?[A-Z][a-zA-Z'\-\u2019]+"
 _SCHOLAR_INITIAL_BODY_RE = re.compile(
     r"^(?:"
     r"[A-Z]\.\s+[A-Z]"
-    r"|[A-Z][a-zA-Z'\-\u2019]+(?:\s+(?:and|&)\s+(?:[A-Z]\.\s+)?[A-Z][a-zA-Z'\-\u2019]+)?\s*\(\d{4}[a-z]?(?:[,;)\s])"
+    rf"|{_SCHOLAR_SURNAME_PART}(?:\s+{_SCHOLAR_SURNAME_PART})?"
+    rf"(?:\s*,\s*(?:[A-Z]\.\s+)*{_SCHOLAR_SURNAME_PART}(?:\s+{_SCHOLAR_SURNAME_PART})?)*"
+    rf"(?:\s+et\s+al\.|\s*,?\s*(?:and|&)\s+(?:[A-Z]\.\s+)*{_SCHOLAR_SURNAME_PART}(?:\s+{_SCHOLAR_SURNAME_PART})?)?"
+    r"\s*[\(\[]\d{4}[a-z]?(?:[,;)\]\s/\-\u2013])"
     r")"
 )
 _RAW_ROMAN_LOWER_RE = re.compile(r"^((?:x{0,2})(?:ix|iv|v?i{1,3}))\s*[.):]\s+(.+)$")
@@ -478,8 +482,11 @@ def _classify_messy_line(raw_line: str) -> tuple[int, str, str, str]:
         body = m_rom_u.group(3).strip()
         is_scholar_init = (
             len(roman) == 1
-            and delim.startswith(".")
-            and bool(_SCHOLAR_INITIAL_BODY_RE.match(body))
+            and delim == "."
+            and (
+                bool(_SCHOLAR_INITIAL_BODY_RE.match(body))
+                or (indent == 0 and len(split_academic_sentences(body)) >= 2)
+            )
         )
         # Single-letter Roman numerals (I, V, X) are top-level sections only at indent 0;
         # indented single letters ('  C.', '  D.', '  I.') classify as alpha_upper paragraphs.
@@ -495,7 +502,10 @@ def _classify_messy_line(raw_line: str) -> tuple[int, str, str, str]:
         letter = m_alpha_u.group(1)
         delim = m_alpha_u.group(2)
         body = m_alpha_u.group(3).strip()
-        if delim == "." and _SCHOLAR_INITIAL_BODY_RE.match(body):
+        if delim == "." and (
+            _SCHOLAR_INITIAL_BODY_RE.match(body)
+            or (indent == 0 and len(split_academic_sentences(body)) >= 2)
+        ):
             return indent, "prose", "", text
         return indent, "alpha_upper", f"{letter}.", body
 
@@ -863,6 +873,15 @@ def parse_raw_outline_deterministic(
 
         if tier == 1:
             while stack and stack[-1][1] >= 1:
+                top_node, top_tier, top_indent = stack[-1]
+                if (
+                    top_tier == 3
+                    and not has_explicit_sections
+                    and top_node["kind"] == "number"
+                    and top_indent == 0
+                    and indent > 0
+                ):
+                    break
                 stack.pop()
             if stack:
                 stack[-1][0]["children"].append(node)

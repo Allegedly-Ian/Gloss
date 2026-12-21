@@ -163,7 +163,7 @@ def _filter_quote_verifications_for_draft(
     draft_text: str,
 ) -> list[dict[str, Any]]:
     """Keep deduplicated quote verifications whose normalized quote appears in `draft_text`."""
-    present_quotes = extract_direct_quotes(draft_text)
+    present_quotes = extract_direct_quotes(draft_text, min_length=1)
     if not present_quotes or not entries:
         return []
     present_set = set(present_quotes)
@@ -186,7 +186,9 @@ def _filter_quote_verifications_for_draft(
                 str(entry.get("best_match") or entry.get("match_type") or "").lower(),
                 -1,
             )
-            if cur_rank > prev_rank:
+            prev_has_loc = bool(str(prev.get("page") or prev.get("locator") or "").strip())
+            cur_has_loc = bool(str(entry.get("page") or entry.get("locator") or "").strip())
+            if cur_rank > prev_rank or (cur_rank == prev_rank and not prev_has_loc and cur_has_loc):
                 best_by_quote[q_norm] = entry
     return [best_by_quote[q] for q in present_quotes if q in best_by_quote]
 
@@ -227,7 +229,7 @@ def compute_paragraph_job_rollup(parts: list[dict[str, Any]]) -> dict[str, Any]:
         raw_state: str | None = None
         if isinstance(fb, dict):
             coached_parts += 1
-            if isinstance(fb.get("job_state"), str):
+            if isinstance(fb.get("job_state"), str) and fb["job_state"].strip():
                 raw_state = fb["job_state"].strip().lower()
             elif isinstance(fb.get("complete_for_job"), bool):
                 raw_state = "satisfied" if fb["complete_for_job"] else ("partial" if has_draft else "not_started")
@@ -496,10 +498,53 @@ class Database:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_ddl};")
         return True
 
+    @staticmethod
+    def _backfill_quote_timestamps_conn(conn: sqlite3.Connection) -> None:
+        """Idempotently sync and backfill `quote_verified_at` / `quote_checked_at` on `parts`."""
+        conn.execute(
+            "UPDATE parts SET quote_checked_at = quote_verified_at "
+            "WHERE quote_checked_at IS NULL AND quote_verified_at IS NOT NULL;"
+        )
+        conn.execute(
+            "UPDATE parts SET quote_verified_at = quote_checked_at "
+            "WHERE quote_verified_at IS NULL AND quote_checked_at IS NOT NULL;"
+        )
+        conn.execute(
+            "UPDATE parts "
+            "SET quote_verified_at = accuracy_checked_at, "
+            "    quote_checked_at = accuracy_checked_at "
+            "WHERE quote_verified_at IS NULL "
+            "  AND quote_checked_at IS NULL "
+            "  AND accuracy_checked_at IS NOT NULL "
+            "  AND TRIM(COALESCE(quote_verifications, '')) NOT IN ('', '[]');"
+        )
+
     def _run_migrations(self, conn: sqlite3.Connection) -> None:
         """Run additive `PRAGMA user_version` schema migrations inside `BEGIN IMMEDIATE`."""
         current_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
         if current_version >= SCHEMA_VERSION:
+            needs_backfill = conn.execute(
+                "SELECT 1 FROM parts "
+                "WHERE (quote_checked_at IS NULL AND quote_verified_at IS NOT NULL) "
+                "   OR (quote_verified_at IS NULL AND quote_checked_at IS NOT NULL) "
+                "   OR ( "
+                "        quote_verified_at IS NULL "
+                "        AND quote_checked_at IS NULL "
+                "        AND accuracy_checked_at IS NOT NULL "
+                "        AND TRIM(COALESCE(quote_verifications, '')) NOT IN ('', '[]') "
+                "      ) "
+                "LIMIT 1;"
+            ).fetchone()
+            if needs_backfill is None:
+                return
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._backfill_quote_timestamps_conn(conn)
+                conn.execute("COMMIT;")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
             return
 
         conn.execute("BEGIN IMMEDIATE;")
@@ -525,23 +570,7 @@ class Database:
                 self._ensure_column_conn(conn, "paragraphs", "rollup_hash", "TEXT NOT NULL DEFAULT ''")
                 self._ensure_column_conn(conn, "paragraphs", "rollup_checked_at", "TEXT")
                 self._ensure_column_conn(conn, "parts", "quote_checked_at", "TEXT")
-                conn.execute(
-                    "UPDATE parts SET quote_checked_at = quote_verified_at "
-                    "WHERE quote_checked_at IS NULL AND quote_verified_at IS NOT NULL;"
-                )
-                conn.execute(
-                    "UPDATE parts SET quote_verified_at = quote_checked_at "
-                    "WHERE quote_verified_at IS NULL AND quote_checked_at IS NOT NULL;"
-                )
-                conn.execute(
-                    "UPDATE parts "
-                    "SET quote_verified_at = accuracy_checked_at, "
-                    "    quote_checked_at = accuracy_checked_at "
-                    "WHERE quote_verified_at IS NULL "
-                    "  AND quote_checked_at IS NULL "
-                    "  AND accuracy_checked_at IS NOT NULL "
-                    "  AND TRIM(COALESCE(quote_verifications, '')) NOT IN ('', '[]');"
-                )
+            self._backfill_quote_timestamps_conn(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
             conn.execute("COMMIT;")
         except BaseException:
@@ -2344,9 +2373,9 @@ class Database:
                 """
                 UPDATE evaluation_runs
                 SET part_id = ?
-                WHERE part_id = ?
+                WHERE paper_id = ? AND part_id = ?
                 """,
-                (surviving_id, absorbed_id),
+                (surviving_id, paper_id, absorbed_id),
             )
             rebound_evaluations_count = int(cur_rebind_evals.rowcount or 0)
 

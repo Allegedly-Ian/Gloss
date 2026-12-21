@@ -8,11 +8,12 @@ from typing import Any
 from .db import ValidationError
 from .text_metrics import extract_direct_quotes
 
+_ROMAN_1_TO_39_RE = r"(?:X{0,3}(?:IX|IV|V?I{1,3})|X{1,3}(?:IX|IV|V?I{0,3}))"
 _LATEX_LEADING_SEC_NUM_RE = re.compile(
     r"^\s*(?:"
-    r"(?i:Section\s+)?\d+(?:\.\d+)*\s*[.:)\-\u2013\u2014]\s*"
-    r"|(?i:Section\s+(?:(?:X{0,3})(?:IX|IV|V?I{1,3})|(?:X{1,3})(?:IX|IV|V?I{0,3})))\s*[.:)\-\u2013\u2014]\s*"
-    r"|(?:(?:X{0,3})(?:IX|IV|V?I{1,3})|(?:X{1,3})(?:IX|IV|V?I{0,3}))\s*[.:)]\s+"
+    r"(?i:(?:Section|Sec\.?)\s+)?\d+(?:\.\d+)*\s*[.:)\-\u2013\u2014]\s*"
+    rf"|(?i:(?:Section|Sec\.?)\s+{_ROMAN_1_TO_39_RE})\s*[.:)\-\u2013\u2014]\s*"
+    rf"|{_ROMAN_1_TO_39_RE}(?:\s*[.:)]\s+|\s+[\-\u2013\u2014]\s+)"
     r")"
 )
 

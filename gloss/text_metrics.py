@@ -676,7 +676,7 @@ def compute_paragraph_rollup_hash(
         fb = pt.get("coach_feedback")
         fb_state = ""
         if isinstance(fb, dict):
-            if isinstance(fb.get("job_state"), str):
+            if isinstance(fb.get("job_state"), str) and fb["job_state"].strip():
                 fb_state = fb["job_state"].strip().lower()
             elif isinstance(fb.get("complete_for_job"), bool):
                 has_draft = bool(str(pt.get("draft_text") or "").strip())
