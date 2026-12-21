@@ -11,10 +11,16 @@ from typing import Any
 
 from gloss.config import ConfigStore, resolve_data_paths
 from gloss.db import Database, NotFoundError
-from gloss.library_mcp import LibraryConfigError, LibraryMCPClient
-from gloss.llm import LLMClient
+from gloss.library_mcp import LibraryConfigError, LibraryMCPClient, LibraryToolError
+from gloss.llm import LLMClient, LLMUpstreamError
 from gloss.scheduler import AccuracyScheduler
-from gloss.services import AccuracyService, ReadingService, extract_scholarly_terms
+from gloss.services import (
+    AccuracyService,
+    OutlineParserService,
+    PartStructureService,
+    ReadingService,
+    extract_scholarly_terms,
+)
 from tests.helpers import MockLibraryServer, MockLLMServer
 
 
@@ -694,6 +700,141 @@ class AccuracyAndSchedulerTests(unittest.TestCase):
             cleared_pt = self.db.get_part(pt["id"])
             self.assertEqual(cleared_pt["quote_verifications"], [])
             self.assertIsNone(cleared_pt["quote_verified_at"])
+
+    def test_secret_redaction_across_degraded_services_sqlite_and_scheduler_loop(self) -> None:
+        api_key_oai = "sk-oai-degraded-secret-1111"
+        api_key_gem = "sk-gem-degraded-secret-2222"
+        lib_pw = "pw-degraded-secret-3333"
+        lib_bearer = "bearer-degraded-secret-4444"
+        all_secrets = (api_key_oai, api_key_gem, lib_pw, lib_bearer)
+
+        self.config.update_settings(
+            {
+                "fast": {"provider": "openai", "model": "gpt-4.1-mini"},
+                "frontier": {"provider": "gemini", "model": "gemini-2.5-pro"},
+                "api_keys": {"openai": api_key_oai, "gemini": api_key_gem},
+                "library_url": "http://127.0.0.1:9",
+                "library_password": lib_pw,
+                "library_bearer_token": lib_bearer,
+            }
+        )
+        paper = self.db.create_paper("Secret Redaction Paper", init_structure=True)
+        sec_id = paper["sections"][0]["id"]
+        part_id = paper["sections"][0]["paragraphs"][0]["parts"][0]["id"]
+        self.db.update_part(
+            part_id,
+            draft_text='Earman writes "Diffeomorphic models represent the same physical situation."',
+        )
+        self.db.create_reading(
+            paper_id=paper["id"],
+            scope_type="section",
+            scope_id=sec_id,
+            doc_id="earman-norton-1987",
+            doc_title="Earman & Norton (1987)",
+            kind="pages",
+            locator="p. 518",
+            content_text="Diffeomorphic models.",
+        )
+
+        secret_blob = f"leak({api_key_oai}, {api_key_gem}, {lib_pw}, {lib_bearer})"
+
+        # 1. ReadingService.suggest_readings_for_part degraded warnings (search + concordance)
+        orig_search = self.library.search
+        orig_conc = self.library.concordance
+        self.library.search = lambda *a, **kw: (_ for _ in ()).throw(LibraryToolError(f"search {secret_blob}"))  # type: ignore[method-assign]
+        self.library.concordance = lambda *a, **kw: (_ for _ in ()).throw(LibraryToolError(f"conc {secret_blob}"))  # type: ignore[method-assign]
+        try:
+            sugg = self.readings.suggest_readings_for_part(part_id)
+        finally:
+            self.library.search = orig_search  # type: ignore[method-assign]
+            self.library.concordance = orig_conc  # type: ignore[method-assign]
+        sugg_dump = json.dumps(sugg)
+        self.assertEqual(len(sugg["warnings"]), 2)
+        for sec in all_secrets:
+            self.assertNotIn(sec, sugg_dump)
+        self.assertIn("[REDACTED]", sugg_dump)
+
+        # 2. AccuracyService.verify_part_quotes / _verify_quotes_against_docs + persisted SQLite detail
+        orig_vq = self.library.verify_quote
+        self.library.verify_quote = lambda *a, **kw: (_ for _ in ()).throw(LibraryToolError(f"vq {secret_blob}"))  # type: ignore[method-assign]
+        try:
+            vq_res = self.accuracy.verify_part_quotes(part_id)
+        finally:
+            self.library.verify_quote = orig_vq  # type: ignore[method-assign]
+        vq_dump = json.dumps(vq_res)
+        for sec in all_secrets:
+            self.assertNotIn(sec, vq_dump)
+        self.assertIn("[REDACTED]", vq_dump)
+        with self.db.read_conn() as conn:
+            raw_db_qvs = conn.execute(
+                "SELECT quote_verifications FROM parts WHERE id = ?", (part_id,)
+            ).fetchone()["quote_verifications"]
+        for sec in all_secrets:
+            self.assertNotIn(sec, raw_db_qvs)
+        self.assertIn("[REDACTED]", raw_db_qvs)
+
+        # 3. AccuracyService._sweep_paper_unlocked (via sweep_all_papers) errors
+        orig_eval = self.accuracy.evaluate_part
+        self.accuracy.evaluate_part = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError(f"sweep {secret_blob}"))  # type: ignore[method-assign]
+        try:
+            sweep_res = self.accuracy.sweep_all_papers(force=True, trigger_source="scheduler")
+        finally:
+            self.accuracy.evaluate_part = orig_eval  # type: ignore[method-assign]
+        sweep_dump = json.dumps(sweep_res)
+        self.assertEqual(len(sweep_res["errors"]), 1)
+        for sec in all_secrets:
+            self.assertNotIn(sec, sweep_dump)
+        self.assertIn("[REDACTED]", sweep_dump)
+
+        # 4. PartStructureService.insert_bridge & OutlineParserService.parse_paper_outline degraded warnings
+        part_struct = PartStructureService(self.db, self.config, self.llm)
+        outline_parser = OutlineParserService(self.db, self.config, self.llm)
+        orig_gen = self.llm.generate_json
+        self.llm.generate_json = lambda *a, **kw: (_ for _ in ()).throw(LLMUpstreamError(f"llm {secret_blob}"))  # type: ignore[method-assign]
+        try:
+            br_res = part_struct.insert_bridge(part_id, placement="after", use_ai=True)
+            po_res = outline_parser.parse_paper_outline(
+                paper["id"],
+                raw_text="I. Section One\n  - First note.",
+                mode="auto",
+                apply=False,
+            )
+        finally:
+            self.llm.generate_json = orig_gen  # type: ignore[method-assign]
+        for degraded_dump in (json.dumps(br_res), json.dumps(po_res)):
+            for sec in all_secrets:
+                self.assertNotIn(sec, degraded_dump)
+            self.assertIn("[REDACTED]", degraded_dump)
+
+        # 5. AccuracyScheduler._loop error summary redaction
+        self.config.update_settings({"scheduler_enabled": True, "scheduler_interval_seconds": 1})
+        orig_sweep_all = self.accuracy.sweep_all_papers
+        hit_err = threading.Event()
+
+        def exploding_sweep_all(*a: Any, **kw: Any) -> Any:
+            hit_err.set()
+            raise RuntimeError(f"loop {secret_blob}")
+
+        self.accuracy.sweep_all_papers = exploding_sweep_all  # type: ignore[method-assign]
+        scheduler = AccuracyScheduler(self.config, self.accuracy, autostart=True)
+        try:
+            self.assertTrue(hit_err.wait(timeout=5.0))
+            deadline = time.time() + 3.0
+            summary: dict[str, Any] | None = None
+            while time.time() < deadline:
+                summary = scheduler.get_status().get("last_run_summary")
+                if isinstance(summary, dict) and "error" in summary:
+                    break
+                time.sleep(0.05)
+            self.assertIsInstance(summary, dict)
+            assert summary is not None
+            err_text = str(summary.get("error") or "")
+            for sec in all_secrets:
+                self.assertNotIn(sec, err_text)
+            self.assertIn("[REDACTED]", err_text)
+        finally:
+            scheduler.stop()
+            self.accuracy.sweep_all_papers = orig_sweep_all  # type: ignore[method-assign]
 
 
 if __name__ == "__main__":

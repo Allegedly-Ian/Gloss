@@ -435,6 +435,13 @@ class LibraryMCPClient:
             self._mcp_session_base_url = None
             self._mcp_initialized = False
 
+    def _scrub(self, text: str, *extra_secrets: str) -> str:
+        cleaned = self._config.redact_all_secrets(text)
+        for sec in extra_secrets:
+            if sec:
+                cleaned = redact_secret(cleaned, sec)
+        return cleaned
+
     # ------------------------------------------------------------------
     # OAuth 2.1 Discovery, Dynamic Registration, PKCE Login & Refresh
     # ------------------------------------------------------------------
@@ -453,12 +460,12 @@ class LibraryMCPClient:
             code = exc.code
             exc.close()
             raise LibraryAuthError(
-                f"OAuth metadata discovery failed at {meta_url} (HTTP {code}).",
+                self._scrub(f"OAuth metadata discovery failed at {meta_url} (HTTP {code})."),
                 status_code=502,
             ) from exc
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, http.client.HTTPException, OSError) as exc:
             raise LibraryAuthError(
-                f"Could not fetch OAuth metadata from {meta_url}: {exc}",
+                self._scrub(f"Could not fetch OAuth metadata from {meta_url}: {exc}"),
                 status_code=502,
             ) from exc
 
@@ -505,11 +512,14 @@ class LibraryMCPClient:
             code = exc.code
             exc.close()
             raise LibraryAuthError(
-                f"Dynamic client registration failed (HTTP {code}).",
+                self._scrub(f"Dynamic client registration failed (HTTP {code})."),
                 status_code=502,
             ) from exc
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, http.client.HTTPException, OSError) as exc:
-            raise LibraryAuthError(f"Dynamic client registration error: {exc}", status_code=502) from exc
+            raise LibraryAuthError(
+                self._scrub(f"Dynamic client registration error: {exc}"),
+                status_code=502,
+            ) from exc
 
         client_id = str(reg_data.get("client_id") or "").strip()
         if not client_id:
@@ -601,11 +611,18 @@ class LibraryMCPClient:
                     allow_reregister=False,
                 )
             raise LibraryAuthError(
-                f"OAuth /authorize request failed (HTTP {code}).",
+                self._scrub(f"OAuth /authorize request failed (HTTP {code}).", password, client_secret),
                 status_code=502,
             ) from exc
         except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
-            raise LibraryAuthError(f"Could not reach OAuth /authorize endpoint: {exc}", status_code=502) from exc
+            raise LibraryAuthError(
+                self._scrub(
+                    f"Could not reach OAuth /authorize endpoint: {exc}",
+                    password,
+                    client_secret,
+                ),
+                status_code=502,
+            ) from exc
 
         if auth_status not in (301, 302, 303, 307, 308) or not auth_location:
             raise LibraryAuthError(
@@ -653,7 +670,14 @@ class LibraryMCPClient:
                 status_code=502,
             ) from exc
         except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
-            raise LibraryAuthError(f"Could not submit PDF Library /login: {exc}", status_code=502) from exc
+            raise LibraryAuthError(
+                self._scrub(
+                    f"Could not submit PDF Library /login: {exc}",
+                    password,
+                    client_secret,
+                ),
+                status_code=502,
+            ) from exc
 
         if login_status not in (301, 302, 303, 307, 308) or not callback_location:
             raise LibraryAuthError(
@@ -665,7 +689,10 @@ class LibraryMCPClient:
         cb_qs = urllib.parse.parse_qs(parsed_cb.query)
         if "error" in cb_qs:
             err_code = cb_qs["error"][0]
-            raise LibraryAuthError(f"OAuth authorization error: {err_code}", status_code=401)
+            raise LibraryAuthError(
+                self._scrub(f"OAuth authorization error: {err_code}", password, client_secret),
+                status_code=401,
+            )
 
         returned_state = (cb_qs.get("state") or [""])[0]
         if not returned_state or not hmac.compare_digest(returned_state, state):
@@ -759,11 +786,24 @@ class LibraryMCPClient:
             code = exc.code
             exc.close()
             raise LibraryAuthError(
-                f"OAuth token exchange failed (HTTP {code}).",
+                self._scrub(
+                    f"OAuth token exchange failed (HTTP {code}).",
+                    form_params.get("refresh_token", ""),
+                    form_params.get("client_secret", ""),
+                    form_params.get("code_verifier", ""),
+                ),
                 status_code=401 if code in (400, 401) else 502,
             ) from exc
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, http.client.HTTPException, OSError) as exc:
-            raise LibraryAuthError(f"OAuth token request failed: {exc}", status_code=502) from exc
+            raise LibraryAuthError(
+                self._scrub(
+                    f"OAuth token request failed: {exc}",
+                    form_params.get("refresh_token", ""),
+                    form_params.get("client_secret", ""),
+                    form_params.get("code_verifier", ""),
+                ),
+                status_code=502,
+            ) from exc
 
         if not isinstance(data, dict) or not str(data.get("access_token") or "").strip():
             raise LibraryAuthError("OAuth token endpoint did not return an access_token.", status_code=502)
@@ -877,19 +917,21 @@ class LibraryMCPClient:
                 exc.close()
             return code, resp_headers, err_body
         except urllib.error.URLError as exc:
-            safe_reason = redact_secret(str(exc.reason), access_token)
+            safe_reason = self._scrub(str(exc.reason), access_token)
             raise LibraryMCPError(f"Could not reach PDF Library MCP endpoint: {safe_reason}") from exc
         except TimeoutError as exc:
             raise LibraryMCPError("Timed out waiting for PDF Library MCP response.") from exc
         except (http.client.HTTPException, OSError) as exc:
-            safe_err = redact_secret(str(exc), access_token)
+            safe_err = self._scrub(str(exc), access_token)
             raise LibraryMCPError(f"PDF Library MCP connection error: {safe_err}") from exc
 
-    @staticmethod
     def _decode_mcp_rpc_body(
+        self,
         content_type: str,
         raw_body: bytes,
         expected_id: int | str | None,
+        *,
+        extra_secret: str = "",
     ) -> dict[str, Any]:
         text = raw_body.decode("utf-8", errors="replace").strip()
         if not text:
@@ -925,7 +967,7 @@ class LibraryMCPClient:
                 err_msg = str(err.get("message") or err)
             else:
                 err_msg = str(err)
-            raise LibraryMCPError(f"MCP JSON-RPC error: {err_msg}")
+            raise LibraryMCPError(self._scrub(f"MCP JSON-RPC error: {err_msg}", extra_secret))
         return msg
 
     def _ensure_mcp_session_unlocked(self, base_url: str, access_token: str) -> str | None:
@@ -955,13 +997,18 @@ class LibraryMCPClient:
         if status == 401:
             raise LibraryAuthError("PDF Library MCP rejected Bearer token (HTTP 401).", status_code=401)
         if status not in (200, 201, 202):
-            detail = redact_secret(body.decode("utf-8", errors="replace")[:300], access_token)
+            detail = self._scrub(body.decode("utf-8", errors="replace")[:300], access_token)
             raise LibraryMCPError(
                 f"MCP initialize failed with HTTP {status}: {detail}".rstrip(": "),
                 status_code=502,
             )
 
-        self._decode_mcp_rpc_body(headers.get("content-type", ""), body, init_id)
+        self._decode_mcp_rpc_body(
+            headers.get("content-type", ""),
+            body,
+            init_id,
+            extra_secret=access_token,
+        )
         session_id = (headers.get("mcp-session-id") or "").strip() or None
 
         notif_payload = {
@@ -977,7 +1024,7 @@ class LibraryMCPClient:
         if n_status == 401:
             raise LibraryAuthError("PDF Library MCP rejected Bearer token (HTTP 401).", status_code=401)
         if n_status not in (200, 202, 204):
-            detail = redact_secret(n_body.decode("utf-8", errors="replace")[:300], access_token)
+            detail = self._scrub(n_body.decode("utf-8", errors="replace")[:300], access_token)
             raise LibraryMCPError(
                 f"MCP notifications/initialized failed with HTTP {n_status}: {detail}".rstrip(": "),
                 status_code=502,
@@ -1073,13 +1120,18 @@ class LibraryMCPClient:
                     continue
 
                 if status not in (200, 201, 202):
-                    detail = redact_secret(body.decode("utf-8", errors="replace")[:400], access_token)
+                    detail = self._scrub(body.decode("utf-8", errors="replace")[:400], access_token)
                     raise LibraryMCPError(
                         f"MCP tools/call '{tool_name}' failed with HTTP {status}: {detail}".rstrip(": "),
                         status_code=502,
                     )
 
-                msg = self._decode_mcp_rpc_body(headers.get("content-type", ""), body, req_id)
+                msg = self._decode_mcp_rpc_body(
+                    headers.get("content-type", ""),
+                    body,
+                    req_id,
+                    extra_secret=access_token,
+                )
                 result = msg.get("result")
                 if not isinstance(result, dict):
                     raise LibraryMCPError(f"MCP tool '{tool_name}' returned non-object result.")
@@ -1093,8 +1145,12 @@ class LibraryMCPClient:
                 combined_text = "\n".join(texts) if texts else ""
 
                 if result.get("isError"):
-                    raise LibraryToolError(
+                    safe_tool_err = self._scrub(
                         combined_text or f"PDF Library tool '{tool_name}' reported an error.",
+                        access_token,
+                    )
+                    raise LibraryToolError(
+                        safe_tool_err,
                         tool_name=tool_name,
                     )
 

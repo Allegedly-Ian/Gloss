@@ -252,7 +252,20 @@ class CoachService:
     ) -> Iterator[tuple[str, dict[str, Any]]]:
         if is_stale:
             part = ctx["part"]
-            paragraph_rollup = self._db.get_paragraph_rollup(part["paragraph_id"])
+            try:
+                paragraph_rollup = self._db.get_paragraph_rollup(part["paragraph_id"])
+            except NotFoundError as exc:
+                yield (
+                    "error",
+                    {
+                        "part_id": part_id,
+                        "seq": effective_seq,
+                        "error": self._config.redact_all_secrets(str(exc)),
+                        "code": "not_found",
+                        "status": 404,
+                    },
+                )
+                return
             yield (
                 "meta",
                 {
@@ -400,8 +413,21 @@ class CoachService:
                 },
             )
         except LLMStreamCancelled:
-            latest_part = self._db.get_part(part_id)
-            paragraph_rollup = self._db.get_paragraph_rollup(latest_part["paragraph_id"])
+            try:
+                latest_part = self._db.get_part(part_id)
+                paragraph_rollup = self._db.get_paragraph_rollup(latest_part["paragraph_id"])
+            except NotFoundError as exc:
+                yield (
+                    "error",
+                    {
+                        "part_id": part_id,
+                        "seq": effective_seq,
+                        "error": self._config.redact_all_secrets(str(exc)),
+                        "code": "not_found",
+                        "status": 404,
+                    },
+                )
+                return
             yield (
                 "stale",
                 {
@@ -759,9 +785,20 @@ class ExampleGeneratorService:
 class ReadingService:
     """Pulls, attaches, re-scopes, and refreshes PDF Library reading extracts."""
 
-    def __init__(self, db: Database, library: LibraryMCPClient) -> None:
+    def __init__(
+        self,
+        db: Database,
+        library: LibraryMCPClient,
+        config: "ConfigStore | None" = None,
+    ) -> None:
         self._db = db
         self._library = library
+        self._config = config if config is not None else getattr(library, "_config", None)
+
+    def _redact(self, text: str) -> str:
+        if self._config is not None:
+            return self._config.redact_all_secrets(text)
+        return text
 
     def attach_reading(self, paper_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -989,7 +1026,7 @@ class ReadingService:
                     {
                         "stage": "search",
                         "doc_id": clean_doc_id or "",
-                        "error": str(exc),
+                        "error": self._redact(str(exc)),
                     }
                 )
             else:
@@ -1040,7 +1077,7 @@ class ReadingService:
                         {
                             "stage": "concordance",
                             "doc_id": target_doc_id,
-                            "error": str(exc),
+                            "error": self._redact(str(exc)),
                         }
                     )
 
@@ -2135,6 +2172,10 @@ class AccuracyService:
                         doc_title=doc_title,
                         tool_output=out,
                     )
+                    if isinstance(interpreted.get("detail"), str):
+                        interpreted["detail"] = self._config.redact_all_secrets(
+                            interpreted["detail"]
+                        )
                 except LibraryError as exc:
                     interpreted = {
                         "quote": quote,
@@ -2142,7 +2183,9 @@ class AccuracyService:
                         "doc_title": doc_title,
                         "match_type": "error",
                         "page": "",
-                        "detail": f"Quote verification unavailable: {exc}",
+                        "detail": self._config.redact_all_secrets(
+                            f"Quote verification unavailable: {exc}"
+                        ),
                     }
                 per_doc.append(interpreted)
                 if best_entry is None or rank.get(interpreted["match_type"], 0) > rank.get(
@@ -2309,7 +2352,12 @@ class AccuracyService:
             except Exception as exc:
                 if raise_on_part_error:
                     raise
-                errors.append({"part_id": pid, "error": str(exc)})
+                errors.append(
+                    {
+                        "part_id": pid,
+                        "error": self._config.redact_all_secrets(str(exc)),
+                    }
+                )
                 continue
 
             if res["evaluated"]:
@@ -2512,7 +2560,9 @@ class PartStructureService:
                     final_job = deterministic_job
                     final_example = ""
                     source = "deterministic_fallback"
-                    warning = f"AI bridge suggestion unavailable ({exc}); used deterministic bridge job."
+                    warning = self._config.redact_all_secrets(
+                        f"AI bridge suggestion unavailable ({exc}); used deterministic bridge job."
+                    )
 
         created, rollup = self._db.insert_bridge_part(
             part_id,
@@ -2641,7 +2691,9 @@ class OutlineParserService:
                         tree = parse_raw_outline_deterministic(raw_text, fallback_title=paper["title"])
                         parser_used = "deterministic"
                         fallback_reason = exc.code
-                        warning = f"AI outline parser unavailable ({exc}); fell back to deterministic parser."
+                        warning = self._config.redact_all_secrets(
+                            f"AI outline parser unavailable ({exc}); fell back to deterministic parser."
+                        )
 
         summary = summarize_outline_tree(tree)
         updated_paper: dict[str, Any] | None = None

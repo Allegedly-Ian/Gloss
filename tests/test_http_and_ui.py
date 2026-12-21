@@ -1376,6 +1376,146 @@ class HTTPAndUIContractTests(unittest.TestCase):
             self.assertEqual(sr2["warnings"][0]["doc_id"], "maudlin-1988")
             self.assertTrue(sr2["suggestions"])
 
+    def test_strict_boolean_validation_and_http_degraded_redaction_and_merge_evals(self) -> None:
+        secret_oai = "sk-http-degraded-oai-9001"
+        secret_pw = "pw-http-degraded-lib-9002"
+
+        def failing_llm(provider: str, model: str, headers: dict[str, Any], body: dict[str, Any]) -> Any:
+            return 500, json.dumps({"error": f"Upstream leaked {secret_oai} and {secret_pw}"})
+
+        with (
+            MockLLMServer(responder=failing_llm) as llm_srv,
+            MockLibraryServer(password=secret_pw) as lib_srv,
+            RunningGlossServer(enable_scheduler=False, seed_if_empty=True) as srv,
+        ):
+            srv.request_json(
+                "PUT",
+                "/api/settings",
+                {
+                    "fast": {"provider": "openai", "model": "gpt-4.1-mini", "base_url": llm_srv.base_url},
+                    "frontier": {"provider": "openai", "model": "gpt-4.1", "base_url": llm_srv.base_url},
+                    "api_keys": {"openai": secret_oai},
+                    "library_url": lib_srv.base_url,
+                    "library_password": secret_pw,
+                },
+            )
+            _, papers = srv.request_json("GET", "/api/papers")
+            paper_id = papers["papers"][0]["id"]
+            _, paper = srv.request_json("GET", f"/api/papers/{paper_id}")
+            orig_sec_count = len(paper["sections"])
+            para0 = paper["sections"][0]["paragraphs"][0]
+            pt0_id = para0["parts"][0]["id"]
+            pt1_id = para0["parts"][1]["id"]
+            orig_para_parts = len(para0["parts"])
+
+            # 1. Strict boolean validation (400 on 'false', 'true', 0, 1, None) on all 3 endpoints
+            for bad_bool in ("false", "true", 0, 1, None):
+                st_po, err_po = srv.request_json(
+                    "POST",
+                    f"/api/papers/{paper_id}/parse-outline",
+                    {
+                        "raw_text": "I. New Sec\n  - Only bullet.",
+                        "mode": "deterministic",
+                        "strategy": "replace",
+                        "apply": bad_bool,
+                    },
+                )
+                self.assertEqual(st_po, 400, f"Expected 400 for apply={bad_bool!r}")
+                self.assertEqual(err_po["code"], "validation_error")
+
+                st_br, err_br = srv.request_json(
+                    "POST",
+                    f"/api/parts/{pt0_id}/insert-bridge",
+                    {"placement": "after", "use_ai": bad_bool},
+                )
+                self.assertEqual(st_br, 400, f"Expected 400 for use_ai={bad_bool!r}")
+                self.assertEqual(err_br["code"], "validation_error")
+
+                st_sr, err_sr = srv.request_json(
+                    "POST",
+                    f"/api/parts/{pt0_id}/suggest-readings",
+                    {"include_concordance": bad_bool},
+                )
+                self.assertEqual(st_sr, 400, f"Expected 400 for include_concordance={bad_bool!r}")
+                self.assertEqual(err_sr["code"], "validation_error")
+
+            # Confirm none of the rejected requests mutated the paper or inserted bridge parts!
+            _, paper_after_bad = srv.request_json("GET", f"/api/papers/{paper_id}")
+            self.assertEqual(len(paper_after_bad["sections"]), orig_sec_count)
+            self.assertEqual(len(paper_after_bad["sections"][0]["paragraphs"][0]["parts"]), orig_para_parts)
+
+            # Valid boolean `include_concordance: False` succeeds cleanly without calling concordance
+            sr_ok_st, sr_ok = srv.request_json(
+                "POST",
+                f"/api/parts/{pt0_id}/suggest-readings",
+                {"include_concordance": False},
+            )
+            self.assertEqual(sr_ok_st, 200)
+            self.assertEqual(sr_ok["warnings"], [])
+
+            # 2. HTTP 200/201 degraded warnings/errors scrub ALL stored secrets (including library_password!)
+            br_st, br_res = srv.request_json(
+                "POST",
+                f"/api/parts/{pt0_id}/insert-bridge",
+                {"placement": "after", "use_ai": True},
+            )
+            self.assertEqual(br_st, 201)
+            self.assertEqual(br_res["source"], "deterministic_fallback")
+            br_txt = json.dumps(br_res)
+            self.assertNotIn(secret_oai, br_txt)
+            self.assertNotIn(secret_pw, br_txt)
+            self.assertIn("[REDACTED]", br_txt)
+
+            po_st, po_res = srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/parse-outline",
+                {"raw_text": "I. Test\n  - Note.", "mode": "auto", "apply": False},
+            )
+            self.assertEqual(po_st, 200)
+            self.assertEqual(po_res["parser_used"], "deterministic")
+            po_txt = json.dumps(po_res)
+            self.assertNotIn(secret_oai, po_txt)
+            self.assertNotIn(secret_pw, po_txt)
+            self.assertIn("[REDACTED]", po_txt)
+
+            rn_st, rn_res = srv.request_json("POST", "/api/scheduler/run-now", {"force": True})
+            self.assertEqual(rn_st, 200)
+            rn_txt = json.dumps(rn_res)
+            self.assertNotIn(secret_oai, rn_txt)
+            self.assertNotIn(secret_pw, rn_txt)
+            self.assertIn("[REDACTED]", rn_txt)
+
+            # 3. HTTP merge preserves evaluation_runs on surviving part and returns rebound_evaluations_count
+            assert srv.app is not None
+            srv.app.db.record_accuracy_evaluation(
+                paper_id=paper_id,
+                part_id=pt1_id,
+                graded_hash="http-merge-eval-hash",
+                draft_snapshot="Part 1 draft snapshot",
+                job_snapshot="Part 1 job",
+                provider="openai",
+                model="gpt-4.1",
+                status="green",
+                summary="Absorbed evaluation run",
+                rationale="Must survive HTTP merge.",
+                citations=[],
+                quote_verifications=[],
+                trigger_source="manual",
+            )
+            # Delete the bridge part we just inserted between pt0 and pt1 so pt0 & pt1 are adjacent again
+            srv.request_json("DELETE", f"/api/parts/{br_res['part']['id']}")
+            mg_st, mg_res = srv.request_json(
+                "POST", f"/api/parts/{pt1_id}/merge", {"direction": "prev"}
+            )
+            self.assertEqual(mg_st, 200)
+            self.assertEqual(mg_res["surviving_part_id"], pt0_id)
+            self.assertEqual(mg_res["rebound_evaluations_count"], 1)
+            self.assertEqual(mg_res["part"]["evaluation_count"], 1)
+            ev_st, ev_res = srv.request_json("GET", f"/api/parts/{pt0_id}/evaluations")
+            self.assertEqual(ev_st, 200)
+            self.assertEqual(len(ev_res["evaluations"]), 1)
+            self.assertEqual(ev_res["evaluations"][0]["summary"], "Absorbed evaluation run")
+
     def test_cli_python_m_gloss_subprocess_startup_and_clean_sigterm_shutdown(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory(prefix="gloss-cli-test-") as tmpdir:

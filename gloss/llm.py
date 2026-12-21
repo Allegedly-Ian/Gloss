@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterator
 from .config import PROVIDER_PRESETS, VALID_PROVIDERS
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+_FENCE_MARKER_RE = re.compile(r"```[^\r\n`]*")
 STREAM_FALLBACK_STATUSES: frozenset[int] = frozenset({400, 404, 405, 501})
 
 
@@ -378,16 +379,11 @@ def validate_paragraph_rollup_payload(payload: dict[str, Any]) -> dict[str, Any]
     }
 
 
-def extract_partial_coach_fields(raw_buffer: str) -> dict[str, Any]:
-    """Best-effort progressive extraction of completed top-level coach JSON fields while streaming."""
-    if not isinstance(raw_buffer, str) or not raw_buffer.strip():
+def _extract_coach_fields_from_brace(text: str) -> dict[str, Any]:
+    """Attempt full or progressive top-level coach JSON field extraction starting at a `{`."""
+    if not text or not text.startswith("{"):
         return {}
 
-    brace_idx = raw_buffer.find("{")
-    if brace_idx == -1:
-        return {}
-
-    text = raw_buffer[brace_idx:]
     decoder = json.JSONDecoder()
     raw_fields: dict[str, Any] = {}
 
@@ -488,6 +484,58 @@ def extract_partial_coach_fields(raw_buffer: str) -> dict[str, Any]:
         partial["sentence_note"] = raw_note.strip()
 
     return partial
+
+
+def extract_partial_coach_fields(raw_buffer: str) -> dict[str, Any]:
+    """Best-effort progressive extraction of completed top-level coach JSON fields while streaming.
+
+    Checks direct leading JSON, closed or in-flight markdown code fences, and every subsequent
+    `{` offset so mathematical/philosophical preamble like `{M, g}` never breaks streaming deltas.
+    """
+    if not isinstance(raw_buffer, str) or not raw_buffer.strip():
+        return {}
+
+    leading = raw_buffer.lstrip()
+    if leading.startswith("{"):
+        direct = _extract_coach_fields_from_brace(leading)
+        if direct:
+            return direct
+
+    candidates: list[str] = []
+
+    # 1. Closed code fences (` ```json ... ``` `)
+    for m in _CODE_FENCE_RE.finditer(raw_buffer):
+        fenced = m.group(1).strip()
+        if fenced:
+            candidates.append(fenced)
+
+    # 2. Paired and unclosed (mid-stream) code fences
+    fence_matches = list(_FENCE_MARKER_RE.finditer(raw_buffer))
+    idx_f = 0
+    while idx_f < len(fence_matches):
+        open_m = fence_matches[idx_f]
+        if idx_f + 1 < len(fence_matches):
+            close_m = fence_matches[idx_f + 1]
+            body = raw_buffer[open_m.end() : close_m.start()].strip()
+            idx_f += 2
+        else:
+            body = raw_buffer[open_m.end() :].strip()
+            idx_f += 1
+        if body and body not in candidates:
+            candidates.append(body)
+
+    # 3. Full raw buffer fallback (scanning all `{` offsets)
+    candidates.append(raw_buffer)
+
+    for candidate in candidates:
+        brace_idx = candidate.find("{")
+        while brace_idx != -1:
+            partial = _extract_coach_fields_from_brace(candidate[brace_idx:])
+            if partial:
+                return partial
+            brace_idx = candidate.find("{", brace_idx + 1)
+
+    return {}
 
 
 class LLMClient:
@@ -1070,9 +1118,11 @@ class LLMClient:
             if not isinstance(content_blocks, list) or not content_blocks:
                 raise LLMSchemaError("Anthropic response contained no content blocks.")
             chunks = [
-                str(blk["text"])
+                blk["text"]
                 for blk in content_blocks
-                if isinstance(blk, dict) and isinstance(blk.get("text"), str)
+                if isinstance(blk, dict)
+                and blk.get("type") == "text"
+                and isinstance(blk.get("text"), str)
             ]
             return "".join(chunks)
 

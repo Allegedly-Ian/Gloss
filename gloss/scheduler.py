@@ -156,7 +156,7 @@ class AccuracyScheduler:
                     with self._state_lock:
                         self._last_run_at = utc_now_iso()
                         self._last_run_summary = {
-                            "error": str(exc),
+                            "error": self._config.redact_all_secrets(str(exc)),
                             "evaluated_count": 0,
                             "completed_at": self._last_run_at,
                         }

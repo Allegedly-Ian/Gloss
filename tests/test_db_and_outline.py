@@ -1518,6 +1518,269 @@ Putnam (1967, p. 242) leverages tilted hyperplanes to deduce eternalism. Stein (
                 render_paper_latex(sample_tree, mode="clean"),
             )
 
+    def test_legacy_0644_db_chmod_before_wal_and_sidecars_0600(self) -> None:
+        """Existing 0644 DB (DELETE mode) is chmod'd to 0600 before WAL creation and sidecars are 0600."""
+        with tempfile.TemporaryDirectory(prefix="gloss-wal-perm-") as tmpdir:
+            legacy_path = Path(tmpdir) / "legacy_0644.db"
+            conn = sqlite3.connect(str(legacy_path))
+            try:
+                conn.execute("PRAGMA journal_mode = DELETE;")
+                conn.execute("CREATE TABLE t_seed (id INTEGER PRIMARY KEY);")
+                conn.commit()
+            finally:
+                conn.close()
+            os.chmod(legacy_path, 0o644)
+            self.assertEqual(stat.S_IMODE(legacy_path.stat().st_mode), 0o644)
+
+            # Open with Database(): must chmod main db to 0600 before WAL creation
+            db = Database(legacy_path)
+            self.assertEqual(stat.S_IMODE(legacy_path.stat().st_mode), 0o600)
+
+            # Hold a read connection open while executing a write tx so -wal and -shm physically exist on disk
+            wal_path = Path(f"{legacy_path}-wal")
+            shm_path = Path(f"{legacy_path}-shm")
+            with db.read_conn() as rconn:
+                rconn.execute("SELECT COUNT(*) FROM papers;").fetchone()
+                db.create_paper("WAL Perm Paper", init_structure=True)
+                self.assertTrue(wal_path.exists(), "-wal sidecar should exist during active WAL session")
+                self.assertTrue(shm_path.exists(), "-shm sidecar should exist during active WAL session")
+                self.assertEqual(stat.S_IMODE(legacy_path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(wal_path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(shm_path.stat().st_mode), 0o600)
+
+                # Even if an external process loosened -wal/-shm to 0644, re-initializing tightens them to 0600
+                os.chmod(wal_path, 0o644)
+                os.chmod(shm_path, 0o644)
+                Database(legacy_path)
+                self.assertEqual(stat.S_IMODE(wal_path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(shm_path.stat().st_mode), 0o600)
+
+    def test_split_part_partitions_quote_verifications_and_syncs_timestamps(self) -> None:
+        paper = self.db.create_paper("Quote Split Integrity", init_structure=False)
+        sec = self.db.create_section(paper["id"], "1. Exegesis", init_children=False)
+        para = self.db.create_paragraph(sec["id"], job="Quote analysis", init_children=False)
+
+        q1 = "Diffeomorphic models represent the same physical situation."
+        q2 = "Spacetime points bear their spatiotemporal metric relations essentially."
+        draft_both = f'First Earman writes "{q1}" Second Maudlin argues "{q2}"'
+        pt = self.db.create_part(para["id"], job="Compare Earman and Maudlin.", draft_text=draft_both)
+
+        qv1 = {
+            "quote": q1,
+            "best_match": "exact",
+            "matched_doc_id": "earman-norton-1987",
+            "matched_doc_title": "Earman & Norton (1987)",
+            "page": "518",
+        }
+        qv2 = {
+            "quote": q2,
+            "best_match": "near",
+            "matched_doc_id": "maudlin-1988",
+            "matched_doc_title": "Maudlin (1988)",
+            "page": "86",
+        }
+        stale, saved = self.db.save_part_quote_verifications(
+            pt["id"],
+            expected_draft_text=draft_both,
+            quote_verifications=[qv1, qv2],
+        )
+        self.assertFalse(stale)
+        orig_ts = saved["quote_verified_at"]
+        self.assertIsNotNone(orig_ts)
+        self.assertEqual(saved["quote_checked_at"], orig_ts)
+
+        # Case 1: Split between q1 and q2 -> each half keeps ONLY its own quote & synced timestamps
+        res1 = self.db.split_part(pt["id"], sentence_index=1)
+        left1, right1 = res1["left_part"], res1["right_part"]
+        self.assertEqual([q["quote"] for q in left1["quote_verifications"]], [q1])
+        self.assertEqual([q["quote"] for q in right1["quote_verifications"]], [q2])
+        self.assertEqual(left1["quote_verified_at"], orig_ts)
+        self.assertEqual(left1["quote_checked_at"], orig_ts)
+        self.assertEqual(right1["quote_verified_at"], orig_ts)
+        self.assertEqual(right1["quote_checked_at"], orig_ts)
+
+        with self.db.read_conn() as conn:
+            for pid in (left1["id"], right1["id"]):
+                row = conn.execute(
+                    "SELECT quote_verified_at, quote_checked_at FROM parts WHERE id = ?",
+                    (pid,),
+                ).fetchone()
+                self.assertEqual(row["quote_verified_at"], orig_ts)
+                self.assertEqual(row["quote_checked_at"], orig_ts)
+
+        # Case 2: Quote only in second sentence -> left half clears verifications & timestamps, right keeps them
+        draft_right_only = f'No direct quotation appears here. Only here we quote "{q1}"'
+        pt_r = self.db.create_part(para["id"], job="Right quote only.", draft_text=draft_right_only)
+        _, saved_r = self.db.save_part_quote_verifications(
+            pt_r["id"],
+            expected_draft_text=draft_right_only,
+            quote_verifications=[qv1],
+        )
+        ts_r = saved_r["quote_verified_at"]
+        res2 = self.db.split_part(pt_r["id"], sentence_index=1)
+        self.assertEqual(res2["left_part"]["quote_verifications"], [])
+        self.assertIsNone(res2["left_part"]["quote_verified_at"])
+        self.assertIsNone(res2["left_part"]["quote_checked_at"])
+        self.assertEqual([q["quote"] for q in res2["right_part"]["quote_verifications"]], [q1])
+        self.assertEqual(res2["right_part"]["quote_verified_at"], ts_r)
+        self.assertEqual(res2["right_part"]["quote_checked_at"], ts_r)
+
+        # Case 3: Split right in the middle of a quote -> neither half keeps the broken quote verification
+        mid_cut = res2["right_part"]["draft_text"].find("same physical")
+        res3 = self.db.split_part(res2["right_part"]["id"], split_at=mid_cut)
+        self.assertEqual(res3["left_part"]["quote_verifications"], [])
+        self.assertIsNone(res3["left_part"]["quote_verified_at"])
+        self.assertIsNone(res3["left_part"]["quote_checked_at"])
+        self.assertEqual(res3["right_part"]["quote_verifications"], [])
+        self.assertIsNone(res3["right_part"]["quote_verified_at"])
+        self.assertIsNone(res3["right_part"]["quote_checked_at"])
+
+    def test_merge_parts_rebinds_evaluation_runs_and_merges_filters_quote_verifications(self) -> None:
+        paper = self.db.create_paper("Merge History & Quotes", init_structure=False)
+        sec = self.db.create_section(paper["id"], "1. History", init_children=False)
+        para = self.db.create_paragraph(sec["id"], job="Preserve all runs", init_children=False)
+
+        q1 = "Diffeomorphic models represent the same physical situation."
+        q2 = "Spacetime points bear their spatiotemporal metric relations essentially."
+        q_stale = "This quote was deleted earlier and is no longer in either draft."
+
+        pt1 = self.db.create_part(para["id"], job="Part 1", draft_text=f'Earman writes "{q1}"')
+        pt2 = self.db.create_part(
+            para["id"],
+            job="Part 2",
+            draft_text=f'Maudlin responds "{q2}" while echoing "{q1}"',
+        )
+
+        # Seed evaluation_runs on BOTH pt1 (1 run) and pt2 (2 runs)
+        e1_id, _ = self.db.record_accuracy_evaluation(
+            paper_id=paper["id"],
+            part_id=pt1["id"],
+            graded_hash="h-pt1-1",
+            draft_snapshot=pt1["draft_text"],
+            job_snapshot="Part 1",
+            provider="openai",
+            model="gpt-4.1",
+            status="yellow",
+            summary="Part 1 run",
+            rationale="Initial pt1 eval.",
+            citations=[],
+            quote_verifications=[
+                {"quote": q1, "best_match": "not_found", "matched_doc_id": "earman-norton-1987", "page": ""},
+                {"quote": q_stale, "best_match": "exact", "matched_doc_id": "earman-norton-1987", "page": "518"},
+            ],
+            trigger_source="manual",
+        )
+        e2_id, _ = self.db.record_accuracy_evaluation(
+            paper_id=paper["id"],
+            part_id=pt2["id"],
+            graded_hash="h-pt2-1",
+            draft_snapshot=pt2["draft_text"],
+            job_snapshot="Part 2",
+            provider="openai",
+            model="gpt-4.1",
+            status="green",
+            summary="Part 2 run 1",
+            rationale="First pt2 eval.",
+            citations=[],
+            quote_verifications=[],
+            trigger_source="manual",
+        )
+        e3_id, pt2_after = self.db.record_accuracy_evaluation(
+            paper_id=paper["id"],
+            part_id=pt2["id"],
+            graded_hash="h-pt2-2",
+            draft_snapshot=pt2["draft_text"],
+            job_snapshot="Part 2",
+            provider="openai",
+            model="gpt-4.1",
+            status="green",
+            summary="Part 2 run 2",
+            rationale="Second pt2 eval.",
+            citations=[],
+            quote_verifications=[
+                {"quote": q1, "best_match": "exact", "matched_doc_id": "earman-norton-1987", "page": "518"},
+                {"quote": q2, "best_match": "exact", "matched_doc_id": "maudlin-1988", "page": "86"},
+            ],
+            trigger_source="manual",
+        )
+        pt2_ts = pt2_after["quote_verified_at"]
+
+        merge_res = self.db.merge_parts(pt2["id"], direction="prev")
+        self.assertEqual(merge_res["surviving_part_id"], pt1["id"])
+        self.assertEqual(merge_res["absorbed_part_id"], pt2["id"])
+        self.assertEqual(merge_res["rebound_evaluations_count"], 2)
+
+        merged_pt = merge_res["part"]
+        self.assertEqual(merged_pt["evaluation_count"], 3)
+        evals = self.db.list_part_evaluations(pt1["id"])
+        self.assertEqual({e["id"] for e in evals}, {e1_id, e2_id, e3_id})
+        self.assertTrue(all(e["part_id"] == pt1["id"] for e in evals))
+
+        # Quote verifications merged, deduplicated (preferring 'exact' over 'not_found'), and stale entry dropped!
+        merged_qvs = merged_pt["quote_verifications"]
+        self.assertEqual([q["quote"] for q in merged_qvs], [q1, q2])
+        self.assertEqual(merged_qvs[0]["best_match"], "exact")
+        self.assertEqual(merged_qvs[1]["best_match"], "exact")
+        self.assertEqual(merged_pt["quote_verified_at"], pt2_ts)
+        self.assertEqual(merged_pt["quote_checked_at"], pt2_ts)
+
+        # Ungraded empty surviving part merged with graded absorbed part preserves absorbed accuracy + eval history
+        pt_u = self.db.create_part(para["id"], job="Empty intro", draft_text="")
+        pt_g = self.db.create_part(para["id"], job="Graded body", draft_text=f'See "{q2}"')
+        self.db.record_accuracy_evaluation(
+            paper_id=paper["id"],
+            part_id=pt_g["id"],
+            graded_hash="h-ptg",
+            draft_snapshot=pt_g["draft_text"],
+            job_snapshot="Graded body",
+            provider="openai",
+            model="gpt-4.1",
+            status="green",
+            summary="Verified body",
+            rationale="Matches Maudlin.",
+            citations=[],
+            quote_verifications=[{"quote": q2, "best_match": "exact", "matched_doc_id": "maudlin-1988", "page": "86"}],
+            trigger_source="manual",
+        )
+        m2 = self.db.merge_parts(pt_u["id"], direction="next")
+        self.assertEqual(m2["rebound_evaluations_count"], 1)
+        self.assertEqual(m2["part"]["accuracy_status"], "green")
+        self.assertEqual(m2["part"]["evaluation_count"], 1)
+        self.assertEqual([q["quote"] for q in m2["part"]["quote_verifications"]], [q2])
+
+    def test_apply_parsed_outline_replace_rejects_invalid_sections_without_data_loss(self) -> None:
+        paper = self.db.create_paper("Protected Paper", init_structure=True)
+        sec_id = paper["sections"][0]["id"]
+        part_id = paper["sections"][0]["paragraphs"][0]["parts"][0]["id"]
+        self.db.update_part(part_id, draft_text="Important prose that must survive bad replace.")
+        r_sec = self.db.create_reading(
+            paper_id=paper["id"],
+            scope_type="section",
+            scope_id=sec_id,
+            doc_id="earman-1989",
+            doc_title="Earman (1989)",
+            kind="pages",
+            locator="p. 46",
+            content_text="Keep this reading on invalid replace!",
+        )
+
+        # Sections list containing only non-dict items MUST raise ValidationError BEFORE deleting!
+        for bad_tree in (
+            {"sections": ["not-a-dict", 123, None]},
+            {"sections": []},
+        ):
+            with self.assertRaises(ValidationError):
+                self.db.apply_parsed_outline(paper["id"], bad_tree, strategy="replace")
+
+        after = self.db.get_paper_tree(paper["id"])
+        self.assertEqual(len(after["sections"]), 1)
+        self.assertEqual(after["sections"][0]["id"], sec_id)
+        self.assertEqual(
+            after["sections"][0]["paragraphs"][0]["parts"][0]["draft_text"],
+            "Important prose that must survive bad replace.",
+        )
+        self.assertEqual([r["id"] for r in self.db.list_readings(paper["id"])], [r_sec["id"]])
+
 
 if __name__ == "__main__":
     unittest.main()

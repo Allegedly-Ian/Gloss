@@ -1633,6 +1633,146 @@ class LLMAndCoachingTests(unittest.TestCase):
             self.assertNotIn(lib_tok, serialized)
             self.assertIn("[REDACTED]", serialized)
 
+    def test_extract_partial_coach_fields_handles_preamble_braces_and_code_fences(self) -> None:
+        # 1. Mathematical preamble `{M, g}` before inline streaming coach JSON
+        buf_inline = (
+            'Considering spacetime model {M, g} and dragged model {M, d*g}:\n'
+            '{"job_state": "partial", "fulfilled": ["Defined {M, g}."], '
+            '"what_else_to_write": ["State Leibniz Equivalence.", "Still typ'
+        )
+        res_inline = extract_partial_coach_fields(buf_inline)
+        self.assertEqual(res_inline["job_state"], "partial")
+        self.assertEqual(res_inline["fulfilled"], ["Defined {M, g}."])
+        self.assertEqual(res_inline["what_else_to_write"], ["State Leibniz Equivalence."])
+
+        # 2. Preamble `{M, g}` before an UNCLOSED markdown code fence mid-stream
+        buf_unclosed_fence = (
+            "For the hole diffeomorphism on {M, g}:\n"
+            "```json\n"
+            '{"job_state": "partial", "fulfilled": ["Named manifold M"], '
+            '"what_else_to_write": ["Add p. 518 citation'
+        )
+        res_unclosed = extract_partial_coach_fields(buf_unclosed_fence)
+        self.assertEqual(res_unclosed["job_state"], "partial")
+        self.assertEqual(res_unclosed["fulfilled"], ["Named manifold M"])
+
+        # 3. Preamble `{M, g}` + non-coach JSON `{"M": "g"}` before closed code fence
+        buf_closed_fence = (
+            'Notation {M, g} and {"M": "manifold"}:\n'
+            "```\n{M, d*g}\n```\n"
+            "```json\n"
+            '{"complete_for_job": true, "missing_next": [], "scope_note": "On 2-sentence budget."}\n'
+            "```"
+        )
+        res_closed = extract_partial_coach_fields(buf_closed_fence)
+        self.assertEqual(res_closed["job_state"], "satisfied")
+        self.assertEqual(res_closed["sentence_note"], "On 2-sentence budget.")
+
+        # 4. Preamble valid non-coach JSON object without fences followed by coach JSON
+        buf_noncoach = (
+            'Mapping {"M": "manifold"} -> '
+            '{"job_state": "partial", "sentence_note": "Keep to 3 sentences."}'
+        )
+        res_noncoach = extract_partial_coach_fields(buf_noncoach)
+        self.assertEqual(res_noncoach["job_state"], "partial")
+        self.assertEqual(res_noncoach["sentence_note"], "Keep to 3 sentences.")
+
+    def test_anthropic_wire_extraction_filters_non_text_blocks(self) -> None:
+        envelope = {
+            "content": [
+                {"type": "thinking", "thinking": "Internal reasoning", "text": "DO_NOT_INCLUDE_THINKING"},
+                {"type": "redacted_thinking", "data": "abc", "text": "DO_NOT_INCLUDE_REDACTED"},
+                {"type": "tool_use", "id": "tool_1", "name": "lookup", "text": "DO_NOT_INCLUDE_TOOL"},
+                {"type": "text", "text": None},
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {
+                            "status": "green",
+                            "summary": "Only text blocks extracted.",
+                            "rationale": "Non-text Anthropic blocks were filtered cleanly.",
+                            "citations": [],
+                        }
+                    ),
+                },
+            ]
+        }
+        raw_text = LLMClient._extract_wire_text("anthropic", envelope)
+        self.assertNotIn("DO_NOT_INCLUDE", raw_text)
+        parsed = validate_accuracy_payload(extract_json_object(raw_text))
+        self.assertEqual(parsed["status"], "green")
+
+        non_text_only = {
+            "content": [
+                {"type": "thinking", "thinking": "Only thinking", "text": "ignored"},
+            ]
+        }
+        self.assertEqual(LLMClient._extract_wire_text("anthropic", non_text_only), "")
+        with self.assertRaises(LLMSchemaError):
+            extract_json_object(LLMClient._extract_wire_text("anthropic", non_text_only))
+
+    def test_sse_coach_midstream_part_deletion_emits_404_not_found_never_500(self) -> None:
+        chunk1_sent = threading.Event()
+        release_chunk2 = threading.Event()
+
+        def responder(provider: str, model: str, headers: dict[str, str], body: dict[str, Any]) -> Any:
+            def gated() -> Any:
+                p1 = '{"job_state": "partial", "fulfilled": ["Started."], '
+                p2 = '"what_else_to_write": ["Finish."], "sentence_note": "1 of 3."}'
+                yield f'data: {json.dumps({"choices": [{"delta": {"content": p1}}]})}\n\n'
+                chunk1_sent.set()
+                release_chunk2.wait(timeout=5.0)
+                yield f'data: {json.dumps({"choices": [{"delta": {"content": p2}}]})}\n\n'
+                yield "data: [DONE]\n\n"
+            return {"sse_chunks": gated()}
+
+        with (
+            MockLLMServer(responder=responder) as llm_srv,
+            RunningGlossServer(enable_scheduler=False, seed_if_empty=True) as srv,
+        ):
+            srv.request_json(
+                "PUT",
+                "/api/settings",
+                {
+                    "fast": {"provider": "openai", "model": "gpt-4.1-mini", "base_url": llm_srv.base_url},
+                    "api_keys": {"openai": "sk-midstream-del-secret"},
+                },
+            )
+            _, papers = srv.request_json("GET", "/api/papers")
+            paper_id = papers["papers"][0]["id"]
+            _, paper = srv.request_json("GET", f"/api/papers/{paper_id}")
+            part_id = paper["sections"][0]["paragraphs"][0]["parts"][0]["id"]
+
+            st, hdrs, resp = srv.open_sse(
+                "POST",
+                f"/api/parts/{part_id}/coach/stream",
+                {"draft_text": "Sentence about to be deleted mid-stream.", "seq": 1},
+            )
+            try:
+                self.assertEqual(st, 200)
+                self.assertIn("text/event-stream", hdrs.get("content-type", ""))
+                it = srv.iter_sse_events(resp)
+                self.assertEqual(next(it)[0], "meta")
+                self.assertEqual(next(it)[0], "delta")
+                self.assertTrue(chunk1_sent.wait(timeout=5.0))
+
+                # Delete the Part mid-stream while chunk 2 is paused!
+                del_st, _ = srv.request_json("DELETE", f"/api/parts/{part_id}")
+                self.assertEqual(del_st, 200)
+
+                release_chunk2.set()
+                tail = list(it)
+            finally:
+                resp.close()
+
+            self.assertEqual(len(tail), 1)
+            ev_name, ev_payload = tail[0]
+            self.assertEqual(ev_name, "error")
+            self.assertEqual(ev_payload["status"], 404)
+            self.assertEqual(ev_payload["code"], "not_found")
+            self.assertEqual(ev_payload["part_id"], part_id)
+            self.assertNotIn("sk-midstream-del-secret", json.dumps(ev_payload))
+
 
 if __name__ == "__main__":
     unittest.main()

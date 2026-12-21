@@ -12,6 +12,7 @@ from gloss.library_mcp import (
     LibraryAuthError,
     LibraryConfigError,
     LibraryMCPClient,
+    LibraryMCPError,
     LibraryToolError,
     interpret_verify_quote_result,
     parse_sse_jsonrpc_response,
@@ -381,6 +382,76 @@ class LibraryMCPClientTests(unittest.TestCase):
                 )
                 self.assertEqual(res["match_type"], "near")
                 self.assertEqual(res["page"], expected_page)
+
+    def test_library_mcp_errors_redact_all_stored_secrets(self) -> None:
+        lib_pw = "lib-secret-pw-4242"
+        api_key = "sk-gemini-secret-4242"
+        static_tok = "direct-override-token-xyz"
+
+        with MockLibraryServer(password=lib_pw) as srv:
+            self.config.update_settings(
+                {
+                    "api_keys": {"gemini": api_key},
+                    "library_url": srv.base_url,
+                    "library_password": lib_pw,
+                }
+            )
+            # Establish OAuth session so access_token and refresh_token are also stored in secrets.json
+            self.client.list_documents()
+            oauth_sess = self.config.get_library_credentials()["oauth_session"]
+            access_tok = oauth_sess["access_token"]
+            refresh_tok = oauth_sess["refresh_token"]
+
+            # 1. JSON-RPC error scrubbing across all stored secrets
+            rpc_err_body = (
+                f'{{"jsonrpc":"2.0","id":1,"error":{{"code":-32000,'
+                f'"message":"Leaked {lib_pw} {api_key} {access_tok} {refresh_tok}"}}}}'
+            ).encode("utf-8")
+            with self.assertRaises(LibraryMCPError) as rpc_ctx:
+                self.client._decode_mcp_rpc_body("application/json", rpc_err_body, 1, extra_secret=static_tok)
+            rpc_msg = str(rpc_ctx.exception)
+            for secret in (lib_pw, api_key, access_tok, refresh_tok):
+                self.assertNotIn(secret, rpc_msg)
+            self.assertIn("[REDACTED]", rpc_msg)
+
+            # 2. Live HTTP MCP `isError: true` response body echoing secrets
+            orig_post = self.client._send_mcp_post_unlocked
+
+            def leaky_tool_error_post(**kwargs: object) -> tuple[int, dict[str, str], bytes]:
+                payload = kwargs["payload"]
+                assert isinstance(payload, dict)
+                req_id = payload.get("id")
+                body = (
+                    f'{{"jsonrpc":"2.0","id":{req_id},"result":{{'
+                    f'"isError":true,"content":[{{"type":"text","text":"Failed with {lib_pw} and {api_key} and {access_tok}"}}]}}}}'
+                ).encode("utf-8")
+                return 200, {"content-type": "application/json"}, body
+
+            self.client._send_mcp_post_unlocked = leaky_tool_error_post  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(LibraryToolError) as tool_ctx:
+                    self.client.concordance("earman-norton-1987", "hole")
+            finally:
+                self.client._send_mcp_post_unlocked = orig_post  # type: ignore[method-assign]
+            tool_msg = str(tool_ctx.exception)
+            for secret in (lib_pw, api_key, access_tok):
+                self.assertNotIn(secret, tool_msg)
+            self.assertIn("[REDACTED]", tool_msg)
+
+            # 3. Live HTTP 500 body echoing library_password and LLM api_key (not just access_token)
+            def leaky_http500_post(**kwargs: object) -> tuple[int, dict[str, str], bytes]:
+                return 500, {"content-type": "text/plain"}, f"Server dump {lib_pw} {api_key} {access_tok}".encode("utf-8")
+
+            self.client._send_mcp_post_unlocked = leaky_http500_post  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(LibraryMCPError) as http_ctx:
+                    self.client.search("hole")
+            finally:
+                self.client._send_mcp_post_unlocked = orig_post  # type: ignore[method-assign]
+            http_msg = str(http_ctx.exception)
+            for secret in (lib_pw, api_key, access_tok):
+                self.assertNotIn(secret, http_msg)
+            self.assertIn("[REDACTED]", http_msg)
 
 
 if __name__ == "__main__":

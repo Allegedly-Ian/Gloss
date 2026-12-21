@@ -14,6 +14,7 @@ from .text_metrics import (
     compute_paragraph_rollup_hash,
     compute_part_grade_hash,
     count_academic_sentences,
+    extract_direct_quotes,
     split_academic_sentences,
 )
 
@@ -137,6 +138,13 @@ CREATE INDEX IF NOT EXISTS idx_eval_runs_part ON evaluation_runs(part_id, id DES
 SCOPE_ORDER = {"paper": 0, "section": 1, "paragraph": 2, "part": 3}
 VALID_SCOPES = frozenset(SCOPE_ORDER.keys())
 VALID_READING_KINDS = frozenset({"pages", "concordance", "search"})
+_QUOTE_MATCH_RANK: dict[str, int] = {
+    "exact": 4,
+    "near": 3,
+    "not_found": 2,
+    "error": 1,
+    "unverified": 0,
+}
 
 
 def _safe_json_loads(raw: str | None, fallback: Any) -> Any:
@@ -146,6 +154,39 @@ def _safe_json_loads(raw: str | None, fallback: Any) -> Any:
         return json.loads(raw)
     except (TypeError, json.JSONDecodeError):
         return fallback
+
+
+def _filter_quote_verifications_for_draft(
+    entries: list[Any],
+    draft_text: str,
+) -> list[dict[str, Any]]:
+    """Keep deduplicated quote verifications whose normalized quote appears in `draft_text`."""
+    present_quotes = extract_direct_quotes(draft_text)
+    if not present_quotes or not entries:
+        return []
+    present_set = set(present_quotes)
+    best_by_quote: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        q_norm = " ".join(str(entry.get("quote") or "").split()).strip()
+        if not q_norm or q_norm not in present_set:
+            continue
+        prev = best_by_quote.get(q_norm)
+        if prev is None:
+            best_by_quote[q_norm] = entry
+        else:
+            prev_rank = _QUOTE_MATCH_RANK.get(
+                str(prev.get("best_match") or prev.get("match_type") or "").lower(),
+                -1,
+            )
+            cur_rank = _QUOTE_MATCH_RANK.get(
+                str(entry.get("best_match") or entry.get("match_type") or "").lower(),
+                -1,
+            )
+            if cur_rank > prev_rank:
+                best_by_quote[q_norm] = entry
+    return [best_by_quote[q] for q in present_quotes if q in best_by_quote]
 
 
 def compute_paragraph_job_rollup(parts: list[dict[str, Any]]) -> dict[str, Any]:
@@ -367,7 +408,35 @@ class Database:
         conn.execute("PRAGMA busy_timeout = 5000;")
         return conn
 
+    def _chmod_db_files(self, *, include_sidecars: bool = True) -> None:
+        if str(self.db_path) == ":memory:":
+            return
+        paths = [self.db_path]
+        if include_sidecars:
+            paths.extend(
+                [
+                    Path(f"{self.db_path}-wal"),
+                    Path(f"{self.db_path}-shm"),
+                ]
+            )
+        for path in paths:
+            try:
+                if path.exists():
+                    os.chmod(path, 0o600)
+            except OSError:
+                pass
+
     def _initialize(self) -> None:
+        if str(self.db_path) != ":memory:":
+            if self.db_path.exists():
+                self._chmod_db_files(include_sidecars=True)
+            else:
+                try:
+                    fd = os.open(str(self.db_path), os.O_RDWR | os.O_CREAT, 0o600)
+                    os.close(fd)
+                except OSError:
+                    pass
+                self._chmod_db_files(include_sidecars=True)
         conn = self._open_connection()
         try:
             conn.execute("PRAGMA journal_mode = WAL;")
@@ -375,12 +444,10 @@ class Database:
             conn.executescript(SCHEMA_SQL)
             conn.execute("PRAGMA foreign_keys = ON;")
             self._run_migrations(conn)
+            self._chmod_db_files(include_sidecars=True)
         finally:
             conn.close()
-        try:
-            os.chmod(self.db_path, 0o600)
-        except OSError:
-            pass
+        self._chmod_db_files(include_sidecars=True)
 
     @staticmethod
     def _ensure_column_conn(
@@ -1125,9 +1192,14 @@ class Database:
             raise ValidationError(
                 f"Invalid outline apply strategy '{strategy}'. Expected 'append' or 'replace'."
             )
+        if not isinstance(parsed_tree, dict):
+            raise ValidationError("Parsed outline must be a JSON object.")
         sections_in = parsed_tree.get("sections")
         if not isinstance(sections_in, list) or not sections_in:
             raise ValidationError("Parsed outline must contain at least one section.")
+        valid_sections = [sec for sec in sections_in if isinstance(sec, dict)]
+        if not valid_sections:
+            raise ValidationError("Parsed outline must contain at least one valid section object.")
 
         now = utc_now_iso()
         deleted_scoped_readings = 0
@@ -1154,9 +1226,7 @@ class Database:
                 ).fetchone()
                 base_sec_pos = int(cnt_row["c"] if cnt_row else 0)
 
-            for s_idx, sec in enumerate(sections_in):
-                if not isinstance(sec, dict):
-                    continue
+            for s_idx, sec in enumerate(valid_sections):
                 sec_title = str(sec.get("title") or f"{base_sec_pos + s_idx + 1}. Section").strip()
                 sec_job = str(sec.get("job") or "").strip()
                 sec_cur = conn.execute(
@@ -1169,17 +1239,20 @@ class Database:
                 sec_id = int(sec_cur.lastrowid)
 
                 paragraphs_in = sec.get("paragraphs")
-                if not isinstance(paragraphs_in, list) or not paragraphs_in:
-                    paragraphs_in = [
+                valid_paragraphs = (
+                    [p for p in paragraphs_in if isinstance(p, dict)]
+                    if isinstance(paragraphs_in, list)
+                    else []
+                )
+                if not valid_paragraphs:
+                    valid_paragraphs = [
                         {
                             "job": sec_job or f"Develop {sec_title}.",
                             "parts": [{"job": sec_job or f"Open {sec_title}.", "example_text": "", "draft_text": ""}],
                         }
                     ]
 
-                for p_idx, para in enumerate(paragraphs_in):
-                    if not isinstance(para, dict):
-                        continue
+                for p_idx, para in enumerate(valid_paragraphs):
                     para_job = str(para.get("job") or "").strip()
                     para_cur = conn.execute(
                         """
@@ -1191,12 +1264,15 @@ class Database:
                     para_id = int(para_cur.lastrowid)
 
                     parts_in = para.get("parts")
-                    if not isinstance(parts_in, list) or not parts_in:
-                        parts_in = [{"job": para_job or "Develop this paragraph's argument.", "example_text": "", "draft_text": ""}]
+                    valid_parts = (
+                        [pt for pt in parts_in if isinstance(pt, dict)]
+                        if isinstance(parts_in, list)
+                        else []
+                    )
+                    if not valid_parts:
+                        valid_parts = [{"job": para_job or "Develop this paragraph's argument.", "example_text": "", "draft_text": ""}]
 
-                    for pt_idx, pt in enumerate(parts_in):
-                        if not isinstance(pt, dict):
-                            continue
+                    for pt_idx, pt in enumerate(valid_parts):
                         pt_job = str(pt.get("job") or "").strip()
                         example_text = str(pt.get("example_text") or "").strip()
                         draft_text = str(pt.get("draft_text") or "").strip()
@@ -2027,19 +2103,46 @@ class Database:
             left_sent_cnt = count_academic_sentences(left_draft)
             right_sent_cnt = count_academic_sentences(right_draft)
 
+            existing_qvs = _safe_json_loads(part["quote_verifications"], [])
+            if not isinstance(existing_qvs, list):
+                existing_qvs = []
+            left_qvs = _filter_quote_verifications_for_draft(existing_qvs, left_draft)
+            right_qvs = _filter_quote_verifications_for_draft(existing_qvs, right_draft)
+
+            part_keys = part.keys()
+            orig_quote_ts = (
+                (part["quote_verified_at"] if "quote_verified_at" in part_keys else None)
+                or (part["quote_checked_at"] if "quote_checked_at" in part_keys else None)
+                or (part["accuracy_checked_at"] if "accuracy_checked_at" in part_keys else None)
+            )
+            left_quote_ts = orig_quote_ts if left_qvs else None
+            right_quote_ts = orig_quote_ts if right_qvs else None
+
             conn.execute(
                 """
                 UPDATE parts
                 SET job = ?,
                     draft_text = ?,
                     sentence_count = ?,
+                    quote_verifications = ?,
+                    quote_verified_at = ?,
+                    quote_checked_at = ?,
                     coach_feedback = NULL,
                     coach_seq = coach_seq + 1,
                     coach_checked_at = NULL,
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (next_left_job, left_draft, left_sent_cnt, now, part_id),
+                (
+                    next_left_job,
+                    left_draft,
+                    left_sent_cnt,
+                    json.dumps(left_qvs),
+                    left_quote_ts,
+                    left_quote_ts,
+                    now,
+                    part_id,
+                ),
             )
 
             siblings = [
@@ -2056,10 +2159,22 @@ class Database:
                 """
                 INSERT INTO parts (
                     paragraph_id, job, example_text, draft_text,
-                    sentence_count, position, created_at, updated_at
-                ) VALUES (?, ?, '', ?, ?, ?, ?, ?)
+                    sentence_count, position, quote_verifications,
+                    quote_verified_at, quote_checked_at, created_at, updated_at
+                ) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (para_id, next_right_job, right_draft, right_sent_cnt, insert_pos, now, now),
+                (
+                    para_id,
+                    next_right_job,
+                    right_draft,
+                    right_sent_cnt,
+                    insert_pos,
+                    json.dumps(right_qvs),
+                    right_quote_ts,
+                    right_quote_ts,
+                    now,
+                    now,
+                ),
             )
             new_part_id = int(cur.lastrowid)
             siblings.insert(insert_pos, new_part_id)
@@ -2175,7 +2290,7 @@ class Database:
 
             next_coach_seq = max(int(surviving["coach_seq"] or 0), int(absorbed["coach_seq"] or 0)) + 1
 
-            # Re-bind absorbed part's scope_type='part' readings to surviving part BEFORE deletion.
+            # Re-bind absorbed part's scope_type='part' readings and evaluation_runs BEFORE deletion.
             cur_rebind = conn.execute(
                 """
                 UPDATE readings
@@ -2185,6 +2300,45 @@ class Database:
                 (surviving_id, paper_id, absorbed_id),
             )
             rebound_readings_count = int(cur_rebind.rowcount or 0)
+
+            cur_rebind_evals = conn.execute(
+                """
+                UPDATE evaluation_runs
+                SET part_id = ?
+                WHERE part_id = ?
+                """,
+                (surviving_id, absorbed_id),
+            )
+            rebound_evaluations_count = int(cur_rebind_evals.rowcount or 0)
+
+            surv_qvs = _safe_json_loads(surviving["quote_verifications"], [])
+            abs_qvs = _safe_json_loads(absorbed["quote_verifications"], [])
+            if not isinstance(surv_qvs, list):
+                surv_qvs = []
+            if not isinstance(abs_qvs, list):
+                abs_qvs = []
+            surv_matched = _filter_quote_verifications_for_draft(surv_qvs, combined_draft)
+            abs_matched = _filter_quote_verifications_for_draft(abs_qvs, combined_draft)
+            merged_qvs = _filter_quote_verifications_for_draft(surv_qvs + abs_qvs, combined_draft)
+
+            surv_keys = surviving.keys()
+            abs_keys = absorbed.keys()
+            surv_ts = (
+                (surviving["quote_verified_at"] if "quote_verified_at" in surv_keys else None)
+                or (surviving["quote_checked_at"] if "quote_checked_at" in surv_keys else None)
+                or (surviving["accuracy_checked_at"] if "accuracy_checked_at" in surv_keys else None)
+            )
+            abs_ts = (
+                (absorbed["quote_verified_at"] if "quote_verified_at" in abs_keys else None)
+                or (absorbed["quote_checked_at"] if "quote_checked_at" in abs_keys else None)
+                or (absorbed["accuracy_checked_at"] if "accuracy_checked_at" in abs_keys else None)
+            )
+            ts_candidates: list[str] = []
+            if surv_matched and surv_ts:
+                ts_candidates.append(str(surv_ts))
+            if abs_matched and abs_ts:
+                ts_candidates.append(str(abs_ts))
+            merged_quote_ts = max(ts_candidates) if ts_candidates else None
 
             if not combined_draft:
                 conn.execute(
@@ -2212,29 +2366,82 @@ class Database:
                     (combined_job, combined_example, next_coach_seq, now, surviving_id),
                 )
             else:
-                conn.execute(
-                    """
-                    UPDATE parts
-                    SET job = ?,
-                        example_text = ?,
-                        draft_text = ?,
-                        sentence_count = ?,
-                        coach_feedback = NULL,
-                        coach_seq = ?,
-                        coach_checked_at = NULL,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        combined_job,
-                        combined_example,
-                        combined_draft,
-                        sent_cnt,
-                        next_coach_seq,
-                        now,
-                        surviving_id,
-                    ),
+                carry_absorbed_accuracy = (
+                    surviving["accuracy_status"] == "ungraded"
+                    and absorbed["accuracy_status"] in ("green", "yellow", "red")
                 )
+                if carry_absorbed_accuracy:
+                    conn.execute(
+                        """
+                        UPDATE parts
+                        SET job = ?,
+                            example_text = ?,
+                            draft_text = ?,
+                            sentence_count = ?,
+                            accuracy_status = ?,
+                            accuracy_summary = ?,
+                            accuracy_rationale = ?,
+                            accuracy_citations = ?,
+                            accuracy_checked_at = ?,
+                            last_graded_hash = ?,
+                            quote_verifications = ?,
+                            quote_verified_at = ?,
+                            quote_checked_at = ?,
+                            coach_feedback = NULL,
+                            coach_seq = ?,
+                            coach_checked_at = NULL,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            combined_job,
+                            combined_example,
+                            combined_draft,
+                            sent_cnt,
+                            absorbed["accuracy_status"],
+                            absorbed["accuracy_summary"],
+                            absorbed["accuracy_rationale"],
+                            absorbed["accuracy_citations"],
+                            absorbed["accuracy_checked_at"],
+                            absorbed["last_graded_hash"],
+                            json.dumps(merged_qvs),
+                            merged_quote_ts,
+                            merged_quote_ts,
+                            next_coach_seq,
+                            now,
+                            surviving_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE parts
+                        SET job = ?,
+                            example_text = ?,
+                            draft_text = ?,
+                            sentence_count = ?,
+                            quote_verifications = ?,
+                            quote_verified_at = ?,
+                            quote_checked_at = ?,
+                            coach_feedback = NULL,
+                            coach_seq = ?,
+                            coach_checked_at = NULL,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            combined_job,
+                            combined_example,
+                            combined_draft,
+                            sent_cnt,
+                            json.dumps(merged_qvs),
+                            merged_quote_ts,
+                            merged_quote_ts,
+                            next_coach_seq,
+                            now,
+                            surviving_id,
+                        ),
+                    )
 
             conn.execute("DELETE FROM parts WHERE id = ?", (absorbed_id,))
             remaining = [
@@ -2255,6 +2462,7 @@ class Database:
             "surviving_part_id": surviving_id,
             "absorbed_part_id": absorbed_id,
             "rebound_readings_count": rebound_readings_count,
+            "rebound_evaluations_count": rebound_evaluations_count,
             "paragraph_id": para_id,
             "paragraph_rollup": rollup,
         }

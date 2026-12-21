@@ -68,7 +68,7 @@ class AppContext:
 
         self.coach = CoachService(self.db, self.config, self.llm)
         self.examples = ExampleGeneratorService(self.db, self.config, self.llm)
-        self.readings = ReadingService(self.db, self.library)
+        self.readings = ReadingService(self.db, self.library, self.config)
         self.accuracy = AccuracyService(self.db, self.config, self.llm, self.library)
         self.part_structure = PartStructureService(self.db, self.config, self.llm)
         self.outline_parser = OutlineParserService(self.db, self.config, self.llm)
@@ -116,6 +116,15 @@ def _opt_str(body: dict[str, Any], key: str) -> str | None:
     if not isinstance(body[key], str):
         raise ValidationError(f"'{key}' must be a string.")
     return body[key]
+
+
+def _opt_bool(body: dict[str, Any], key: str, default: bool) -> bool:
+    if key not in body:
+        return default
+    val = body[key]
+    if not isinstance(val, bool):
+        raise ValidationError(f"'{key}' must be a boolean.")
+    return val
 
 
 class GlossRequestHandler(BaseHTTPRequestHandler):
@@ -251,10 +260,12 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             if not headers_sent:
                 raise
             # Never let post-header exceptions fall through to `_send_error_json`.
+            default_code = "not_found" if isinstance(exc, NotFoundError) else "internal_error"
+            default_status = 404 if isinstance(exc, NotFoundError) else 500
             err_payload = {
                 "error": self._redact_text(str(exc)),
-                "code": getattr(exc, "code", "internal_error"),
-                "status": getattr(exc, "status_code", 500),
+                "code": getattr(exc, "code", default_code),
+                "status": getattr(exc, "status_code", default_status),
             }
             try:
                 frame = (
@@ -555,7 +566,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             if parsed_tree is not None and not isinstance(parsed_tree, dict):
                 raise ValidationError("'parsed_tree' must be a JSON object.")
             mode = str(body.get("mode") or "auto")
-            apply_flag = bool(body.get("apply", False))
+            apply_flag = _opt_bool(body, "apply", False)
             strategy = str(body.get("strategy") or "append")
             slot_name = str(body["slot"]) if body.get("slot") else None
             res = app.outline_parser.parse_paper_outline(
@@ -847,7 +858,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             part_id = int(m.group(1))
             body = self._read_json_body(allow_empty=True)
             placement = str(body.get("placement") or "after")
-            use_ai = bool(body.get("use_ai", False))
+            use_ai = _opt_bool(body, "use_ai", False)
             mode = _opt_str(body, "mode")
             slot_name = str(body["slot"]) if body.get("slot") else None
             res = app.part_structure.insert_bridge(
@@ -957,6 +968,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             raw_limit = body.get("limit", 8)
             if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
                 raise ValidationError("'limit' must be a positive integer.")
+            include_concordance = _opt_bool(body, "include_concordance", True)
             res = app.readings.suggest_readings_for_part(
                 part_id,
                 query=_opt_str(body, "query"),
@@ -964,7 +976,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 doc_id=_opt_str(body, "doc_id"),
                 folder=_opt_str(body, "folder") or "",
                 limit=raw_limit,
-                include_concordance=bool(body.get("include_concordance", True)),
+                include_concordance=include_concordance,
             )
             self._send_json(200, res)
             return
