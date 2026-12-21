@@ -73,8 +73,12 @@ test("formatPageLocator and extractPrintedPageLocator normalize printed-page mar
   assert.equal(formatPageLocator("printed XII"), "p. xii");
   assert.equal(formatPageLocator("p. xii"), "p. xii");
   assert.equal(formatPageLocator("pp. xii-xiv"), "pp. xii-xiv");
+  assert.equal(formatPageLocator("printed pages xii-xiv"), "pp. xii-xiv");
+  assert.equal(formatPageLocator("printed pp. xii-xiv"), "pp. xii-xiv");
   assert.equal(formatPageLocator("xii", { allowBareRoman: true }), "p. xii");
   assert.equal(formatPageLocator("xii"), "xii");
+  assert.equal(formatPageLocator("pi"), "pi");
+  assert.equal(formatPageLocator("pm"), "pm");
   assert.equal(formatPageLocator("sec. 2.1"), "sec. 2.1");
 
   // Banner markers prefer printed page over PDF scan page, falling back to PDF page if unprinted
@@ -83,8 +87,16 @@ test("formatPageLocator and extractPrintedPageLocator normalize printed-page mar
     "p. 518"
   );
   assert.equal(
+    extractPrintedPageLocator("---- page 20 (printed pages 310-312) ----\nEarman writes..."),
+    "pp. 310-312"
+  );
+  assert.equal(
     extractPrintedPageLocator("--- page 14 (printed pp. 518-519) ---\nEarman writes..."),
     "pp. 518-519"
+  );
+  assert.equal(
+    extractPrintedPageLocator("--- page 3 (printed pp. xii-xiv) ---\nPreface..."),
+    "pp. xii-xiv"
   );
   assert.equal(
     extractPrintedPageLocator("--- page 3 (printed xii) ---\nPreface..."),
@@ -108,6 +120,11 @@ test("formatPageLocator and extractPrintedPageLocator normalize printed-page mar
     extractPrintedPageLocator("[printed p. xiv] Preface remarks."),
     "p. xiv"
   );
+  assert.equal(
+    extractPrintedPageLocator("[printed pp. xii-xiv] Preface range."),
+    "pp. xii-xiv"
+  );
+  assert.equal(extractPrintedPageLocator("[pi] Constant in geometry."), "");
   assert.equal(
     extractPrintedPageLocator("Excerpt from printed pages 42-43 on manifold M."),
     "pp. 42-43"
@@ -174,6 +191,34 @@ test("parseReadingPassages and findSelectionLocator segment page-marked extracts
       { locator: "p. 175", text: "Hole diffeomorphisms preserve dynamical equations." },
     ]
   );
+
+  // Page banners with "(printed pages 310-312)" and "(printed pp. xii-xiv)" plus non-page "[pi]"
+  const multiWordBanners = [
+    "--- page 3 (printed pp. xii-xiv) ---",
+    "Preface remarks on manifold structure.",
+    "",
+    "---- page 20 (printed pages 310-312) ----",
+    "[pi] denotes a constant rather than a roman page marker.",
+  ].join("\n");
+  const bannerBlocks = parseReadingPassages(multiWordBanners);
+  assert.deepEqual(bannerBlocks, [
+    {
+      index: 0,
+      pdfPage: "3",
+      printedPage: "xii-xiv",
+      locator: "pp. xii-xiv",
+      rawMarker: "--- page 3 (printed pp. xii-xiv) ---",
+      text: "Preface remarks on manifold structure.",
+    },
+    {
+      index: 1,
+      pdfPage: "20",
+      printedPage: "310-312",
+      locator: "pp. 310-312",
+      rawMarker: "---- page 20 (printed pages 310-312) ----",
+      text: "[pi] denotes a constant rather than a roman page marker.",
+    },
+  ]);
 });
 
 test("formatQuotedCitationInsertion formats verbatim quotes with scholarly source and printed-page locators", () => {
@@ -315,6 +360,28 @@ test("renderReadingPassagesHtml escapes all untrusted text/attributes and format
   assert.ok(
     hostileHtml.includes(
       "into Part 1.1.1&quot; autofocus onfocus=&quot;evil()"
+    )
+  );
+
+  // Hostile reading.locator fallback when content_text has NO page banner
+  const hostileLocatorFallbackHtml = renderReadingPassagesHtml(
+    {
+      content_text: "Bannerless reading excerpt with plain prose.",
+      locator: '" onclick="evil()" <svg/onload=1><script>alert(2)</script>',
+    },
+    { activePartCode: "2.1.1" }
+  );
+  assert.equal(hostileLocatorFallbackHtml.includes("<svg"), false);
+  assert.equal(hostileLocatorFallbackHtml.includes("<script"), false);
+  assert.equal(hostileLocatorFallbackHtml.includes('onclick="evil()"'), false);
+  assert.ok(
+    hostileLocatorFallbackHtml.includes(
+      'data-passage-locator="&quot; onclick=&quot;evil()&quot; &lt;svg/onload=1&gt;&lt;script&gt;alert(2)&lt;/script&gt;"'
+    )
+  );
+  assert.ok(
+    hostileLocatorFallbackHtml.includes(
+      '<span class="pinned-page-badge">&quot; onclick=&quot;evil()&quot; &lt;svg/onload=1&gt;&lt;script&gt;alert(2)&lt;/script&gt;</span>'
     )
   );
 

@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -602,6 +603,358 @@ class CrossParagraphMovePartTests(unittest.TestCase):
             st_405, _ = srv.request_json("GET", f"/api/parts/{pt1_a}/move")
             self.assertEqual(st_405, 405)
 
+    def test_cross_paragraph_move_bumps_coach_seq_and_rejects_inflight_old_paragraph_coach_result(
+        self,
+    ) -> None:
+        with MockLLMServer() as mock_llm, RunningGlossServer(
+            enable_scheduler=False, seed_if_empty=False
+        ) as srv:
+            _configure_mock_llm_and_library(srv, mock_llm)
+            ids = _seed_two_section_paper(srv)
+            p1, p2, pt1 = ids["p1"], ids["p2"], ids["pt1"]
+
+            draft = "Bare spacetime points carry primitive trans-world identity across models."
+            st, patched = srv.request_json(
+                "PATCH", f"/api/parts/{pt1}", {"draft_text": draft}
+            )
+            self.assertEqual(st, 200)
+            job_text = patched["job"]
+
+            # Seed an initial baseline coach result in p1 (seq=2)
+            mock_llm.responder = lambda pr, mo, hd, bo: json.dumps(
+                {
+                    "job_state": "partial",
+                    "fulfilled": ["Initial p1 coaching baseline."],
+                    "what_else_to_write": ["Contrast with Leibniz Equivalence."],
+                    "sentence_note": "1 of 3 sentences.",
+                }
+            )
+            st, initial_coach = srv.request_json(
+                "POST", f"/api/parts/{pt1}/coach", {"draft_text": draft, "seq": 2}
+            )
+            self.assertEqual(st, 200)
+            self.assertFalse(initial_coach["stale"])
+            self.assertEqual(initial_coach["part"]["coach_seq"], 2)
+
+            # Launch an in-flight coach request from old paragraph p1 and pause inside the LLM call
+            llm_entered = threading.Event()
+            allow_llm_finish = threading.Event()
+
+            def _slow_old_paragraph_coach(pr: str, mo: str, hd: Any, bo: Any) -> str:
+                llm_entered.set()
+                assert allow_llm_finish.wait(timeout=5.0), "Timed out waiting to resume LLM"
+                return json.dumps(
+                    {
+                        "job_state": "satisfied",
+                        "fulfilled": ["Stale old-paragraph coach verdict."],
+                        "what_else_to_write": [],
+                        "sentence_note": "Should be rejected as stale after move_part.",
+                    }
+                )
+
+            mock_llm.responder = _slow_old_paragraph_coach
+            inflight_box: dict[str, Any] = {}
+
+            def _run_inflight_coach() -> None:
+                st_c, res_c = srv.request_json(
+                    "POST", f"/api/parts/{pt1}/coach", {"draft_text": draft}
+                )
+                inflight_box["status"] = st_c
+                inflight_box["body"] = res_c
+
+            worker = threading.Thread(target=_run_inflight_coach, daemon=True)
+            worker.start()
+            self.assertTrue(llm_entered.wait(timeout=5.0))
+
+            inflight_seq = srv.app.db.get_part_coach_seq(pt1)
+            self.assertEqual(inflight_seq, 3)
+            self.assertFalse(
+                srv.app.db.is_coach_seq_stale(
+                    pt1,
+                    inflight_seq,
+                    had_nonempty_draft=True,
+                    expected_draft_text=draft,
+                    expected_job=job_text,
+                )
+            )
+
+            # Move pt1 across paragraphs p1 -> p2 while old-paragraph coaching is mid-flight
+            st_mv, moved = srv.request_json(
+                "POST",
+                f"/api/parts/{pt1}/move",
+                {"paragraph_id": p2, "position": 0},
+            )
+            self.assertEqual(st_mv, 200)
+            self.assertTrue(moved["moved_across_paragraphs"])
+            self.assertEqual(moved["coach_seq"], inflight_seq + 1)
+
+            # Both is_coach_seq_stale() and direct save_coach_result() reject inflight_seq as stale
+            self.assertTrue(
+                srv.app.db.is_coach_seq_stale(
+                    pt1,
+                    inflight_seq,
+                    had_nonempty_draft=True,
+                    expected_draft_text=draft,
+                    expected_job=job_text,
+                )
+            )
+            became_stale_direct, part_after_direct = srv.app.db.save_coach_result(
+                pt1,
+                inflight_seq,
+                {
+                    "job_state": "satisfied",
+                    "fulfilled": ["Direct stale write attempt."],
+                    "what_else_to_write": [],
+                    "sentence_note": "Must not persist.",
+                },
+                had_nonempty_draft=True,
+                expected_draft_text=draft,
+                expected_job=job_text,
+            )
+            self.assertTrue(became_stale_direct)
+            self.assertEqual(
+                part_after_direct["coach_feedback"]["fulfilled"],
+                ["Initial p1 coaching baseline."],
+            )
+
+            # Let the in-flight HTTP coach request finish and verify it is rejected without overwriting
+            allow_llm_finish.set()
+            worker.join(timeout=5.0)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(inflight_box["status"], 200)
+            inflight_res = inflight_box["body"]
+            self.assertTrue(inflight_res["stale"])
+            self.assertEqual(inflight_res["seq"], inflight_seq)
+            self.assertEqual(inflight_res["part"]["paragraph_id"], p2)
+            self.assertEqual(inflight_res["part"]["coach_seq"], inflight_seq + 1)
+            self.assertEqual(
+                inflight_res["part"]["coach_feedback"]["fulfilled"],
+                ["Initial p1 coaching baseline."],
+            )
+            self.assertEqual(inflight_res["paragraph_rollup"]["satisfied_parts"], 0)
+
+    def test_inflight_evaluate_part_moved_midflight_persists_pre_call_hash_and_stays_dirty_in_preview(
+        self,
+    ) -> None:
+        with MockLibraryServer() as mock_lib, MockLLMServer() as mock_llm, RunningGlossServer(
+            enable_scheduler=False, seed_if_empty=False
+        ) as srv:
+            _configure_mock_llm_and_library(srv, mock_llm, mock_lib)
+            ids = _seed_two_section_paper(srv)
+            pid, p1, p3, pt1 = ids["paper_id"], ids["p1"], ids["p3"], ids["pt1"]
+
+            # p1 has no paragraph-scoped readings; p3 has a paragraph-scoped reading that alters cascaded grade hash
+            st, _ = srv.request_json(
+                "POST",
+                f"/api/papers/{pid}/readings",
+                {
+                    "scope_type": "paragraph",
+                    "scope_id": p3,
+                    "doc_id": "maudlin-1988",
+                    "kind": "pages",
+                    "start_page": 5,
+                    "end_page": 5,
+                    "pull": True,
+                },
+            )
+            self.assertEqual(st, 201)
+
+            st, patched_pt1 = srv.request_json(
+                "PATCH",
+                f"/api/parts/{pt1}",
+                {"draft_text": "Spacetime points are individuated prior to dynamical metric fields."},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(patched_pt1["paragraph_id"], p1)
+            pre_call_hash = patched_pt1["current_grade_hash"]
+            self.assertTrue(pre_call_hash)
+
+            llm_entered = threading.Event()
+            allow_llm_finish = threading.Event()
+
+            def _slow_frontier_grade(pr: str, mo: str, hd: Any, bo: Any) -> str:
+                llm_entered.set()
+                assert allow_llm_finish.wait(timeout=5.0), "Timed out waiting to finish accuracy grade"
+                return json.dumps(
+                    {
+                        "status": "green",
+                        "summary": "Evaluated against pre-move p1 reading context.",
+                        "rationale": "No contradicting reading in p1.",
+                        "citations": [],
+                    }
+                )
+
+            mock_llm.responder = _slow_frontier_grade
+            eval_box: dict[str, Any] = {}
+
+            def _run_evaluate_part() -> None:
+                eval_box["result"] = srv.app.accuracy.evaluate_part(
+                    pt1, force=True, trigger_source="manual_part"
+                )
+
+            worker = threading.Thread(target=_run_evaluate_part, daemon=True)
+            worker.start()
+            self.assertTrue(llm_entered.wait(timeout=5.0))
+
+            # Reparent pt1 from p1 -> p3 mid-flight so pt1 inherits p3's reading
+            st_mv, moved = srv.request_json(
+                "POST",
+                f"/api/parts/{pt1}/move",
+                {"paragraph_id": p3, "position": 0},
+            )
+            self.assertEqual(st_mv, 200)
+            post_move_hash = moved["current_grade_hash"]
+            self.assertNotEqual(post_move_hash, pre_call_hash)
+
+            allow_llm_finish.set()
+            worker.join(timeout=5.0)
+            self.assertFalse(worker.is_alive())
+
+            eval_res = eval_box["result"]
+            self.assertTrue(eval_res["evaluated"])
+            self.assertEqual(eval_res["graded_hash"], pre_call_hash)
+            self.assertEqual(eval_res["part"]["paragraph_id"], p3)
+            self.assertEqual(eval_res["part"]["accuracy_status"], "green")
+            self.assertEqual(eval_res["part"]["last_graded_hash"], pre_call_hash)
+            self.assertEqual(eval_res["part"]["current_grade_hash"], post_move_hash)
+            self.assertTrue(eval_res["part"]["accuracy_stale"])
+            self.assertTrue(eval_res["part"]["modified_since_last_grade"])
+
+            # GET /api/papers/{id}/accuracy-preview classifies pt1 as dirty (modified_since_last_grade)
+            st_prev, preview = srv.request_json("GET", f"/api/papers/{pid}/accuracy-preview")
+            self.assertEqual(st_prev, 200)
+            self.assertEqual(preview["cached_count"], 0)
+            dirty_by_id = {item["part_id"]: item for item in preview["dirty_parts"]}
+            self.assertIn(pt1, dirty_by_id)
+            self.assertEqual(dirty_by_id[pt1]["reason"], "modified_since_last_grade")
+            self.assertTrue(dirty_by_id[pt1]["modified_since_last_grade"])
+            self.assertTrue(dirty_by_id[pt1]["accuracy_stale"])
+            self.assertEqual(dirty_by_id[pt1]["last_graded_hash"], pre_call_hash)
+            self.assertEqual(dirty_by_id[pt1]["current_grade_hash"], post_move_hash)
+            self.assertEqual(dirty_by_id[pt1]["paragraph_id"], p3)
+
+    def test_deleting_emptied_old_source_paragraph_preserves_moved_part_readings_revisions_and_evaluations(
+        self,
+    ) -> None:
+        with MockLibraryServer() as mock_lib, MockLLMServer() as mock_llm, RunningGlossServer(
+            enable_scheduler=False, seed_if_empty=False
+        ) as srv:
+            _configure_mock_llm_and_library(srv, mock_llm, mock_lib)
+            ids = _seed_two_section_paper(srv)
+            pid = ids["paper_id"]
+            p1, p2 = ids["p1"], ids["p2"]
+            pt1, pt2, pt3 = ids["pt1"], ids["pt2"], ids["pt3"]
+
+            # Attach a paragraph-scoped reading on p1 (should be deleted with p1) and part-scoped reading on pt1 (must survive!)
+            st, p1_reading = srv.request_json(
+                "POST",
+                f"/api/papers/{pid}/readings",
+                {
+                    "scope_type": "paragraph",
+                    "scope_id": p1,
+                    "doc_id": "maudlin-1988",
+                    "kind": "pages",
+                    "start_page": 5,
+                    "end_page": 5,
+                    "pull": True,
+                },
+            )
+            self.assertEqual(st, 201)
+            st, pt1_reading = srv.request_json(
+                "POST",
+                f"/api/papers/{pid}/readings",
+                {
+                    "scope_type": "part",
+                    "scope_id": pt1,
+                    "doc_id": "earman-norton-1987",
+                    "kind": "pages",
+                    "start_page": 12,
+                    "end_page": 12,
+                    "pull": True,
+                },
+            )
+            self.assertEqual(st, 201)
+
+            st, _ = srv.request_json(
+                "PATCH",
+                f"/api/parts/{pt1}",
+                {"draft_text": "Spacetime points exist prior to metric fields on M."},
+            )
+            self.assertEqual(st, 200)
+            st, manual_rev = srv.request_json(
+                "POST", f"/api/parts/{pt1}/revisions", {"reason": "manual"}
+            )
+            self.assertEqual(st, 201)
+
+            mock_llm.responder = lambda pr, mo, hd, bo: json.dumps(
+                {
+                    "status": "green",
+                    "summary": "Verified substantivalist premise.",
+                    "rationale": "Supported by Earman & Norton p. 518.",
+                    "citations": [{"source": "Earman & Norton 1987", "locator": "p. 518"}],
+                }
+            )
+            st, _ = srv.request_json("POST", f"/api/parts/{pt1}/accuracy-check", {"force": True})
+            self.assertEqual(st, 200)
+
+            rev_ids_before = [r["id"] for r in srv.app.db.list_part_revisions(pt1)]
+            eval_ids_before = [e["id"] for e in srv.app.db.list_part_evaluations(pt1)]
+            self.assertIn(manual_rev["revision"]["id"], rev_ids_before)
+            self.assertEqual(len(eval_ids_before), 1)
+
+            # Empty p1 completely by moving pt1 and pt2 into p2
+            st, _ = srv.request_json(
+                "POST", f"/api/parts/{pt1}/move", {"paragraph_id": p2, "position": 1}
+            )
+            self.assertEqual(st, 200)
+            st, m_last = srv.request_json(
+                "POST", f"/api/parts/{pt2}/move", {"paragraph_id": p2, "position": 2}
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(m_last["source_paragraph_rollup"]["total_parts"], 0)
+
+            # Delete emptied source paragraph p1
+            st_del, del_res = srv.request_json("DELETE", f"/api/paragraphs/{p1}")
+            self.assertEqual(st_del, 200)
+            self.assertTrue(del_res["deleted"])
+
+            st_gone, _ = srv.request_json("GET", f"/api/paragraphs/{p1}/rollup")
+            self.assertEqual(st_gone, 404)
+
+            # Moved pt1, its part-scoped reading, revisions, and evaluations all survive intact
+            st_pt, pt1_after = srv.request_json("GET", f"/api/parts/{pt1}")
+            self.assertEqual(st_pt, 200)
+            self.assertEqual(pt1_after["paragraph_id"], p2)
+            self.assertEqual(
+                pt1_after["draft_text"],
+                "Spacetime points exist prior to metric fields on M.",
+            )
+            self.assertEqual(pt1_after["accuracy_status"], "green")
+
+            st_r_all, all_readings = srv.request_json("GET", f"/api/papers/{pid}/readings")
+            self.assertEqual(st_r_all, 200)
+            reading_ids_remaining = {r["id"] for r in all_readings["readings"]}
+            self.assertNotIn(p1_reading["id"], reading_ids_remaining)
+            self.assertIn(pt1_reading["id"], reading_ids_remaining)
+
+            st_r_pt, pt1_cascaded = srv.request_json(
+                "GET", f"/api/papers/{pid}/readings?part_id={pt1}"
+            )
+            self.assertEqual(st_r_pt, 200)
+            self.assertEqual([r["id"] for r in pt1_cascaded["readings"]], [pt1_reading["id"]])
+
+            st_revs, revs_after = srv.request_json("GET", f"/api/parts/{pt1}/revisions")
+            self.assertEqual(st_revs, 200)
+            self.assertEqual([r["id"] for r in revs_after["revisions"]], rev_ids_before)
+
+            st_evals, evals_after = srv.request_json("GET", f"/api/parts/{pt1}/evaluations")
+            self.assertEqual(st_evals, 200)
+            self.assertEqual([e["id"] for e in evals_after["evaluations"]], eval_ids_before)
+
+            by_para = self._assert_contiguous_part_positions(srv, pid)
+            self.assertNotIn(p1, by_para)
+            self.assertEqual(by_para[p2], [pt3, pt1, pt2])
+
 
 class PaperDuplicationTests(unittest.TestCase):
     def test_duplicate_paper_deep_clones_all_tiers_four_reading_scopes_history_and_hash_parity(
@@ -978,6 +1331,129 @@ class PaperDuplicationTests(unittest.TestCase):
             st_405, _ = srv.request_json("GET", f"/api/papers/{clone_b_id}/duplicate")
             self.assertEqual(st_405, 405)
 
+    def test_duplicate_paper_with_empty_sections_and_empty_paragraphs(self) -> None:
+        with RunningGlossServer(enable_scheduler=False, seed_if_empty=False) as srv:
+            st, sparse = srv.request_json(
+                "POST",
+                "/api/papers",
+                {
+                    "title": "Sparse Structural Outline",
+                    "thesis": "Testing empty sections and empty paragraphs.",
+                    "author": "H. Weyl",
+                    "init_structure": False,
+                },
+            )
+            self.assertEqual(st, 201)
+            sparse_id = int(sparse["id"])
+
+            # Section 1: completely empty section (0 paragraphs) + section-scoped reading
+            st, empty_sec = srv.request_json(
+                "POST",
+                f"/api/papers/{sparse_id}/sections",
+                {
+                    "title": "1. Section Without Paragraphs",
+                    "job": "Placeholder section shell.",
+                    "init_children": False,
+                },
+            )
+            self.assertEqual(st, 201)
+            st, sec_reading = srv.request_json(
+                "POST",
+                f"/api/papers/{sparse_id}/readings",
+                {
+                    "scope_type": "section",
+                    "scope_id": empty_sec["id"],
+                    "doc_id": "earman-1989",
+                    "doc_title": "Earman 1989",
+                    "kind": "pages",
+                    "locator": "p. 10",
+                    "content_text": "Section-level reading on empty section.",
+                    "pull": False,
+                },
+            )
+            self.assertEqual(st, 201)
+
+            # Section 2: contains two empty paragraphs (0 parts each) + paragraph-scoped reading
+            st, sec_empty_paras = srv.request_json(
+                "POST",
+                f"/api/papers/{sparse_id}/sections",
+                {
+                    "title": "2. Section With Empty Paragraphs",
+                    "job": "Hold empty paragraph shells.",
+                    "init_children": False,
+                },
+            )
+            self.assertEqual(st, 201)
+            st, empty_para_1 = srv.request_json(
+                "POST",
+                f"/api/sections/{sec_empty_paras['id']}/paragraphs",
+                {"job": "First empty paragraph.", "init_children": False},
+            )
+            self.assertEqual(st, 201)
+            st, empty_para_2 = srv.request_json(
+                "POST",
+                f"/api/sections/{sec_empty_paras['id']}/paragraphs",
+                {"job": "Second empty paragraph.", "init_children": False},
+            )
+            self.assertEqual(st, 201)
+            st, para_reading = srv.request_json(
+                "POST",
+                f"/api/papers/{sparse_id}/readings",
+                {
+                    "scope_type": "paragraph",
+                    "scope_id": empty_para_1["id"],
+                    "doc_id": "maudlin-1988",
+                    "doc_title": "Maudlin 1988",
+                    "kind": "pages",
+                    "locator": "p. 86",
+                    "content_text": "Paragraph-level reading on empty paragraph.",
+                    "pull": False,
+                },
+            )
+            self.assertEqual(st, 201)
+
+            # Duplicate over HTTP POST /api/papers/{id}/duplicate (and direct db.duplicate_paper)
+            st_dup, cloned = srv.request_json(
+                "POST", f"/api/papers/{sparse_id}/duplicate", {}
+            )
+            self.assertEqual(st_dup, 201)
+            self.assertEqual(cloned["title"], "Sparse Structural Outline (Copy)")
+            self.assertEqual(cloned["source_paper_id"], sparse_id)
+            self.assertEqual(cloned["part_count"], 0)
+            self.assertEqual(len(cloned["sections"]), 2)
+
+            c_sec1, c_sec2 = cloned["sections"]
+            self.assertNotEqual(c_sec1["id"], empty_sec["id"])
+            self.assertEqual(c_sec1["paragraphs"], [])
+
+            self.assertNotEqual(c_sec2["id"], sec_empty_paras["id"])
+            self.assertEqual(len(c_sec2["paragraphs"]), 2)
+            c_p1, c_p2 = c_sec2["paragraphs"]
+            self.assertTrue(
+                {empty_para_1["id"], empty_para_2["id"]}.isdisjoint({c_p1["id"], c_p2["id"]})
+            )
+            for cp in (c_p1, c_p2):
+                self.assertEqual(cp["parts"], [])
+                self.assertEqual(cp["job_rollup"]["total_parts"], 0)
+                self.assertEqual(cp["job_rollup"]["status"], "not_started")
+
+            self.assertEqual(len(cloned["readings"]), 2)
+            self.assertTrue(
+                {sec_reading["id"], para_reading["id"]}.isdisjoint(
+                    {r["id"] for r in cloned["readings"]}
+                )
+            )
+            self.assertEqual(
+                {(r["scope_type"], r["scope_id"]) for r in cloned["readings"]},
+                {("section", c_sec1["id"]), ("paragraph", c_p1["id"])},
+            )
+
+            direct_clone = srv.app.db.duplicate_paper(sparse_id, title="Direct DB Sparse Copy")
+            self.assertEqual(direct_clone["title"], "Direct DB Sparse Copy")
+            self.assertEqual(len(direct_clone["sections"]), 2)
+            self.assertEqual(direct_clone["sections"][0]["paragraphs"], [])
+            self.assertEqual(len(direct_clone["sections"][1]["paragraphs"]), 2)
+
 
 class AccuracySweepPreviewTests(unittest.TestCase):
     def test_accuracy_preview_zero_side_effects_disjoint_partition_and_exact_sweep_parity(
@@ -1327,6 +1803,96 @@ class AccuracySweepPreviewTests(unittest.TestCase):
             self.assertEqual(st_404, 404)
             st_405, _ = srv.request_json("POST", f"/api/papers/{pid}/accuracy-preview", {})
             self.assertEqual(st_405, 405)
+
+    def test_accuracy_preview_head_method_and_empty_paper_contracts(self) -> None:
+        with RunningGlossServer(enable_scheduler=False, seed_if_empty=False) as srv:
+            # 1. Completely empty paper (0 sections, 0 paragraphs, 0 parts)
+            st, empty_paper = srv.request_json(
+                "POST",
+                "/api/papers",
+                {
+                    "title": "Zero-Part Paper",
+                    "thesis": "",
+                    "author": "",
+                    "init_structure": False,
+                },
+            )
+            self.assertEqual(st, 201)
+            empty_pid = int(empty_paper["id"])
+
+            st_prev, empty_prev = srv.request_json(
+                "GET", f"/api/papers/{empty_pid}/accuracy-preview"
+            )
+            self.assertEqual(st_prev, 200)
+            self.assertEqual(empty_prev["paper_id"], empty_pid)
+            self.assertEqual(empty_prev["total_parts"], 0)
+            self.assertEqual(empty_prev["drafted_parts"], 0)
+            self.assertEqual(empty_prev["dirty_count"], 0)
+            self.assertEqual(empty_prev["cached_count"], 0)
+            self.assertEqual(empty_prev["empty_count"], 0)
+            self.assertEqual(empty_prev["modified_since_grade_count"], 0)
+            self.assertEqual(empty_prev["modified_since_last_grade_count"], 0)
+            self.assertEqual(empty_prev["never_graded_count"], 0)
+            self.assertEqual(empty_prev["will_grade_incremental"], 0)
+            self.assertEqual(empty_prev["will_grade_force"], 0)
+            self.assertEqual(empty_prev["dirty_parts"], [])
+            self.assertEqual(empty_prev["cached_parts"], [])
+            self.assertEqual(empty_prev["empty_parts"], [])
+            self.assertEqual(
+                empty_prev["status_counts"],
+                {"green": 0, "yellow": 0, "red": 0, "ungraded": 0},
+            )
+
+            # Empty section + empty paragraph shell paper also previews with 0 parts cleanly
+            st, sec = srv.request_json(
+                "POST",
+                f"/api/papers/{empty_pid}/sections",
+                {"title": "1. Shell", "job": "", "init_children": False},
+            )
+            self.assertEqual(st, 201)
+            st, _ = srv.request_json(
+                "POST",
+                f"/api/sections/{sec['id']}/paragraphs",
+                {"job": "", "init_children": False},
+            )
+            self.assertEqual(st, 201)
+            st_shell, shell_prev = srv.request_json(
+                "GET", f"/api/papers/{empty_pid}/accuracy-preview"
+            )
+            self.assertEqual(st_shell, 200)
+            self.assertEqual(shell_prev["total_parts"], 0)
+
+            # 2. HEAD /api/papers/{id}/accuracy-preview succeeds with 200, JSON headers, Content-Length > 0, and empty body
+            ids = _seed_two_section_paper(srv)
+            pop_pid = ids["paper_id"]
+            st_p, _ = srv.request_json(
+                "PATCH",
+                f"/api/parts/{ids['pt1']}",
+                {"draft_text": "One drafted sentence for HEAD preview check."},
+            )
+            self.assertEqual(st_p, 200)
+
+            st_get, hdrs_get, body_get = srv.request(
+                "GET", f"/api/papers/{pop_pid}/accuracy-preview"
+            )
+            self.assertEqual(st_get, 200)
+            self.assertGreater(len(body_get), 100)
+
+            for target_pid in (empty_pid, pop_pid):
+                st_head, hdrs_head, body_head = srv.request(
+                    "HEAD", f"/api/papers/{target_pid}/accuracy-preview"
+                )
+                self.assertEqual(st_head, 200)
+                self.assertEqual(body_head, b"")
+                self.assertIn("application/json", hdrs_head.get("content-type", "").lower())
+                self.assertEqual(hdrs_head.get("cache-control"), "no-store")
+                self.assertGreater(int(hdrs_head.get("content-length", "0")), 100)
+
+            st_head_404, _, body_head_404 = srv.request(
+                "HEAD", "/api/papers/999999/accuracy-preview"
+            )
+            self.assertEqual(st_head_404, 404)
+            self.assertEqual(body_head_404, b"")
 
 
 def _lex_and_check_es2022_module(path: Path) -> str:
@@ -1916,7 +2482,12 @@ class Wave4PolishAndFrontendContractTests(unittest.TestCase):
         app_modules = sorted(js_dir.glob("*.js"))
         test_modules = sorted(js_Tests_dir.glob("*.test.mjs"))
         self.assertGreaterEqual(len(app_modules), 9)
-        for required_test in ("sentences.test.mjs", "state.test.mjs", "helpers.test.mjs"):
+        for required_test in (
+            "sentences.test.mjs",
+            "state.test.mjs",
+            "dom_helpers.test.mjs",
+            "helpers.test.mjs",
+        ):
             self.assertTrue(
                 (js_Tests_dir / required_test).is_file(),
                 f"Missing required Node unit test suite: tests/js/{required_test}",
@@ -2003,7 +2574,136 @@ class Wave4PolishAndFrontendContractTests(unittest.TestCase):
                     f"JS/Python parity vector mismatch for {text_val!r}",
                 )
 
-        # 5. Optional real Node execution when `node` is installed on the host machine
+        # 5. Directly extract and exercise workbench_helpers.js regexes in Python so ordering
+        #    and boundary regressions (e.g. "printed pages" vs "pp.", roman ranges vs "[pi]")
+        #    are caught deterministically even on hosts without Node installed.
+        wb_src = (js_dir / "workbench_helpers.js").read_text(encoding="utf-8")
+
+        def _compile_js_regex_literal(pattern_str: str, flags_str: str) -> re.Pattern[str]:
+            py_flags = 0
+            if "i" in flags_str:
+                py_flags |= re.IGNORECASE
+            if "m" in flags_str:
+                py_flags |= re.MULTILINE
+            if "s" in flags_str:
+                py_flags |= re.DOTALL
+            return re.compile(pattern_str, py_flags)
+
+        def _extract_wb_const_regex(const_name: str) -> re.Pattern[str]:
+            m = re.search(
+                rf"\bconst\s+{re.escape(const_name)}\s*=\s*/((?:\\.|\[(?:\\.|[^\]])*\]|[^/\n])+)/([a-z]*)\s*;",
+                wb_src,
+            )
+            self.assertIsNotNone(
+                m, f"Missing regex constant {const_name} in workbench_helpers.js"
+            )
+            assert m is not None
+            return _compile_js_regex_literal(m.group(1), m.group(2))
+
+        page_banner_re = _extract_wb_const_regex("PAGE_BANNER_RE")
+        page_banner_inline_re = _extract_wb_const_regex("PAGE_BANNER_INLINE_RE")
+        bracket_prefix_re = _extract_wb_const_regex("BRACKET_PAGE_PREFIX_RE")
+        bracket_inline_re = _extract_wb_const_regex("BRACKET_PAGE_INLINE_RE")
+        printed_inline_re = _extract_wb_const_regex("PRINTED_INLINE_RE")
+        numbered_hit_re = _extract_wb_const_regex("NUMBERED_SEARCH_HIT_RE")
+        strict_roman_re = _extract_wb_const_regex("STRICT_ROMAN_RE")
+
+        # Extract ordered .replace(/.../flags, "...") pipeline directly from normalizePageNum()
+        norm_fn_match = re.search(
+            r"function\s+normalizePageNum\s*\([^)]*\)\s*\{([\s\S]*?)\n\}",
+            wb_src,
+        )
+        self.assertIsNotNone(norm_fn_match, "Missing normalizePageNum() in workbench_helpers.js")
+        assert norm_fn_match is not None
+        norm_replacements = [
+            (_compile_js_regex_literal(pat, flg), rep, "g" in flg)
+            for pat, flg, rep in re.findall(
+                r'\.replace\(\s*/((?:\\.|\[(?:\\.|[^\]])*\]|[^/\n])+)/([a-z]*)\s*,\s*"([^"]*)"\s*\)',
+                norm_fn_match.group(1),
+            )
+        ]
+        self.assertGreaterEqual(len(norm_replacements), 4)
+
+        def _py_normalize_page_num(raw: str) -> str:
+            val = raw.strip()
+            for rx, rep, is_global in norm_replacements:
+                val = rx.sub(rep, val, count=0 if is_global else 1)
+            return val.strip()
+
+        # Extract prefixedRoman regex from formatPageLocator()
+        prefixed_roman_match = re.search(
+            r"const\s+prefixedRoman\s*=\s*clean\.match\(\s*/((?:\\.|\[(?:\\.|[^\]])*\]|[^/\n])+)/([a-z]*)\s*\)",
+            wb_src,
+        )
+        self.assertIsNotNone(
+            prefixed_roman_match,
+            "Missing prefixedRoman regex in formatPageLocator() of workbench_helpers.js",
+        )
+        assert prefixed_roman_match is not None
+        prefixed_roman_re = _compile_js_regex_literal(
+            prefixed_roman_match.group(1), prefixed_roman_match.group(2)
+        )
+
+        # (a) '---- page 20 (printed pages 310-312) ----': "pages" must match before "pp?"
+        m_pages_banner = page_banner_re.fullmatch("---- page 20 (printed pages 310-312) ----")
+        self.assertIsNotNone(m_pages_banner)
+        assert m_pages_banner is not None
+        self.assertEqual((m_pages_banner.group(1), m_pages_banner.group(2)), ("20", "310-312"))
+        m_pages_inline = page_banner_inline_re.search(
+            "Header\n---- page 20 (printed pages 310-312) ----\nBody"
+        )
+        self.assertIsNotNone(m_pages_inline)
+        assert m_pages_inline is not None
+        self.assertEqual((m_pages_inline.group(1), m_pages_inline.group(2)), ("20", "310-312"))
+        m_printed_inline = printed_inline_re.search("---- page 20 (printed pages 310-312) ----")
+        self.assertIsNotNone(m_printed_inline)
+        assert m_printed_inline is not None
+        self.assertEqual(m_printed_inline.group(1), "310-312")
+        self.assertEqual(_py_normalize_page_num("printed pages 310-312"), "310-312")
+        self.assertEqual(_py_normalize_page_num("pages 310-312"), "310-312")
+        m_hit = numbered_hit_re.match("1. Earman 1989 (printed pages 310-312): Hole argument.")
+        self.assertIsNotNone(m_hit)
+        assert m_hit is not None
+        self.assertEqual(_py_normalize_page_num(m_hit.group(1)), "310-312")
+
+        # (b) '--- page 3 (printed pp. xii-xiv) ---': strips "pp." cleanly and validates roman range
+        m_roman_banner = page_banner_re.fullmatch("--- page 3 (printed pp. xii-xiv) ---")
+        self.assertIsNotNone(m_roman_banner)
+        assert m_roman_banner is not None
+        self.assertEqual((m_roman_banner.group(1), m_roman_banner.group(2)), ("3", "xii-xiv"))
+        m_roman_inline = page_banner_inline_re.search("--- page 3 (printed pp. xii-xiv) ---")
+        self.assertIsNotNone(m_roman_inline)
+        assert m_roman_inline is not None
+        self.assertEqual((m_roman_inline.group(1), m_roman_inline.group(2)), ("3", "xii-xiv"))
+        self.assertEqual(_py_normalize_page_num(m_roman_banner.group(2)), "xii-xiv")
+        self.assertIsNotNone(strict_roman_re.fullmatch("xii"))
+        self.assertIsNotNone(strict_roman_re.fullmatch("xiv"))
+
+        # (c) '[printed pp. xii-xiv]' and 'printed pages xii-xiv'
+        m_br_prefix = bracket_prefix_re.match("[printed pp. xii-xiv] Preface text.")
+        self.assertIsNotNone(m_br_prefix)
+        assert m_br_prefix is not None
+        self.assertEqual(m_br_prefix.group(1), "pp. xii-xiv")
+        m_br_inline = bracket_inline_re.search("See [printed pp. xii-xiv] in preface.")
+        self.assertIsNotNone(m_br_inline)
+        assert m_br_inline is not None
+        self.assertEqual(m_br_inline.group(1), "pp. xii-xiv")
+        for roman_loc in ("pp. xii-xiv", "pages xii-xiv"):
+            m_pref_rom = prefixed_roman_re.fullmatch(roman_loc)
+            self.assertIsNotNone(m_pref_rom, f"Expected prefixedRoman to match {roman_loc!r}")
+            assert m_pref_rom is not None
+            self.assertEqual((m_pref_rom.group(1), m_pref_rom.group(2)), ("xii", "xiv"))
+
+        # (d) Non-page '[pi]' / 'pi' / 'pm' must NOT match as p + roman numeral
+        self.assertIsNone(bracket_prefix_re.match("[pi] Constant in geometry."))
+        self.assertIsNone(bracket_inline_re.search("Angle [pi] radians."))
+        self.assertIsNone(bracket_inline_re.search("Angle [printed pi] radians."))
+        self.assertIsNone(prefixed_roman_re.fullmatch("pi"))
+        self.assertIsNone(prefixed_roman_re.fullmatch("pm"))
+        self.assertEqual(_py_normalize_page_num("pi"), "pi")
+        self.assertEqual(_py_normalize_page_num("pm"), "pm")
+
+        # 6. Optional real Node execution when `node` is installed on the host machine
         node_bin = shutil.which("node")
         if node_bin is not None:
             for mod_path in [*app_modules, *test_modules]:

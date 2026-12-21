@@ -71,13 +71,25 @@ test("extractPrintedPageLocator and formatPageLocator handle punctuation variant
     "pp. 310-312"
   );
   assert.equal(
+    extractPrintedPageLocator("--- page 3 (printed pp. xii-xiv) ---\nPreface."),
+    "pp. xii-xiv"
+  );
+  assert.equal(
     extractPrintedPageLocator("Citation from [printed pp. xii\u2013xiv] in preface."),
     "pp. xii-xiv"
+  );
+  assert.equal(
+    extractPrintedPageLocator("Angle [pi] in Euclidean space.", "ch. 4, sec. 2"),
+    "ch. 4, sec. 2"
   );
   assert.equal(
     extractPrintedPageLocator("No inline marker here.", "ch. 4, sec. 2"),
     "ch. 4, sec. 2"
   );
+  assert.equal(formatPageLocator("printed pages xii-xiv"), "pp. xii-xiv");
+  assert.equal(formatPageLocator("printed pp. xii-xiv"), "pp. xii-xiv");
+  assert.equal(formatPageLocator("pi"), "pi");
+  assert.equal(formatPageLocator("pm"), "pm");
   assert.equal(formatPageLocator("pp. IV-IV"), "p. iv");
   assert.equal(formatPageLocator("pp. IV-VI"), "pp. iv-vi");
 });
@@ -120,6 +132,40 @@ test("parseReadingPassages and findSelectionLocator handle CRLF, empty page bann
     "p. 92"
   );
   assert.equal(findSelectionLocator("", passages, "520"), "p. 520");
+
+  // Multi-word "(printed pages 310-312)" and "(printed pp. xii-xiv)" banners + hostile fallback locator
+  const rangePassages = parseReadingPassages({
+    content_text: [
+      "--- page 3 (printed pp. xii-xiv) ---",
+      "Preface on substantivalism and relationalism.",
+      "",
+      "---- page 20 (printed pages 310-312) ----",
+      "Interior hole diffeomorphisms preserve field equations.",
+    ].join("\n"),
+    locator: "p. 1",
+  });
+  assert.equal(rangePassages.length, 2);
+  assert.equal(rangePassages[0].pdfPage, "3");
+  assert.equal(rangePassages[0].printedPage, "xii-xiv");
+  assert.equal(rangePassages[0].locator, "pp. xii-xiv");
+  assert.equal(rangePassages[1].pdfPage, "20");
+  assert.equal(rangePassages[1].printedPage, "310-312");
+  assert.equal(rangePassages[1].locator, "pp. 310-312");
+
+  const fallbackXssHtml = renderReadingPassagesHtml(
+    {
+      content_text: "Unmarked paragraph inheriting reading.locator directly.",
+      locator: `<img src=x onerror="alert('xss')">" data-break='1'`,
+    },
+    { activePartCode: "1.1.1" }
+  );
+  assert.equal(fallbackXssHtml.includes("<img"), false);
+  assert.equal(fallbackXssHtml.includes('onerror="alert'), false);
+  assert.ok(
+    fallbackXssHtml.includes(
+      "data-passage-locator=\"&lt;img src=x onerror=&quot;alert(&#39;xss&#39;)&quot;&gt;&quot; data-break=&#39;1&#39;\""
+    )
+  );
 });
 
 test("formatQuotedCitationInsertion respects source precedence, moves terminal period outside parenthetical, and preserves mismatched quotes", () => {
