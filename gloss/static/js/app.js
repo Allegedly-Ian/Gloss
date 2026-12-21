@@ -6,13 +6,23 @@ import { api } from "./api.js";
 import {
   attachEditorEvents,
   configureEditorCallbacks,
+  loadPartEvaluationHistory,
   renderOutlineEditor,
+  resolveActivePartId,
+  setFocusMode,
+  setReadinessFilter,
+  stepFocusedPart,
+  toggleFocusMode,
+  togglePartExample,
+  triggerPartCoach,
 } from "./editor.js";
 import {
   attachLibraryEvents,
   closeLibraryDrawer,
   configureLibraryCallbacks,
   openLibraryDrawer,
+  openLibrarySuggestionsForPart,
+  openLibraryVerifyQuote,
   renderLibraryDrawer,
 } from "./library.js";
 import { renderManuscriptPreview, triggerDownloadExport } from "./manuscript.js";
@@ -28,6 +38,7 @@ import {
 import {
   clearAllCoachTimers,
   escapeHtml,
+  findPartInPaper,
   flushPendingAutosaves,
   hasPendingAutosaves,
   showToast,
@@ -71,9 +82,21 @@ async function loadPaper(paperId, { resetDismissedRed = false, skipFlush = false
     state.openExamples.clear();
     state.openCritiques.clear();
     state.dismissedRedCritiques.clear();
+    state.openHistory.clear();
+    state.partEvaluations.clear();
+    state.partQuoteChecking.clear();
+    state.partQuoteDetailOpen.clear();
+    state.partSuggestedReadings.clear();
+    state.activeSuggestPartId = null;
+    state.readinessFilter = "all";
+    state.readinessJumpIndex = 0;
+    state.focusedPartId = null;
     state.filterPartId = null;
-  } else if (resetDismissedRed) {
-    state.dismissedRedCritiques.clear();
+  } else {
+    state.partEvaluations.clear();
+    if (resetDismissedRed) {
+      state.dismissedRedCritiques.clear();
+    }
   }
 
   const tree = await api.getPaper(paperId);
@@ -86,6 +109,15 @@ async function loadPaper(paperId, { resetDismissedRed = false, skipFlush = false
   if (select) select.value = String(tree.id);
 
   renderOutlineEditor();
+  if (state.openHistory.size > 0) {
+    for (const openPartId of Array.from(state.openHistory)) {
+      if (findPartInPaper(tree, openPartId)) {
+        loadPartEvaluationHistory(openPartId, true);
+      } else {
+        state.openHistory.delete(openPartId);
+      }
+    }
+  }
   if (state.libraryDrawerOpen) {
     await renderLibraryDrawer();
   }
@@ -159,8 +191,16 @@ async function initApp() {
     onReloadPaper: async (paperId) => loadPaper(paperId),
     onReloadPaperList: async (selectFirst = false) => refreshPaperSelect(selectFirst),
     onOpenLibraryForScope: (scope, filterPartId) => openLibraryDrawer(scope, filterPartId),
+    onOpenLibrarySuggestions: (partId, preloaded) =>
+      openLibrarySuggestionsForPart(partId, preloaded),
+    onOpenLibraryVerifyQuote: (docId, quote) => openLibraryVerifyQuote(docId, quote),
     onOpenSettings: () => openSettingsModal(),
     onOpenParseOutline: () => openParseOutlineModal(),
+    onFocusModeChanged: (enabled) => {
+      if (enabled && state.viewMode === "manuscript") {
+        setViewMode("outline");
+      }
+    },
   });
 
   configureLibraryCallbacks({
@@ -256,6 +296,74 @@ async function initApp() {
   document
     .getElementById("export-json-btn")
     ?.addEventListener("click", () => triggerDownloadExport("json"));
+
+  document.getElementById("toggle-focus-btn")?.addEventListener("click", () => {
+    toggleFocusMode();
+  });
+
+  document.getElementById("paper-stats-strip")?.addEventListener("click", (ev) => {
+    const chip = ev.target.closest("[data-readiness-filter]");
+    if (!chip || !state.currentPaper) return;
+    setReadinessFilter(chip.dataset.readinessFilter, { jump: true, cycleIfSame: true });
+  });
+
+  // Keyboard-first Box Navigation & Focus Mode shortcuts
+  window.addEventListener("keydown", async (ev) => {
+    const backdrop = document.getElementById("modal-backdrop");
+    const modalOpen = Boolean(backdrop && !backdrop.classList.contains("hidden"));
+    if (modalOpen) return;
+
+    // Escape exits Focus Mode when no modal is open
+    if (ev.key === "Escape") {
+      if (state.focusMode) {
+        ev.preventDefault();
+        setFocusMode(false);
+      }
+      return;
+    }
+
+    if (!state.currentPaper) return;
+
+    // Alt+ArrowUp / Alt+ArrowDown: jump between Part draft textareas across paragraphs/sections
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
+      ev.preventDefault();
+      stepFocusedPart(ev.key === "ArrowUp" ? -1 : 1);
+      return;
+    }
+
+    // Ctrl+Enter / Cmd+Enter: trigger immediate SSE coach on focused Part
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key === "Enter") {
+      const partId = resolveActivePartId();
+      if (!partId) return;
+      ev.preventDefault();
+      const found = findPartInPaper(state.currentPaper, partId);
+      if (!found) return;
+      const draftEl = document.querySelector(`[data-field="part-draft"][data-part-id="${partId}"]`);
+      const draftVal = draftEl ? draftEl.value : found.part.draft_text || "";
+      if (!draftVal.trim()) {
+        showToast("Write at least a phrase in this Part before coaching.", "info");
+        return;
+      }
+      found.part.draft_text = draftVal;
+      await triggerPartCoach(partId, draftVal);
+      return;
+    }
+
+    // Alt+E: toggle Example drawer on focused Part
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === "e") {
+      const partId = resolveActivePartId();
+      if (!partId) return;
+      ev.preventDefault();
+      togglePartExample(partId);
+      return;
+    }
+
+    // Alt+F: toggle Focus Mode
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === "f") {
+      ev.preventDefault();
+      toggleFocusMode();
+    }
+  });
 
   document.getElementById("toggle-library-btn")?.addEventListener("click", () => {
     if (state.libraryDrawerOpen) closeLibraryDrawer();

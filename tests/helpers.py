@@ -35,6 +35,8 @@ class MockLibraryServer:
         self.fail_refresh: bool = False
         self.response_mode: str = "json"  # "json" | "sse"
         self.force_tool_is_error: bool = False
+        self.fail_concordance_docs: set[str] = set()
+        self.tool_hook: Callable[[str, dict[str, Any]], str | None] | None = None
 
         self.lock = threading.RLock()
         self.register_calls: list[dict[str, Any]] = []
@@ -340,33 +342,51 @@ class MockLibraryServer:
                         params = rpc.get("params") or {}
                         tool_name = params.get("name", "")
                         args = params.get("arguments") or {}
-                        if server_ref.force_tool_is_error:
+                        force_err = server_ref.force_tool_is_error or (
+                            tool_name == "concordance"
+                            and str(args.get("doc_id") or "") in server_ref.fail_concordance_docs
+                        )
+                        hook = server_ref.tool_hook
+                    else:
+                        tool_name = ""
+                        args = {}
+                        force_err = False
+                        hook = None
+
+                if method == "tools/call":
+                    hook_override = hook(tool_name, args) if hook is not None else None
+                    with server_ref.lock:
+                        if force_err:
                             result_obj = {
                                 "content": [{"type": "text", "text": f"Simulated failure in {tool_name}"}],
                                 "isError": True,
                             }
                         else:
-                            text_out = server_ref._execute_tool(tool_name, args)
+                            text_out = (
+                                hook_override
+                                if hook_override is not None
+                                else server_ref._execute_tool(tool_name, args)
+                            )
                             result_obj = {
                                 "content": [{"type": "text", "text": text_out}],
                                 "isError": False,
                             }
-                        self._send_mcp_response(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": result_obj,
-                            }
-                        )
-                        return
-
                     self._send_mcp_response(
                         {
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "error": {"code": -32601, "message": f"Unknown method {method}"},
+                            "result": result_obj,
                         }
                     )
+                    return
+
+                self._send_mcp_response(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32601, "message": f"Unknown method {method}"},
+                    }
+                )
 
             def _send_mcp_response(
                 self,
@@ -464,6 +484,12 @@ class MockLibraryServer:
         if tool_name == "concordance":
             doc_id = str(args.get("doc_id") or "")
             terms = str(args.get("terms") or "")
+            if doc_id == "maudlin-1988":
+                return (
+                    f"Concordance in {doc_id} for '{terms}' [rev={self.page_revision}]:\n"
+                    f"[p. 86] According to metric essentialism, spacetime points bear their spatiotemporal "
+                    f"metric relations essentially rather than accidentally."
+                )
             return (
                 f"Concordance in {doc_id} for '{terms}' [rev={self.page_revision}]:\n"
                 f"[p. 518] Diffeomorphic models represent the same physical situation."
@@ -472,6 +498,17 @@ class MockLibraryServer:
         if tool_name == "search":
             query = str(args.get("query") or "")
             doc_id = args.get("doc_id") or "all"
+            if doc_id == "maudlin-1988":
+                return (
+                    f"Search hits for '{query}' (scope={doc_id}) [rev={self.page_revision}]:\n"
+                    f"1. maudlin-1988 (printed p. 86): According to metric essentialism, spacetime points bear their spatiotemporal metric relations essentially."
+                )
+            if doc_id == "all":
+                return (
+                    f"Search hits for '{query}' (scope={doc_id}) [rev={self.page_revision}]:\n"
+                    f"1. earman-norton-1987 (printed p. 518): Leibniz Equivalence: Diffeomorphic models represent the same physical situation.\n"
+                    f"2. maudlin-1988 (printed p. 86): According to metric essentialism, spacetime points bear their spatiotemporal metric relations essentially."
+                )
             return (
                 f"Search hits for '{query}' (scope={doc_id}) [rev={self.page_revision}]:\n"
                 f"1. earman-norton-1987 (printed p. 518): Leibniz Equivalence..."
@@ -482,13 +519,14 @@ class MockLibraryServer:
             quote = str(args.get("quote") or "")
             doc = self.documents.get(doc_id, {})
             full_corpus = " ".join(doc.get("text_by_page", {}).values())
+            printed_page = "86" if doc_id == "maudlin-1988" else "518"
             if quote in full_corpus:
                 return json.dumps(
                     {
                         "status": "exact",
                         "doc_id": doc_id,
-                        "printed_page": "518",
-                        "detail": f"EXACT MATCH in {doc_id} on printed page 518.",
+                        "printed_page": printed_page,
+                        "detail": f"EXACT MATCH in {doc_id} on printed page {printed_page}.",
                     }
                 )
             if "diffeomorphic models represent" in quote.lower():

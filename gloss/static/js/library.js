@@ -8,6 +8,8 @@ import { api } from "./api.js";
 import {
   escapeHtml,
   findPartInPaper,
+  flushPendingAutosaves,
+  getOrderedPartRefs,
   listPaperScopes,
   showToast,
   state,
@@ -36,6 +38,8 @@ const browseForm = {
   searchFolder: "",
   verifyQuote: "",
   verifyPage: "",
+  suggestQuery: "",
+  suggestTerms: "",
 };
 
 function renderDocsOutputHtml() {
@@ -58,7 +62,12 @@ function renderDocsOutputHtml() {
 }
 
 function renderPreviewOutputHtml() {
-  if (!lastPreviewResult || state.librarySubtool === "documents" || state.librarySubtool === "verify") {
+  if (
+    !lastPreviewResult ||
+    state.librarySubtool === "documents" ||
+    state.librarySubtool === "verify" ||
+    state.librarySubtool === "suggest"
+  ) {
     return "";
   }
   return `<div class="reading-card" style="margin-top: 12px;">
@@ -79,6 +88,116 @@ function renderVerifyOutputHtml() {
     </div>
     <pre class="reading-extract-pre">${escapeHtml(lastVerifyOutput.detail || "")}</pre>
   </div>`;
+}
+
+function resolveSuggestTargetPart(paper) {
+  if (!paper) return null;
+  if (state.activeSuggestPartId) {
+    const found = findPartInPaper(paper, state.activeSuggestPartId);
+    if (found) return found;
+  }
+  if (state.focusedPartId) {
+    const found = findPartInPaper(paper, state.focusedPartId);
+    if (found) return found;
+  }
+  const ordered = getOrderedPartRefs(paper);
+  return ordered.length > 0 ? ordered[0] : null;
+}
+
+function renderSuggestOutputHtml(paper) {
+  const target = resolveSuggestTargetPart(paper);
+  if (!target) {
+    return `<div class="reading-card"><p style="margin: 0; font-size: 12px; color: var(--ink-secondary);">No Parts available in this paper.</p></div>`;
+  }
+  const entry = state.partSuggestedReadings.get(target.part.id);
+  if (!entry) {
+    return `<div class="reading-card"><p style="margin: 0; font-size: 12px; color: var(--ink-secondary);">Click <strong>Suggest Passages</strong> to extract scholarly terms from Part ${escapeHtml(
+      target.code
+    )} and search your PDF Library via MCP <code>search</code> + <code>concordance</code>.</p></div>`;
+  }
+  if (entry.loading) {
+    return `<div class="reading-card"><p style="margin: 0; font-size: 12px; color: var(--accent-primary);">Searching PDF Library &amp; running concordance for Part ${escapeHtml(
+      target.code
+    )}&hellip;</p></div>`;
+  }
+  if (entry.error) {
+    return `<div class="reading-card" style="border-color: var(--grade-red-border); background: var(--grade-red-bg);">
+      <div style="font-size: 12px; color: var(--grade-red);">${escapeHtml(entry.error)}</div>
+    </div>`;
+  }
+  const data = entry.data;
+  if (!data) return "";
+
+  const warningsHtml =
+    Array.isArray(data.warnings) && data.warnings.length > 0
+      ? `<div class="suggest-warning-banner">${data.warnings
+          .map(
+            (w) =>
+              `<div><strong>Warning (${escapeHtml(w.stage || "mcp")}${
+                w.doc_id ? ` · ${escapeHtml(w.doc_id)}` : ""
+              }):</strong> ${escapeHtml(w.error || "")}</div>`
+          )
+          .join("")}</div>`
+      : "";
+
+  const termsHtml =
+    Array.isArray(data.terms) && data.terms.length > 0
+      ? `<div class="suggest-terms-row">
+          <span class="suggest-terms-label">Terms:</span>
+          ${data.terms
+            .map((t) => `<span class="suggest-term-pill">${escapeHtml(t)}</span>`)
+            .join("")}
+        </div>`
+      : "";
+
+  const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
+  if (suggestions.length === 0) {
+    return `${warningsHtml}${termsHtml}<div class="reading-card"><p style="margin: 0; font-size: 12px; color: var(--ink-secondary);">No matching passages returned for query <code>${escapeHtml(
+      data.query || ""
+    )}</code>. Try refining the query or terms above.</p></div>`;
+  }
+
+  const cardsHtml = suggestions
+    .map((sugg, idx) => {
+      const attachedPill = sugg.already_attached
+        ? `<span class="suggest-attached-pill" title="Already attached to: ${escapeHtml(
+            (sugg.attached_scopes || []).join(", ")
+          )}">Already Attached</span>`
+        : "";
+      return `
+        <div class="reading-card suggest-card" data-sugg-card="${idx}">
+          <div class="reading-card-header">
+            <div>
+              <div class="reading-title">${escapeHtml(sugg.doc_title || sugg.doc_id)}</div>
+              <div class="reading-meta">
+                <code>${escapeHtml(sugg.doc_id)}</code> &middot;
+                <span class="suggest-source-tag">${escapeHtml(sugg.source_tool || sugg.kind)}</span>
+                ${sugg.locator ? ` &middot; <strong>${escapeHtml(sugg.locator)}</strong>` : ""}
+              </div>
+            </div>
+            ${attachedPill}
+          </div>
+          <div class="suggest-excerpt">${escapeHtml(sugg.excerpt || sugg.content_text || "")}</div>
+          <div class="suggest-attach-bar">
+            <span class="suggest-attach-label">Attach to:</span>
+            <button class="btn btn-light suggest-attach-btn" type="button" data-lib-action="attach-suggestion" data-part-id="${
+              target.part.id
+            }" data-sugg-idx="${idx}" data-scope-type="part">Part ${escapeHtml(
+        target.code
+      )}</button>
+            <button class="btn btn-light suggest-attach-btn" type="button" data-lib-action="attach-suggestion" data-part-id="${
+              target.part.id
+            }" data-sugg-idx="${idx}" data-scope-type="paragraph">Paragraph</button>
+            <button class="btn btn-light suggest-attach-btn" type="button" data-lib-action="attach-suggestion" data-part-id="${
+              target.part.id
+            }" data-sugg-idx="${idx}" data-scope-type="section">Section</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  return `${warningsHtml}${termsHtml}${cardsHtml}`;
 }
 
 function syncBrowseFormField(target) {
@@ -134,6 +253,12 @@ function syncBrowseFormField(target) {
     case "lib-verify-page":
       browseForm.verifyPage = target.value;
       break;
+    case "lib-suggest-query":
+      browseForm.suggestQuery = target.value;
+      break;
+    case "lib-suggest-terms":
+      browseForm.suggestTerms = target.value;
+      break;
     default:
       break;
   }
@@ -163,6 +288,73 @@ export function closeLibraryDrawer() {
   state.libraryDrawerOpen = false;
   const drawer = document.getElementById("library-drawer");
   if (drawer) drawer.classList.add("hidden");
+}
+
+export async function openLibrarySuggestionsForPart(partId, preloadedData = null) {
+  state.activeSuggestPartId = partId;
+  if (preloadedData) {
+    state.partSuggestedReadings.set(partId, {
+      loading: false,
+      open: true,
+      data: preloadedData,
+      error: null,
+    });
+  }
+  state.librarySubtool = "suggest";
+  openLibraryDrawer({ scope_type: "part", scope_id: partId }, null, "browse");
+
+  const existing = state.partSuggestedReadings.get(partId);
+  if (!existing || (!existing.data && !existing.loading)) {
+    await runSuggestReadingsInDrawer(partId);
+  }
+}
+
+export function openLibraryVerifyQuote(docId, quote) {
+  state.selectedLibraryDoc = {
+    ...state.selectedLibraryDoc,
+    doc_id: docId || state.selectedLibraryDoc.doc_id || "",
+  };
+  browseForm.verifyQuote = quote || "";
+  state.librarySubtool = "verify";
+  openLibraryDrawer(state.activeScope, null, "browse");
+}
+
+async function runSuggestReadingsInDrawer(partId) {
+  if (!partId || !state.currentPaper) return;
+  const prev = state.partSuggestedReadings.get(partId) || {};
+  state.partSuggestedReadings.set(partId, {
+    ...prev,
+    loading: true,
+    open: true,
+    error: null,
+  });
+  const slot = document.getElementById("lib-suggest-output-slot");
+  if (slot) slot.innerHTML = renderSuggestOutputHtml(state.currentPaper);
+
+  try {
+    await flushPendingAutosaves();
+    const payload = {};
+    if (browseForm.suggestQuery.trim()) payload.query = browseForm.suggestQuery.trim();
+    if (browseForm.suggestTerms.trim()) payload.terms = browseForm.suggestTerms.trim();
+    const res = await api.suggestPartReadings(partId, payload);
+    state.partSuggestedReadings.set(partId, {
+      loading: false,
+      open: true,
+      data: res,
+      error: null,
+    });
+  } catch (err) {
+    state.partSuggestedReadings.set(partId, {
+      loading: false,
+      open: true,
+      data: prev.data || null,
+      error: err.message,
+    });
+    showToast(`Suggest readings failed: ${err.message}`, "error");
+  }
+  const latestSlot = document.getElementById("lib-suggest-output-slot");
+  if (latestSlot) latestSlot.innerHTML = renderSuggestOutputHtml(state.currentPaper);
+  else renderBrowseLibraryTab();
 }
 
 function syncLibraryTabsUi() {
@@ -497,6 +689,45 @@ function renderBrowseLibraryTab() {
       <button class="btn btn-primary" type="button" data-lib-action="run-verify-quote">Verify Quote</button>
       <div id="lib-verify-output-slot">${renderVerifyOutputHtml()}</div>
     `;
+  } else if (sub === "suggest") {
+    const target = resolveSuggestTargetPart(paper);
+    const orderedParts = getOrderedPartRefs(paper);
+    const partOpts = orderedParts
+      .map((ref) => {
+        const sel = target && target.part.id === ref.part.id ? "selected" : "";
+        const label = `Part ${ref.code}: ${(ref.part.job || ref.part.draft_text || "Part").slice(
+          0,
+          44
+        )}`;
+        return `<option value="${ref.part.id}" ${sel}>${escapeHtml(label)}</option>`;
+      })
+      .join("");
+    toolFormHtml = `
+      <div class="form-field">
+        <label for="lib-suggest-part-select">Target Part Context</label>
+        <select id="lib-suggest-part-select" class="form-select">${partOpts}</select>
+      </div>
+      <div class="form-grid">
+        <div class="form-field">
+          <label for="lib-suggest-query">Query Override (optional)</label>
+          <input type="text" id="lib-suggest-query" class="form-input" value="${escapeHtml(
+            browseForm.suggestQuery
+          )}" placeholder="Auto-extracted from Part job &amp; draft" />
+        </div>
+        <div class="form-field">
+          <label for="lib-suggest-terms">Concordance Terms (optional)</label>
+          <input type="text" id="lib-suggest-terms" class="form-input" value="${escapeHtml(
+            browseForm.suggestTerms
+          )}" placeholder="e.g. diffeomorphism, essentialism" />
+        </div>
+      </div>
+      <div style="margin-bottom: 10px;">
+        <button class="btn btn-primary" type="button" data-lib-action="run-suggest-readings">
+          Suggest Passages
+        </button>
+      </div>
+      <div id="lib-suggest-output-slot">${renderSuggestOutputHtml(paper)}</div>
+    `;
   }
 
   container.innerHTML = `
@@ -505,6 +736,7 @@ function renderBrowseLibraryTab() {
 
     <div class="lib-subtabs">
       <button class="lib-subtab ${sub === "documents" ? "active" : ""}" type="button" data-lib-subtool="documents">Browse &amp; Info</button>
+      <button class="lib-subtab ${sub === "suggest" ? "active" : ""}" type="button" data-lib-subtool="suggest">Suggested</button>
       <button class="lib-subtab ${sub === "pages" ? "active" : ""}" type="button" data-lib-subtool="pages">Read Pages</button>
       <button class="lib-subtab ${sub === "concordance" ? "active" : ""}" type="button" data-lib-subtool="concordance">Concordance</button>
       <button class="lib-subtab ${sub === "search" ? "active" : ""}" type="button" data-lib-subtool="search">Search</button>
@@ -544,6 +776,14 @@ export function attachLibraryEvents() {
     const target = ev.target;
     if (target.id === "lib-target-scope") {
       readSelectedTargetScope();
+      return;
+    }
+    if (target.id === "lib-suggest-part-select") {
+      state.activeSuggestPartId = Number(target.value) || null;
+      const slot = document.getElementById("lib-suggest-output-slot");
+      if (slot && state.currentPaper) {
+        slot.innerHTML = renderSuggestOutputHtml(state.currentPaper);
+      }
       return;
     }
     if (target.dataset.libAction === "rebind-scope") {
@@ -839,6 +1079,59 @@ export function attachLibraryEvents() {
             await renderLibraryDrawer();
             showToast("Pulled & attached search extract.", "success");
           }
+        } finally {
+          actBtn.disabled = false;
+        }
+        return;
+      }
+
+      if (act === "run-suggest-readings") {
+        const target = resolveSuggestTargetPart(state.currentPaper);
+        if (!target) {
+          showToast("Select a Part first.", "info");
+          return;
+        }
+        state.activeSuggestPartId = target.part.id;
+        actBtn.disabled = true;
+        try {
+          await runSuggestReadingsInDrawer(target.part.id);
+        } finally {
+          actBtn.disabled = false;
+        }
+        return;
+      }
+
+      if (act === "attach-suggestion") {
+        const partId = Number(actBtn.dataset.partId);
+        const suggIdx = Number(actBtn.dataset.suggIdx);
+        const scopeType = actBtn.dataset.scopeType || "part";
+        const found = findPartInPaper(state.currentPaper, partId);
+        const entry = state.partSuggestedReadings.get(partId);
+        const sugg = entry?.data?.suggestions?.[suggIdx];
+        if (!found || !sugg || !sugg.attach_payload) return;
+
+        let scopeId = found.part.id;
+        if (scopeType === "paragraph") scopeId = found.paragraph.id;
+        else if (scopeType === "section") scopeId = found.section.id;
+        else if (scopeType === "paper") scopeId = paperId;
+
+        actBtn.disabled = true;
+        try {
+          await flushPendingAutosaves();
+          await api.attachReading(paperId, {
+            ...sugg.attach_payload,
+            scope_type: scopeType,
+            scope_id: scopeId,
+          });
+          sugg.already_attached = true;
+          if (!Array.isArray(sugg.attached_scopes)) sugg.attached_scopes = [];
+          if (!sugg.attached_scopes.includes(scopeType)) {
+            sugg.attached_scopes.push(scopeType);
+          }
+          await libCallbacks.onPaperReadingsChanged();
+          const slot = document.getElementById("lib-suggest-output-slot");
+          if (slot) slot.innerHTML = renderSuggestOutputHtml(state.currentPaper);
+          showToast(`Attached passage to ${scopeType}.`, "success");
         } finally {
           actBtn.disabled = false;
         }

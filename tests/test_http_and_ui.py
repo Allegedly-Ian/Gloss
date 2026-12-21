@@ -665,11 +665,14 @@ class HTTPAndUIContractTests(unittest.TestCase):
         # Wave-2 Part Split/Merge/Bridge, Raw-Outline Parse+Preview+Apply, Templates, & Annotated/Footnote Export UI contracts
         modals_js = (js_dir / "modals.js").read_text(encoding="utf-8")
         index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        app_css = (STATIC_DIR / "css" / "app.css").read_text(encoding="utf-8")
         self.assertIn("listTemplates:", api_js)
         self.assertIn("parseOutline:", api_js)
         self.assertIn("splitPart:", api_js)
         self.assertIn("mergePart:", api_js)
         self.assertIn("insertBridgePart:", api_js)
+        self.assertIn("verifyPartQuotes:", api_js)
+        self.assertIn("suggestPartReadings:", api_js)
         self.assertIn("include_footnotes=", api_js)
         self.assertIn('data-action="split-part"', editor_js)
         self.assertIn('data-action="merge-part"', editor_js)
@@ -683,6 +686,65 @@ class HTTPAndUIContractTests(unittest.TestCase):
         self.assertIn("exportMode", state_js)
         self.assertIn("includeFootnotes", state_js)
         self.assertIn("createFootnoteCollector", manuscript_js)
+
+        # Wave-2 Quote Badges, Suggest Readings, Persistent History Drawer, Readiness Filter, & Keyboard/Focus Mode UI contracts
+        self.assertIn("openHistory: new Set()", state_js)
+        self.assertIn("partEvaluations: new Map()", state_js)
+        self.assertIn("partSuggestedReadings: new Map()", state_js)
+        self.assertIn("readinessFilter:", state_js)
+        self.assertIn("focusMode:", state_js)
+        self.assertIn("focusedPartId:", state_js)
+        self.assertIn("export function extractDirectQuotes(", state_js)
+        self.assertIn("export function getOrderedPartRefs(", state_js)
+        self.assertIn("export function matchesReadinessFilter(", state_js)
+        self.assertIn("export function computeReadinessCounts(", state_js)
+
+        self.assertIn("quote-inline-badge", editor_js)
+        self.assertIn("data-quote-badges", editor_js)
+        self.assertIn('data-action="verify-part-quotes"', editor_js)
+        self.assertIn('data-action="suggest-part-readings"', editor_js)
+        self.assertIn('data-action="attach-suggested-reading"', editor_js)
+        self.assertIn("state.openHistory.has(", editor_js)
+        self.assertIn("data-history-drawer", editor_js)
+        self.assertIn("data-eval-count", editor_js)
+        self.assertIn("trigger_source", editor_js)
+        self.assertIn("draft_snapshot", editor_js)
+        self.assertIn("renderReadinessFilterPanel", editor_js)
+        self.assertIn("over_budget", editor_js)
+        self.assertIn("data-readiness-jump", editor_js)
+        self.assertIn("renderFocusContextHeader", editor_js)
+        self.assertIn("applyFocusModeDom", editor_js)
+        self.assertIn("data-focus-rollup", editor_js)
+        self.assertIn("stepFocusedPart", editor_js)
+        self.assertIn("togglePartExample", editor_js)
+        self.assertGreaterEqual(editor_js.count("await flushPendingAutosaves();"), 22)
+
+        self.assertIn("openLibrarySuggestionsForPart", library_js)
+        self.assertIn("openLibraryVerifyQuote", library_js)
+        self.assertIn('data-lib-action="attach-suggestion"', library_js)
+        self.assertIn('data-lib-action="run-suggest-readings"', library_js)
+        self.assertIn("already_attached", library_js)
+        self.assertIn("await flushPendingAutosaves();", library_js)
+
+        self.assertIn("toggle-focus-btn", app_js)
+        self.assertIn('ev.key === "ArrowUp"', app_js)
+        self.assertIn('ev.key === "ArrowDown"', app_js)
+        self.assertIn('ev.key === "Enter"', app_js)
+        self.assertIn('ev.key.toLowerCase() === "e"', app_js)
+        self.assertIn('ev.key.toLowerCase() === "f"', app_js)
+        self.assertIn('ev.key === "Escape"', app_js)
+        self.assertIn("setFocusMode(false)", app_js)
+        self.assertIn("setReadinessFilter", app_js)
+
+        self.assertIn('id="toggle-focus-btn"', index_html)
+        self.assertIn('id="readiness-filter-panel"', index_html)
+        self.assertIn('id="focus-context-header"', index_html)
+
+        self.assertIn(".quote-inline-badge", app_css)
+        self.assertIn(".part-history-drawer", app_css)
+        self.assertIn(".readiness-filter-panel", app_css)
+        self.assertIn(".focus-context-header", app_css)
+        self.assertIn(".outline-pane.focus-mode-active", app_css)
 
         # Verify balanced brackets/braces/parens/quotes/template-literals across every JS file
         for p in sorted(js_dir.glob("*.js")):
@@ -1121,6 +1183,147 @@ class HTTPAndUIContractTests(unittest.TestCase):
 
             bad_exp_st, _, _ = srv.request("GET", f"/api/papers/{paper_id}/export?format=markdown&mode=bogus")
             self.assertEqual(bad_exp_st, 400)
+
+    def test_http_suggest_readings_and_verify_quotes_endpoints_and_error_contracts(self) -> None:
+        with (
+            MockLibraryServer(password="http-suggest-pw") as lib_srv,
+            RunningGlossServer(enable_scheduler=False, seed_if_empty=True) as srv,
+        ):
+            _, papers = srv.request_json("GET", "/api/papers")
+            paper_id = papers["papers"][0]["id"]
+            _, tree = srv.request_json("GET", f"/api/papers/{paper_id}")
+            sec0 = tree["sections"][0]
+            part0 = sec0["paragraphs"][0]["parts"][0]
+            part_id = part0["id"]
+
+            # 1. Pre-configuration error contracts: 404 missing part, 400 Library unconfigured, 405 wrong method
+            st_404_sr, _ = srv.request_json("POST", "/api/parts/999999/suggest-readings", {})
+            self.assertEqual(st_404_sr, 404)
+            st_400_sr, err_400_sr = srv.request_json(
+                "POST", f"/api/parts/{part_id}/suggest-readings", {}
+            )
+            self.assertEqual(st_400_sr, 400)
+            self.assertEqual(err_400_sr["code"], "library_not_configured")
+            st_405_sr, _ = srv.request_json("GET", f"/api/parts/{part_id}/suggest-readings")
+            self.assertEqual(st_405_sr, 405)
+
+            st_404_vq, _ = srv.request_json("POST", "/api/parts/999999/verify-quotes", {})
+            self.assertEqual(st_404_vq, 404)
+            st_405_vq, _ = srv.request_json("GET", f"/api/parts/{part_id}/verify-quotes")
+            self.assertEqual(st_405_vq, 405)
+
+            # Input validation errors (400)
+            st_bad_page, _ = srv.request_json(
+                "POST", f"/api/parts/{part_id}/verify-quotes", {"page": 0}
+            )
+            self.assertEqual(st_bad_page, 400)
+            st_bad_limit, _ = srv.request_json(
+                "POST", f"/api/parts/{part_id}/suggest-readings", {"limit": 0}
+            )
+            self.assertEqual(st_bad_limit, 400)
+            st_bad_terms, _ = srv.request_json(
+                "POST", f"/api/parts/{part_id}/suggest-readings", {"terms": 123}
+            )
+            self.assertEqual(st_bad_terms, 400)
+
+            # 2. Configure PDF Library only (ZERO LLM API keys!) and draft quotes + >3 sentences
+            srv.request_json(
+                "PUT",
+                "/api/settings",
+                {
+                    "library_url": lib_srv.base_url,
+                    "library_password": "http-suggest-pw",
+                },
+            )
+            draft_text = (
+                'Earman and Norton hold that "Diffeomorphic models represent the same physical situation." '
+                'A near version says "Diffeomorphic models represent a similar physical situation." '
+                'An invented claim says "Spacetime points vanish whenever observers blink twice." '
+                "A fourth sentence pushes this Part over the three-sentence budget."
+            )
+            p_st, patched = srv.request_json(
+                "PATCH", f"/api/parts/{part_id}", {"draft_text": draft_text}
+            )
+            self.assertEqual(p_st, 200)
+            self.assertEqual(patched["sentence_count"], 4)
+
+            # Confirm paper tree reports over_budget_part_count accurately for Readiness filter
+            _, tree_over = srv.request_json("GET", f"/api/papers/{paper_id}")
+            self.assertGreaterEqual(tree_over["over_budget_part_count"], 1)
+
+            # Verify quotes before any readings attached -> 200 with unverified badges (zero LLM calls)
+            vq0_st, vq0 = srv.request_json("POST", f"/api/parts/{part_id}/verify-quotes", {})
+            self.assertEqual(vq0_st, 200)
+            self.assertEqual(vq0["quote_count"], 3)
+            self.assertEqual(vq0["status_counts"]["unverified"], 3)
+
+            # Attach earman-norton-1987 page 12 at Section scope
+            att_st, _ = srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/readings",
+                {
+                    "scope_type": "section",
+                    "scope_id": sec0["id"],
+                    "kind": "pages",
+                    "doc_id": "earman-norton-1987",
+                    "doc_title": "Earman & Norton (1987)",
+                    "start_page": 12,
+                    "end_page": 12,
+                    "pull": True,
+                },
+            )
+            self.assertEqual(att_st, 201)
+
+            # 3. Verify quotes against attached Library docs via HTTP (zero LLM calls, preserves accuracy_status)
+            vq1_st, vq1 = srv.request_json("POST", f"/api/parts/{part_id}/verify-quotes", {})
+            self.assertEqual(vq1_st, 200)
+            self.assertFalse(vq1["stale"])
+            self.assertTrue(vq1["persisted"])
+            self.assertIsNotNone(vq1["quote_verified_at"])
+            self.assertEqual(
+                [q["best_match"] for q in vq1["quote_verifications"]],
+                ["exact", "near", "not_found"],
+            )
+            self.assertEqual(vq1["part"]["accuracy_status"], "ungraded")
+            self.assertEqual(vq1["part"]["last_graded_hash"], "")
+
+            # 4. Suggest readings via HTTP -> returns attachable passages with already_attached flags
+            sr1_st, sr1 = srv.request_json("POST", f"/api/parts/{part_id}/suggest-readings", {})
+            self.assertEqual(sr1_st, 200)
+            self.assertTrue(sr1["terms"])
+            self.assertEqual(sr1["warnings"], [])
+            earman_items = [s for s in sr1["suggestions"] if s["doc_id"] == "earman-norton-1987"]
+            maudlin_items = [s for s in sr1["suggestions"] if s["doc_id"] == "maudlin-1988"]
+            self.assertTrue(earman_items)
+            self.assertTrue(maudlin_items)
+            self.assertTrue(all(s["already_attached"] for s in earman_items))
+            self.assertTrue(all(not s["already_attached"] for s in maudlin_items))
+
+            # One-click attach of a suggested passage to Part scope via HTTP
+            att_sugg_st, att_sugg = srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/readings",
+                {
+                    **maudlin_items[0]["attach_payload"],
+                    "scope_type": "part",
+                    "scope_id": part_id,
+                },
+            )
+            self.assertEqual(att_sugg_st, 201)
+            self.assertEqual(att_sugg["doc_id"], "maudlin-1988")
+
+            # 5. Concordance failure on one doc degrades gracefully with non-fatal warning over HTTP
+            lib_srv.fail_concordance_docs = {"maudlin-1988"}
+            sr2_st, sr2 = srv.request_json(
+                "POST",
+                f"/api/parts/{part_id}/suggest-readings",
+                {"query": "Leibniz Equivalence metric essentialism"},
+            )
+            self.assertEqual(sr2_st, 200)
+            self.assertEqual(len(sr2["warnings"]), 1)
+            self.assertEqual(sr2["warnings"][0]["stage"], "concordance")
+            self.assertEqual(sr2["warnings"][0]["doc_id"], "maudlin-1988")
+            self.assertTrue(sr2["suggestions"])
 
     def test_cli_python_m_gloss_subprocess_startup_and_clean_sigterm_shutdown(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent

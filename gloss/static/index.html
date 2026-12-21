@@ -50,6 +50,10 @@
           <button id="export-json-btn" class="btn btn-subtle" type="button" title="Export structured JSON outline">.json</button>
         </div>
 
+        <button id="toggle-focus-btn" class="btn btn-outline" type="button" aria-pressed="false" title="Toggle Focus Mode (Alt+F; Esc to exit)">
+          Focus Mode
+        </button>
+
         <button id="toggle-library-btn" class="btn btn-outline" type="button" title="Open PDF Library &amp; Reading Extracts">
           <span>Readings</span>
           <span id="readings-count-badge" class="pill-count">0</span>
@@ -80,13 +84,15 @@
       <!-- Left Navigator Rail -->
       <aside id="navigator-rail" class="navigator-rail" aria-label="Outline structure navigator">
         <div class="rail-header">
-          <span class="rail-title">Structure &amp; Grades</span>
+          <span class="rail-title">Structure &amp; Readiness</span>
         </div>
+        <div id="readiness-filter-panel" class="readiness-filter-panel" aria-label="Readiness filter and jump controls"></div>
         <div id="navigator-tree" class="navigator-tree"></div>
       </aside>
 
       <!-- Center Box-by-Box Outline Editor -->
       <main id="outline-pane" class="outline-pane" aria-label="3-tier outline editor">
+        <div id="focus-context-header" class="focus-context-header hidden" aria-label="Focused Part context header"></div>
         <div id="outline-editor-root" class="outline-editor-root"></div>
       </main>
 

@@ -271,6 +271,10 @@ export const api = {
 
   checkPartAccuracy: (partId, force = true) =>
     requestJson("POST", `/api/parts/${partId}/accuracy-check`, { body: { force } }),
+  verifyPartQuotes: (partId, payload = {}) =>
+    requestJson("POST", `/api/parts/${partId}/verify-quotes`, { body: payload }),
+  suggestPartReadings: (partId, payload = {}) =>
+    requestJson("POST", `/api/parts/${partId}/suggest-readings`, { body: payload }),
   sweepPaperAccuracy: (paperId, force = false) =>
     requestJson("POST", `/api/papers/${paperId}/accuracy-sweep`, { body: { force } }),
   listPartEvaluations: (partId) =>

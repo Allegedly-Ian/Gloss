@@ -10,11 +10,11 @@ import unittest
 from typing import Any
 
 from gloss.config import ConfigStore, resolve_data_paths
-from gloss.db import Database
-from gloss.library_mcp import LibraryMCPClient
+from gloss.db import Database, NotFoundError
+from gloss.library_mcp import LibraryConfigError, LibraryMCPClient
 from gloss.llm import LLMClient
 from gloss.scheduler import AccuracyScheduler
-from gloss.services import AccuracyService, ReadingService
+from gloss.services import AccuracyService, ReadingService, extract_scholarly_terms
 from tests.helpers import MockLibraryServer, MockLLMServer
 
 
@@ -386,6 +386,314 @@ class AccuracyAndSchedulerTests(unittest.TestCase):
             release_second.set()
             t2.join(timeout=5.0)
             self.assertFalse(scheduler.get_status()["running"])
+
+    def test_suggest_readings_extracts_scholarly_terms_marks_already_attached_and_degrades_on_concordance_error(
+        self,
+    ) -> None:
+        paper = self.db.create_paper(
+            title="Spacetime Substantivalism and Metric Essentialism",
+            thesis="Metric essentialism resists the hole argument without bare haecceities.",
+            init_structure=False,
+        )
+        sec = self.db.create_section(
+            paper["id"],
+            "1. The Hole Argument and Leibniz Equivalence",
+            job="Contrast manifold substantivalism with Maudlin's metric essentialism.",
+            init_children=False,
+        )
+        para = self.db.create_paragraph(
+            sec["id"],
+            job="Explain how diffeomorphic models threaten substantivalist determinism.",
+            init_children=False,
+        )
+        pt = self.db.create_part(
+            para["id"],
+            job="State Leibniz Equivalence and contrast manifold substantivalism with metric essentialism.",
+            draft_text="Diffeomorphic models shift metric relations across spacetime points.",
+        )
+
+        # 1. Missing part raises NotFoundError (404); unconfigured Library raises LibraryConfigError (400)
+        with self.assertRaises(NotFoundError):
+            self.readings.suggest_readings_for_part(999999)
+        with self.assertRaises(LibraryConfigError):
+            self.readings.suggest_readings_for_part(pt["id"])
+
+        # Verify scholarly term extraction ignores writing stopwords and prioritizes domain vocabulary
+        ctx = self.db.get_part_context(pt["id"])
+        q_auto, terms_auto, conc_auto = extract_scholarly_terms(ctx)
+        self.assertTrue(q_auto)
+        lowered_terms = [t.lower() for t in terms_auto]
+        self.assertNotIn("state", lowered_terms)
+        self.assertNotIn("contrast", lowered_terms)
+        self.assertTrue(
+            any(tok in lowered_terms for tok in ("substantivalism", "essentialism", "diffeomorphic", "leibniz"))
+        )
+        self.assertTrue(conc_auto)
+
+        # Explicit query & terms overrides
+        q_ov, terms_ov, conc_ov = extract_scholarly_terms(
+            ctx,
+            extra_query="Leibniz Equivalence",
+            extra_terms=["diffeomorphism", "haecceitism"],
+        )
+        self.assertEqual(q_ov, "Leibniz Equivalence")
+        self.assertEqual(terms_ov, ["diffeomorphism", "haecceitism"])
+        self.assertEqual(conc_ov, "diffeomorphism haecceitism")
+
+        with MockLibraryServer(password="suggest-pw") as lib_srv:
+            self.config.update_settings(
+                {
+                    "library_url": lib_srv.base_url,
+                    "library_password": "suggest-pw",
+                }
+            )
+
+            # Attach earman-norton-1987 page 12 (printed 518) at Section scope so it cascades to pt
+            self.readings.attach_reading(
+                paper["id"],
+                {
+                    "scope_type": "section",
+                    "scope_id": sec["id"],
+                    "kind": "pages",
+                    "doc_id": "earman-norton-1987",
+                    "doc_title": "Earman & Norton (1987)",
+                    "start_page": 12,
+                    "end_page": 12,
+                    "pull": True,
+                },
+            )
+
+            # Confirm SQLite write lock is NOT held across MCP network calls
+            in_search = threading.Event()
+            release_search = threading.Event()
+
+            def search_gate(tool_name: str, args: dict[str, Any]) -> str | None:
+                if tool_name == "search":
+                    in_search.set()
+                    release_search.wait(timeout=5.0)
+                return None
+
+            lib_srv.tool_hook = search_gate
+            result_box: dict[str, Any] = {}
+
+            def run_suggest() -> None:
+                result_box["res"] = self.readings.suggest_readings_for_part(pt["id"])
+
+            worker = threading.Thread(target=run_suggest)
+            worker.start()
+            self.assertTrue(in_search.wait(timeout=5.0))
+            # Concurrent SQLite write while MCP search is in flight MUST succeed without lock timeout!
+            self.db.update_part(pt["id"], example_text="Concurrent write succeeded while MCP in flight.")
+            release_search.set()
+            worker.join(timeout=5.0)
+            lib_srv.tool_hook = None
+
+            res = result_box["res"]
+            self.assertEqual(res["part_id"], pt["id"])
+            self.assertEqual(res["warnings"], [])
+            self.assertIn("earman-norton-1987", res["attached_doc_ids"])
+            self.assertIn("earman-norton-1987", res["searched_doc_ids"])
+            self.assertIn("maudlin-1988", res["searched_doc_ids"])
+
+            earman_suggs = [s for s in res["suggestions"] if s["doc_id"] == "earman-norton-1987"]
+            maudlin_suggs = [s for s in res["suggestions"] if s["doc_id"] == "maudlin-1988"]
+            self.assertTrue(earman_suggs)
+            self.assertTrue(maudlin_suggs)
+            self.assertTrue(all(s["already_attached"] for s in earman_suggs))
+            self.assertTrue(all("section" in s["attached_scopes"] for s in earman_suggs))
+            self.assertTrue(all(not s["already_attached"] for s in maudlin_suggs))
+
+            # Attach one unattached Maudlin suggestion directly using its `attach_payload`
+            chosen = maudlin_suggs[0]
+            attached = self.readings.attach_reading(
+                paper["id"],
+                {
+                    **chosen["attach_payload"],
+                    "scope_type": "part",
+                    "scope_id": pt["id"],
+                },
+            )
+            self.assertEqual(attached["doc_id"], "maudlin-1988")
+            self.assertEqual(attached["scope_type"], "part")
+
+            # After attaching, maudlin-1988 suggestions are now flagged already_attached=True
+            res_after = self.readings.suggest_readings_for_part(pt["id"])
+            maudlin_after = [s for s in res_after["suggestions"] if s["doc_id"] == "maudlin-1988"]
+            self.assertTrue(maudlin_after)
+            self.assertTrue(all(s["already_attached"] for s in maudlin_after))
+
+            # Non-fatal graceful degradation when concordance errors on one doc
+            lib_srv.fail_concordance_docs = {"maudlin-1988"}
+            res_degraded = self.readings.suggest_readings_for_part(pt["id"])
+            self.assertEqual(len(res_degraded["warnings"]), 1)
+            self.assertEqual(res_degraded["warnings"][0]["stage"], "concordance")
+            self.assertEqual(res_degraded["warnings"][0]["doc_id"], "maudlin-1988")
+            # Search hits + earman-norton-1987 concordance still returned cleanly
+            self.assertTrue(any(s["doc_id"] == "earman-norton-1987" for s in res_degraded["suggestions"]))
+
+    def test_verify_part_quotes_zero_llm_calls_preserves_accuracy_and_guards_mid_flight_races(
+        self,
+    ) -> None:
+        paper = self.db.create_paper(title="Zero-LLM Quote Verification", init_structure=False)
+        sec = self.db.create_section(paper["id"], "1. Quotes", job="Check quotes", init_children=False)
+        para = self.db.create_paragraph(sec["id"], job="Verify quotes", init_children=False)
+        draft_with_quotes = (
+            'In the "hole" story, Earman writes '
+            '"Diffeomorphic models represent the same physical situation." '
+            'He also notes "Diffeomorphic models represent a near physical situation." '
+            'Yet nobody wrote "Spacetime points vanish whenever observers blink twice."'
+        )
+        pt = self.db.create_part(para["id"], job="Quote primary texts.", draft_text=draft_with_quotes)
+
+        # 1. Missing part -> NotFoundError
+        with self.assertRaises(NotFoundError):
+            self.accuracy.verify_part_quotes(999999)
+
+        # 2. No attached docs and no doc_id -> unverified badges with zero LLM and zero MCP calls
+        unattached_res = self.accuracy.verify_part_quotes(pt["id"])
+        self.assertEqual(unattached_res["quote_count"], 3)
+        self.assertTrue(unattached_res["persisted"])
+        self.assertFalse(unattached_res["stale"])
+        self.assertEqual(unattached_res["status_counts"]["unverified"], 3)
+        self.assertTrue(unattached_res["warning"])
+        self.assertEqual(unattached_res["part"]["accuracy_status"], "ungraded")
+        self.assertEqual(unattached_res["part"]["last_graded_hash"], "")
+
+        # 3. With NO LLM API keys configured, configure Library and attach earman-norton-1987
+        with MockLibraryServer(password="vq-pw") as lib_srv:
+            self.config.update_settings(
+                {
+                    "library_url": lib_srv.base_url,
+                    "library_password": "vq-pw",
+                }
+            )
+            self.readings.attach_reading(
+                paper["id"],
+                {
+                    "scope_type": "section",
+                    "scope_id": sec["id"],
+                    "kind": "pages",
+                    "doc_id": "earman-norton-1987",
+                    "doc_title": "Earman & Norton (1987)",
+                    "start_page": 12,
+                    "end_page": 12,
+                    "pull": True,
+                },
+            )
+
+            # Seed an existing frontier accuracy grade so we can prove verify-quotes NEVER mutates it!
+            pre_ctx = self.db.get_part_context(pt["id"])
+            pre_hash = pre_ctx["part"]["current_grade_hash"]
+            self.db.record_accuracy_evaluation(
+                paper_id=paper["id"],
+                part_id=pt["id"],
+                graded_hash=pre_hash,
+                draft_snapshot=draft_with_quotes,
+                job_snapshot=pt["job"],
+                provider="openai",
+                model="gpt-4.1",
+                status="green",
+                summary="Prior frontier verdict",
+                rationale="Prior rationale",
+                citations=[],
+                quote_verifications=[],
+                trigger_source="manual_part",
+            )
+            before_pt = self.db.get_part(pt["id"])
+            self.assertEqual(before_pt["accuracy_status"], "green")
+            self.assertEqual(before_pt["last_graded_hash"], pre_hash)
+
+            # Run verify_part_quotes with ZERO LLM keys configured!
+            vq_res = self.accuracy.verify_part_quotes(pt["id"])
+            self.assertEqual(vq_res["quote_count"], 3)
+            self.assertFalse(vq_res["stale"])
+            self.assertTrue(vq_res["persisted"])
+            self.assertIsNotNone(vq_res["quote_verified_at"])
+            self.assertEqual(
+                [q["best_match"] for q in vq_res["quote_verifications"]],
+                ["exact", "near", "not_found"],
+            )
+            # Confirm short <20-char quote ("hole") was NOT sent to verify_quote
+            sent_quotes = [
+                c["rpc"]["params"]["arguments"]["quote"]
+                for c in lib_srv.mcp_calls
+                if c["rpc"].get("method") == "tools/call"
+                and c["rpc"]["params"]["name"] == "verify_quote"
+            ]
+            self.assertEqual(len(sent_quotes), 3)
+            self.assertNotIn("hole", sent_quotes)
+
+            # Verify accuracy_status & last_graded_hash were NEVER mutated!
+            after_pt = self.db.get_part(pt["id"])
+            self.assertEqual(after_pt["accuracy_status"], "green")
+            self.assertEqual(after_pt["last_graded_hash"], pre_hash)
+            self.assertFalse(after_pt["accuracy_stale"])
+            self.assertEqual(after_pt["quote_verified_at"], vq_res["quote_verified_at"])
+
+            # 4. Explicit optional `doc_id` verifies against an unattached Library doc (maudlin-1988)
+            pt_m = self.db.create_part(
+                para["id"],
+                job="Quote Maudlin.",
+                draft_text=(
+                    'Maudlin holds that "spacetime points bear their spatiotemporal '
+                    'metric relations essentially rather than accidentally."'
+                ),
+            )
+            m_res = self.accuracy.verify_part_quotes(pt_m["id"], doc_id="maudlin-1988")
+            self.assertEqual(m_res["quote_verifications"][0]["best_match"], "exact")
+            self.assertEqual(m_res["quote_verifications"][0]["matched_doc_id"], "maudlin-1988")
+            self.assertEqual(m_res["quote_verifications"][0]["page"], "86")
+
+            # 5. Mid-flight draft EDIT guard: stale badges must NOT overwrite stored verifications
+            in_vq = threading.Event()
+            release_vq = threading.Event()
+
+            def vq_gate(tool_name: str, args: dict[str, Any]) -> str | None:
+                if tool_name == "verify_quote":
+                    in_vq.set()
+                    release_vq.wait(timeout=5.0)
+                return None
+
+            lib_srv.tool_hook = vq_gate
+            prior_verified_at = after_pt["quote_verified_at"]
+            race_box: dict[str, Any] = {}
+
+            def run_vq_edit() -> None:
+                race_box["res"] = self.accuracy.verify_part_quotes(pt["id"])
+
+            t_edit = threading.Thread(target=run_vq_edit)
+            t_edit.start()
+            self.assertTrue(in_vq.wait(timeout=5.0))
+            self.db.update_part(pt["id"], draft_text='Edited mid-flight without old quotes.')
+            release_vq.set()
+            t_edit.join(timeout=5.0)
+
+            self.assertTrue(race_box["res"]["stale"])
+            self.assertFalse(race_box["res"]["persisted"])
+            self.assertEqual(self.db.get_part(pt["id"])["quote_verified_at"], prior_verified_at)
+
+            # 6. Mid-flight draft CLEAR guard: clearing draft mid-flight must NOT restore stale badges!
+            in_vq.clear()
+            release_vq.clear()
+            self.db.update_part(pt["id"], draft_text=draft_with_quotes)
+            clear_box: dict[str, Any] = {}
+
+            def run_vq_clear() -> None:
+                clear_box["res"] = self.accuracy.verify_part_quotes(pt["id"])
+
+            t_clear = threading.Thread(target=run_vq_clear)
+            t_clear.start()
+            self.assertTrue(in_vq.wait(timeout=5.0))
+            self.db.update_part(pt["id"], draft_text="")
+            release_vq.set()
+            t_clear.join(timeout=5.0)
+            lib_srv.tool_hook = None
+
+            self.assertTrue(clear_box["res"]["stale"])
+            self.assertFalse(clear_box["res"]["persisted"])
+            cleared_pt = self.db.get_part(pt["id"])
+            self.assertEqual(cleared_pt["quote_verifications"], [])
+            self.assertIsNone(cleared_pt["quote_verified_at"])
 
 
 if __name__ == "__main__":

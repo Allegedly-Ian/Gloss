@@ -839,6 +839,55 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, res)
             return
 
+        m = re.fullmatch(r"/api/parts/(\d+)/verify-quotes", path)
+        if m:
+            if method != "POST":
+                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+                return
+            part_id = int(m.group(1))
+            body = self._read_json_body(allow_empty=True)
+            raw_page = body.get("page")
+            if raw_page is not None:
+                if isinstance(raw_page, bool) or not isinstance(raw_page, int) or raw_page < 1:
+                    raise ValidationError("'page' must be a positive integer.")
+            res = app.accuracy.verify_part_quotes(
+                part_id,
+                doc_id=_opt_str(body, "doc_id"),
+                doc_title=_opt_str(body, "doc_title"),
+                page=raw_page,
+            )
+            self._send_json(200, res)
+            return
+
+        m = re.fullmatch(r"/api/parts/(\d+)/suggest-readings", path)
+        if m:
+            if method != "POST":
+                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+                return
+            part_id = int(m.group(1))
+            body = self._read_json_body(allow_empty=True)
+            raw_terms = body.get("terms")
+            if raw_terms is not None:
+                if isinstance(raw_terms, list):
+                    if not all(isinstance(x, str) for x in raw_terms):
+                        raise ValidationError("'terms' list entries must be strings.")
+                elif not isinstance(raw_terms, str):
+                    raise ValidationError("'terms' must be a string or list of strings.")
+            raw_limit = body.get("limit", 8)
+            if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+                raise ValidationError("'limit' must be a positive integer.")
+            res = app.readings.suggest_readings_for_part(
+                part_id,
+                query=_opt_str(body, "query"),
+                terms=raw_terms,
+                doc_id=_opt_str(body, "doc_id"),
+                folder=_opt_str(body, "folder") or "",
+                limit=raw_limit,
+                include_concordance=bool(body.get("include_concordance", True)),
+            )
+            self._send_json(200, res)
+            return
+
         m = re.fullmatch(r"/api/parts/(\d+)/evaluations", path)
         if m and method == "GET":
             part_id = int(m.group(1))

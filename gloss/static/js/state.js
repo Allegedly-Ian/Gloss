@@ -27,6 +27,18 @@ export const state = {
   openExamples: new Set(), // partIds whose Example strip is expanded
   openCritiques: new Set(), // partIds whose Critique drawer is expanded
   dismissedRedCritiques: new Set(), // Red partIds explicitly collapsed by the author
+  openHistory: new Set(), // partIds whose persistent Evaluation History drawer is expanded
+  partEvaluations: new Map(), // partId -> { loading, loaded, error, evaluations }
+
+  partQuoteChecking: new Set(), // partIds currently verifying quotes via MCP
+  partQuoteDetailOpen: new Map(), // partId -> selected quote index (number|null)
+  partSuggestedReadings: new Map(), // partId -> { loading, open, data, error }
+  activeSuggestPartId: null, // partId currently targeted in Library drawer Suggested tab
+
+  readinessFilter: "all", // "all" | "red" | "yellow" | "green" | "ungraded" | "over_budget"
+  readinessJumpIndex: 0,
+  focusMode: false,
+  focusedPartId: null,
 
   partCoachSeq: new Map(), // partId -> monotonic integer sequence number
   partCoachAbort: new Map(), // partId -> AbortController
@@ -78,6 +90,9 @@ export function findPartInPaper(paper, partId) {
             section: sec,
             paragraph: para,
             part: pt,
+            sIdx,
+            pIdx,
+            ptIdx,
             code: `${sIdx + 1}.${pIdx + 1}.${ptIdx + 1}`,
           };
         }
@@ -85,6 +100,90 @@ export function findPartInPaper(paper, partId) {
     }
   }
   return null;
+}
+
+export function getOrderedPartRefs(paper) {
+  const ordered = [];
+  if (!paper || !Array.isArray(paper.sections)) return ordered;
+  paper.sections.forEach((sec, sIdx) => {
+    (sec.paragraphs || []).forEach((para, pIdx) => {
+      (para.parts || []).forEach((pt, ptIdx) => {
+        ordered.push({
+          section: sec,
+          paragraph: para,
+          part: pt,
+          sIdx,
+          pIdx,
+          ptIdx,
+          code: `${sIdx + 1}.${pIdx + 1}.${ptIdx + 1}`,
+        });
+      });
+    });
+  });
+  return ordered;
+}
+
+export function extractDirectQuotes(text, minLength = 20) {
+  if (!text) return [];
+  const matches = [];
+  const straightRe = /"([^"]+)"/g;
+  const curlyRe = /\u201c([^\u201c\u201d]+)\u201d/g;
+  let m;
+  while ((m = straightRe.exec(text)) !== null) {
+    matches.push({ idx: m.index, raw: m[1] });
+  }
+  while ((m = curlyRe.exec(text)) !== null) {
+    matches.push({ idx: m.index, raw: m[1] });
+  }
+  matches.sort((a, b) => a.idx - b.idx);
+  const seen = new Set();
+  const quotes = [];
+  for (const item of matches) {
+    const normalized = String(item.raw || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (normalized.length >= minLength && !seen.has(normalized)) {
+      seen.add(normalized);
+      quotes.push(normalized);
+    }
+  }
+  return quotes;
+}
+
+export function matchesReadinessFilter(part, filter = "all") {
+  if (!part) return false;
+  const st = part.accuracy_status || "ungraded";
+  if (filter === "all") return true;
+  if (filter === "over_budget") {
+    return Number(part.sentence_count || 0) > 3;
+  }
+  return st === filter;
+}
+
+export function computeReadinessCounts(paper) {
+  const counts = {
+    all: 0,
+    red: 0,
+    yellow: 0,
+    green: 0,
+    ungraded: 0,
+    over_budget: 0,
+  };
+  if (!paper) return counts;
+  for (const ref of getOrderedPartRefs(paper)) {
+    const pt = ref.part;
+    counts.all += 1;
+    const st = pt.accuracy_status || "ungraded";
+    if (Object.prototype.hasOwnProperty.call(counts, st)) {
+      counts[st] += 1;
+    } else {
+      counts.ungraded += 1;
+    }
+    if (Number(pt.sentence_count || 0) > 3) {
+      counts.over_budget += 1;
+    }
+  }
+  return counts;
 }
 
 export function computeParagraphJobRollup(parts) {
@@ -253,11 +352,13 @@ export function recomputePaperTallies() {
   const counts = { ungraded: 0, green: 0, yellow: 0, red: 0 };
   let total = 0;
   let drafted = 0;
+  let overBudget = 0;
   for (const sec of paper.sections || []) {
     for (const para of sec.paragraphs || []) {
       for (const pt of para.parts || []) {
         total += 1;
         if ((pt.draft_text || "").trim()) drafted += 1;
+        if (Number(pt.sentence_count || 0) > 3) overBudget += 1;
         const st = pt.accuracy_status || "ungraded";
         counts[st] = (counts[st] || 0) + 1;
       }
@@ -265,6 +366,7 @@ export function recomputePaperTallies() {
   }
   paper.part_count = total;
   paper.drafted_part_count = drafted;
+  paper.over_budget_part_count = overBudget;
   paper.accuracy_counts = counts;
 }
 

@@ -1087,6 +1087,7 @@ class Database:
         accuracy_counts = {"ungraded": 0, "green": 0, "yellow": 0, "red": 0}
         total_parts = 0
         drafted_parts = 0
+        over_budget_parts = 0
 
         for sec in section_rows:
             sec_id = sec["id"]
@@ -1112,6 +1113,8 @@ class Database:
                     total_parts += 1
                     if hydrated_pt["draft_text"].strip():
                         drafted_parts += 1
+                    if int(hydrated_pt.get("sentence_count") or 0) > 3:
+                        over_budget_parts += 1
 
                 paras_out.append(
                     {
@@ -1149,6 +1152,7 @@ class Database:
             "updated_at": paper["updated_at"],
             "part_count": total_parts,
             "drafted_part_count": drafted_parts,
+            "over_budget_part_count": over_budget_parts,
             "accuracy_counts": accuracy_counts,
             "sections": sections_out,
             "readings": readings,
@@ -2381,6 +2385,11 @@ class Database:
 
             # Only apply verdict to the live Part card if its draft wasn't cleared mid-flight.
             if (part["draft_text"] or "").strip():
+                next_quote_verified_at = (
+                    now
+                    if quote_verifications and (part["draft_text"] or "") == draft_snapshot
+                    else part["quote_verified_at"]
+                )
                 conn.execute(
                     """
                     UPDATE parts
@@ -2389,6 +2398,7 @@ class Database:
                         accuracy_rationale = ?,
                         accuracy_citations = ?,
                         quote_verifications = ?,
+                        quote_verified_at = ?,
                         accuracy_checked_at = ?,
                         last_graded_hash = ?,
                         updated_at = ?
@@ -2400,6 +2410,7 @@ class Database:
                         rationale,
                         citations_json,
                         quotes_json,
+                        next_quote_verified_at,
                         now,
                         graded_hash,
                         now,
@@ -2408,6 +2419,45 @@ class Database:
                 )
             hydrated = self._hydrate_part_conn(conn, part_id)
         return eval_id, hydrated
+
+    def save_part_quote_verifications(
+        self,
+        part_id: int,
+        *,
+        expected_draft_text: str,
+        quote_verifications: list[dict[str, Any]],
+    ) -> tuple[bool, dict[str, Any]]:
+        """Persist `quote_verifications` and `quote_verified_at` without touching accuracy status or grade hash.
+
+        Returns `(stale, hydrated_part)`. If the Part's live `draft_text` was edited or cleared
+        while MCP quote checks were in flight, does NOT overwrite stored badges and returns `stale=True`.
+        """
+        now = utc_now_iso()
+        quotes_json = json.dumps(quote_verifications)
+        with self.write_tx() as conn:
+            row = conn.execute(
+                "SELECT id, draft_text FROM parts WHERE id = ?",
+                (part_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"Part {part_id} not found.")
+
+            live_draft = row["draft_text"] or ""
+            expected = expected_draft_text or ""
+            if live_draft != expected:
+                return True, self._hydrate_part_conn(conn, part_id)
+
+            verified_at = now if live_draft.strip() else None
+            conn.execute(
+                """
+                UPDATE parts
+                SET quote_verifications = ?,
+                    quote_verified_at = ?
+                WHERE id = ?
+                """,
+                (quotes_json if live_draft.strip() else "[]", verified_at, part_id),
+            )
+            return False, self._hydrate_part_conn(conn, part_id)
 
     def list_part_evaluations(self, part_id: int) -> list[dict[str, Any]]:
         with self.read_conn() as conn:

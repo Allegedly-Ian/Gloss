@@ -13,10 +13,14 @@ import {
 import {
   clearAllCoachTimers,
   computeParagraphJobRollup,
+  computeReadinessCounts,
   discardPendingAutosaves,
   escapeHtml,
+  extractDirectQuotes,
   findPartInPaper,
   flushPendingAutosaves,
+  getOrderedPartRefs,
+  matchesReadinessFilter,
   nextCoachSeqForPart,
   recomputePaperTallies,
   replacePartInState,
@@ -32,8 +36,11 @@ let callbacks = {
   onReloadPaper: async () => {},
   onReloadPaperList: async () => {},
   onOpenLibraryForScope: () => {},
+  onOpenLibrarySuggestions: () => {},
+  onOpenLibraryVerifyQuote: () => {},
   onOpenSettings: () => {},
   onOpenParseOutline: () => {},
+  onFocusModeChanged: () => {},
 };
 
 export function configureEditorCallbacks(cbs) {
@@ -55,24 +62,144 @@ export function renderStatusStrip() {
     (acc, s) => acc + (s.paragraphs || []).length,
     0
   );
-  const counts = paper.accuracy_counts || { green: 0, yellow: 0, red: 0, ungraded: 0 };
+  const counts = computeReadinessCounts(paper);
+  const activeFilter = state.readinessFilter || "all";
   if (badge) badge.textContent = String((paper.readings || []).length);
 
   strip.innerHTML = `
-    <span class="stat-chip">${secCount} Sections &middot; ${paraCount} Paragraphs &middot; ${
+    <button class="stat-chip stat-filter-chip ${
+      activeFilter === "all" ? "active" : ""
+    }" type="button" data-readiness-filter="all" aria-pressed="${
+    activeFilter === "all" ? "true" : "false"
+  }" title="Show all Parts (${counts.all})">
+      ${secCount} Sections &middot; ${paraCount} Paragraphs &middot; ${
     paper.drafted_part_count || 0
-  }/${paper.part_count || 0} Parts drafted</span>
+  }/${counts.all} Drafted
+    </button>
     <span class="status-sep">|</span>
-    <span class="stat-chip"><span class="grade-dot green"></span>${counts.green || 0} Green</span>
-    <span class="stat-chip"><span class="grade-dot yellow"></span>${counts.yellow || 0} Yellow</span>
-    <span class="stat-chip"><span class="grade-dot red"></span>${counts.red || 0} Red</span>
-    <span class="stat-chip"><span class="grade-dot ungraded"></span>${
-      counts.ungraded || 0
-    } Ungraded</span>
+    <button class="stat-chip stat-filter-chip ${
+      activeFilter === "green" ? "active" : ""
+    }" type="button" data-readiness-filter="green" aria-pressed="${
+    activeFilter === "green" ? "true" : "false"
+  }" title="Filter &amp; jump to Green Parts">
+      <span class="grade-dot green"></span>${counts.green} Green
+    </button>
+    <button class="stat-chip stat-filter-chip ${
+      activeFilter === "yellow" ? "active" : ""
+    }" type="button" data-readiness-filter="yellow" aria-pressed="${
+    activeFilter === "yellow" ? "true" : "false"
+  }" title="Filter &amp; jump to Yellow Parts">
+      <span class="grade-dot yellow"></span>${counts.yellow} Yellow
+    </button>
+    <button class="stat-chip stat-filter-chip ${
+      activeFilter === "red" ? "active" : ""
+    }" type="button" data-readiness-filter="red" aria-pressed="${
+    activeFilter === "red" ? "true" : "false"
+  }" title="Filter &amp; jump to Red Parts">
+      <span class="grade-dot red"></span>${counts.red} Red
+    </button>
+    <button class="stat-chip stat-filter-chip ${
+      activeFilter === "ungraded" ? "active" : ""
+    }" type="button" data-readiness-filter="ungraded" aria-pressed="${
+    activeFilter === "ungraded" ? "true" : "false"
+  }" title="Filter &amp; jump to Ungraded Parts">
+      <span class="grade-dot ungraded"></span>${counts.ungraded} Ungraded
+    </button>
+    <button class="stat-chip stat-filter-chip stat-filter-over ${
+      activeFilter === "over_budget" ? "active" : ""
+    }" type="button" data-readiness-filter="over_budget" aria-pressed="${
+    activeFilter === "over_budget" ? "true" : "false"
+  }" title="Filter &amp; jump to Parts exceeding 3 sentences">
+      &gt;3 Sent: ${counts.over_budget}
+    </button>
+  `;
+}
+
+function getFilteredPartRefs(paper, filter = state.readinessFilter || "all") {
+  return getOrderedPartRefs(paper).filter((ref) => matchesReadinessFilter(ref.part, filter));
+}
+
+export function renderReadinessFilterPanel() {
+  const panel = document.getElementById("readiness-filter-panel");
+  if (!panel) return;
+  const paper = state.currentPaper;
+  if (!paper) {
+    panel.innerHTML = "";
+    return;
+  }
+
+  const counts = computeReadinessCounts(paper);
+  const activeFilter = state.readinessFilter || "all";
+  const matches = getFilteredPartRefs(paper, activeFilter);
+  const currentIdx =
+    matches.length > 0
+      ? Math.max(
+          0,
+          matches.findIndex((ref) => ref.part.id === state.focusedPartId)
+        )
+      : -1;
+
+  const chips = [
+    { key: "all", label: "All", count: counts.all, dot: "" },
+    { key: "red", label: "Red", count: counts.red, dot: "red" },
+    { key: "yellow", label: "Yellow", count: counts.yellow, dot: "yellow" },
+    { key: "green", label: "Green", count: counts.green, dot: "green" },
+    { key: "ungraded", label: "Ungraded", count: counts.ungraded, dot: "ungraded" },
+    { key: "over_budget", label: ">3 Sent", count: counts.over_budget, dot: "" },
+  ];
+
+  const chipsHtml = chips
+    .map((c) => {
+      const active = activeFilter === c.key;
+      const dotHtml = c.dot ? `<span class="grade-dot ${c.dot}"></span>` : "";
+      return `
+        <button
+          class="readiness-chip ${active ? "active" : ""} chip-${escapeHtml(c.key)}"
+          type="button"
+          data-readiness-filter="${escapeHtml(c.key)}"
+          aria-pressed="${active ? "true" : "false"}"
+        >
+          ${dotHtml}
+          <span>${escapeHtml(c.label)}</span>
+          <span class="readiness-chip-count">${c.count}</span>
+        </button>
+      `;
+    })
+    .join("");
+
+  const posLabel =
+    matches.length === 0
+      ? "0 matching Parts"
+      : `${currentIdx >= 0 ? currentIdx + 1 : 1} / ${matches.length} matching`;
+
+  panel.innerHTML = `
+    <div class="readiness-chips-grid" role="group" aria-label="Filter Parts by readiness">
+      ${chipsHtml}
+    </div>
+    <div class="readiness-jump-bar">
+      <span class="readiness-match-label">${escapeHtml(posLabel)}</span>
+      <div class="readiness-jump-btns">
+        <button
+          class="btn btn-ghost readiness-jump-btn"
+          type="button"
+          data-readiness-jump="prev"
+          ${matches.length === 0 ? "disabled" : ""}
+          title="Jump to previous matching Part"
+        >&uarr; Prev</button>
+        <button
+          class="btn btn-ghost readiness-jump-btn"
+          type="button"
+          data-readiness-jump="next"
+          ${matches.length === 0 ? "disabled" : ""}
+          title="Jump to next matching Part"
+        >Next &darr;</button>
+      </div>
+    </div>
   `;
 }
 
 export function renderNavigatorRail() {
+  renderReadinessFilterPanel();
   const nav = document.getElementById("navigator-tree");
   if (!nav) return;
   const paper = state.currentPaper;
@@ -81,39 +208,347 @@ export function renderNavigatorRail() {
     return;
   }
 
+  const activeFilter = state.readinessFilter || "all";
   const html = [];
+  let matchedCount = 0;
+
   (paper.sections || []).forEach((sec, sIdx) => {
-    html.push(`<div class="nav-sec-block">`);
-    html.push(
-      `<button class="nav-sec-btn" type="button" data-scroll-section="${sec.id}">${escapeHtml(
-        sec.title || `Section ${sIdx + 1}`
-      )}</button>`
-    );
+    const secParasHtml = [];
     (sec.paragraphs || []).forEach((para, pIdx) => {
-      html.push(`<div class="nav-para-group">`);
-      html.push(
-        `<div class="nav-para-label">&para; ${sIdx + 1}.${pIdx + 1} ${escapeHtml(
-          (para.job || "").slice(0, 32)
-        )}</div>`
-      );
+      const partBtns = [];
       (para.parts || []).forEach((pt, ptIdx) => {
+        if (!matchesReadinessFilter(pt, activeFilter)) return;
+        matchedCount += 1;
         const st = pt.accuracy_status || "ungraded";
         const code = `${sIdx + 1}.${pIdx + 1}.${ptIdx + 1}`;
         const label = (pt.job || pt.draft_text || "Part").trim();
-        html.push(`
-          <button class="nav-part-btn" type="button" data-scroll-part="${pt.id}">
+        const overTag =
+          Number(pt.sentence_count || 0) > 3
+            ? `<span class="nav-over-badge" title="${pt.sentence_count} sentences">&gt;3</span>`
+            : "";
+        const focusedCls = state.focusedPartId === pt.id ? " is-focused" : "";
+        partBtns.push(`
+          <button class="nav-part-btn${focusedCls}" type="button" data-scroll-part="${pt.id}">
             <span class="grade-dot ${escapeHtml(st)}" data-nav-dot="${pt.id}"></span>
             <span class="nav-part-code">${code}</span>
             <span class="nav-part-job">${escapeHtml(label)}</span>
+            ${overTag}
           </button>
         `);
       });
-      html.push(`</div>`);
+
+      if (partBtns.length > 0 || activeFilter === "all") {
+        secParasHtml.push(`
+          <div class="nav-para-group">
+            <div class="nav-para-label">&para; ${sIdx + 1}.${pIdx + 1} ${escapeHtml(
+          (para.job || "").slice(0, 32)
+        )}</div>
+            ${partBtns.join("")}
+          </div>
+        `);
+      }
     });
-    html.push(`</div>`);
+
+    if (secParasHtml.length > 0 || activeFilter === "all") {
+      html.push(`<div class="nav-sec-block">`);
+      html.push(
+        `<button class="nav-sec-btn" type="button" data-scroll-section="${sec.id}">${escapeHtml(
+          sec.title || `Section ${sIdx + 1}`
+        )}</button>`
+      );
+      html.push(secParasHtml.join(""));
+      html.push(`</div>`);
+    }
   });
 
+  if (matchedCount === 0 && activeFilter !== "all") {
+    html.push(`
+      <div class="nav-empty-filter">
+        <p>No Parts match this readiness filter.</p>
+        <button class="btn btn-light" type="button" data-readiness-filter="all">Show All Parts</button>
+      </div>
+    `);
+  }
+
   nav.innerHTML = html.join("");
+}
+
+export function resolveActivePartId() {
+  const paper = state.currentPaper;
+  if (!paper) return null;
+  const activeEl = document.activeElement;
+  if (activeEl && typeof activeEl.closest === "function") {
+    const card = activeEl.closest("[data-part-id]");
+    if (card && card.dataset.partId) {
+      const pid = Number(card.dataset.partId);
+      if (findPartInPaper(paper, pid)) return pid;
+    }
+  }
+  if (state.focusedPartId && findPartInPaper(paper, state.focusedPartId)) {
+    return state.focusedPartId;
+  }
+  const ordered = getOrderedPartRefs(paper);
+  return ordered.length > 0 ? ordered[0].part.id : null;
+}
+
+export function setFocusedPart(partId, { updateFocusDom = true } = {}) {
+  const paper = state.currentPaper;
+  if (!paper || !findPartInPaper(paper, partId)) return;
+  const changed = state.focusedPartId !== partId;
+  state.focusedPartId = partId;
+  document.querySelectorAll(".part-card.is-focused").forEach((el) => {
+    if (Number(el.dataset.partId) !== partId) el.classList.remove("is-focused");
+  });
+  const card = document.getElementById(`part-card-${partId}`);
+  if (card) card.classList.add("is-focused");
+
+  document.querySelectorAll(".nav-part-btn.is-focused").forEach((el) => {
+    if (Number(el.dataset.scrollPart) !== partId) el.classList.remove("is-focused");
+  });
+  const navBtn = document.querySelector(`[data-scroll-part="${partId}"]`);
+  if (navBtn) navBtn.classList.add("is-focused");
+
+  if (changed) {
+    renderReadinessFilterPanel();
+  }
+  if (state.focusMode && updateFocusDom) {
+    applyFocusModeDom();
+  }
+}
+
+export function focusPartById(partId, { focusDraft = true, scroll = true } = {}) {
+  const paper = state.currentPaper;
+  if (!paper || !findPartInPaper(paper, partId)) return false;
+  state.focusedPartId = partId;
+  if (state.focusMode) {
+    applyFocusModeDom();
+  }
+  setFocusedPart(partId, { updateFocusDom: false });
+  const card = document.getElementById(`part-card-${partId}`);
+  if (scroll && card && typeof card.scrollIntoView === "function") {
+    card.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+  if (focusDraft) {
+    const draftEl = document.querySelector(`[data-field="part-draft"][data-part-id="${partId}"]`);
+    if (draftEl && typeof draftEl.focus === "function") {
+      draftEl.focus();
+      const len = draftEl.value.length;
+      if (typeof draftEl.setSelectionRange === "function") {
+        draftEl.setSelectionRange(len, len);
+      }
+    }
+  }
+  return true;
+}
+
+export function stepFocusedPart(delta) {
+  const paper = state.currentPaper;
+  if (!paper) return false;
+  const ordered = getOrderedPartRefs(paper);
+  if (ordered.length === 0) return false;
+  const activeId = resolveActivePartId();
+  const curIdx = ordered.findIndex((ref) => ref.part.id === activeId);
+  let nextIdx;
+  if (curIdx === -1) {
+    nextIdx = delta >= 0 ? 0 : ordered.length - 1;
+  } else {
+    nextIdx = Math.max(0, Math.min(ordered.length - 1, curIdx + delta));
+  }
+  return focusPartById(ordered[nextIdx].part.id, { focusDraft: true, scroll: true });
+}
+
+export function setReadinessFilter(filter, { jump = true, cycleIfSame = false } = {}) {
+  const valid = ["all", "red", "yellow", "green", "ungraded", "over_budget"];
+  const next = valid.includes(filter) ? filter : "all";
+  if (cycleIfSame && next === state.readinessFilter && next !== "all") {
+    jumpReadinessMatch(1);
+    return;
+  }
+  state.readinessFilter = next;
+  state.readinessJumpIndex = 0;
+  renderStatusStrip();
+  renderNavigatorRail();
+
+  if (jump && next !== "all" && state.currentPaper) {
+    const matches = getFilteredPartRefs(state.currentPaper, next);
+    if (matches.length > 0) {
+      focusPartById(matches[0].part.id, { focusDraft: true, scroll: true });
+    } else {
+      showToast("No Parts match that readiness filter.", "info");
+    }
+  }
+}
+
+export function jumpReadinessMatch(delta = 1) {
+  const paper = state.currentPaper;
+  if (!paper) return false;
+  const matches = getFilteredPartRefs(paper, state.readinessFilter || "all");
+  if (matches.length === 0) {
+    showToast("No Parts match the active readiness filter.", "info");
+    return false;
+  }
+  const activeId = resolveActivePartId();
+  const curPos = matches.findIndex((ref) => ref.part.id === activeId);
+  let targetIdx;
+  if (curPos === -1) {
+    targetIdx = delta >= 0 ? 0 : matches.length - 1;
+  } else {
+    targetIdx = (curPos + delta + matches.length) % matches.length;
+  }
+  state.readinessJumpIndex = targetIdx;
+  const ok = focusPartById(matches[targetIdx].part.id, { focusDraft: true, scroll: true });
+  renderReadinessFilterPanel();
+  return ok;
+}
+
+export function togglePartExample(partId) {
+  const found = findPartInPaper(state.currentPaper, partId);
+  if (!found) return;
+  const willOpen = !state.openExamples.has(partId);
+  if (willOpen) state.openExamples.add(partId);
+  else state.openExamples.delete(partId);
+  const drawer = document.querySelector(`[data-example-drawer="${partId}"]`);
+  if (drawer) drawer.classList.toggle("hidden", !willOpen);
+  const chevron = document.querySelector(`[data-example-chevron="${partId}"]`);
+  if (chevron) chevron.innerHTML = willOpen ? "&#9662;" : "&#9656;";
+  const btn = document.querySelector(`[data-action="toggle-example"][data-part-id="${partId}"]`);
+  if (btn) btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+}
+
+export function renderFocusContextHeader() {
+  const header = document.getElementById("focus-context-header");
+  if (!header) return;
+  const paper = state.currentPaper;
+  if (!state.focusMode || !paper) {
+    header.classList.add("hidden");
+    header.innerHTML = "";
+    return;
+  }
+
+  const ordered = getOrderedPartRefs(paper);
+  const activeId = resolveActivePartId();
+  const idx = ordered.findIndex((ref) => ref.part.id === activeId);
+  const ref = idx >= 0 ? ordered[idx] : ordered[0];
+  if (!ref) {
+    header.classList.add("hidden");
+    header.innerHTML = "";
+    return;
+  }
+
+  state.focusedPartId = ref.part.id;
+  const { section, paragraph, code, sIdx, pIdx } = ref;
+  header.classList.remove("hidden");
+  header.innerHTML = `
+    <div class="focus-header-top">
+      <div class="focus-header-title-group">
+        <span class="focus-mode-pill">Focus Mode</span>
+        <span class="focus-part-counter">Part ${escapeHtml(code)} &middot; ${idx + 1} of ${
+    ordered.length
+  }</span>
+        <span class="focus-shortcuts-hint">
+          <code>Alt+&uarr;/&darr;</code> Box &middot;
+          <code>Ctrl/&#8984;+Enter</code> Coach &middot;
+          <code>Alt+E</code> Example &middot;
+          <code>Esc</code> Exit
+        </span>
+      </div>
+      <div class="focus-header-actions">
+        <button class="btn btn-light" type="button" data-focus-nav="prev" ${
+          idx <= 0 ? "disabled" : ""
+        }>&uarr; Prev Box</button>
+        <button class="btn btn-light" type="button" data-focus-nav="next" ${
+          idx >= ordered.length - 1 ? "disabled" : ""
+        }>Next Box &darr;</button>
+        <button class="btn btn-primary" type="button" data-focus-action="exit">Exit Focus</button>
+      </div>
+    </div>
+    <div class="focus-pinned-jobs">
+      <div class="focus-job-item">
+        <span class="focus-job-badge tier-section">Section ${sIdx + 1}</span>
+        <span class="focus-job-text"><strong>${escapeHtml(
+          section.title || `Section ${sIdx + 1}`
+        )}:</strong> ${escapeHtml(section.job || "(no section job stated)")}</span>
+      </div>
+      <div class="focus-job-item">
+        <span class="focus-job-badge tier-paragraph">&para; ${sIdx + 1}.${pIdx + 1} Job</span>
+        <span class="focus-job-text">${escapeHtml(
+          paragraph.job || "(no paragraph job stated)"
+        )}</span>
+      </div>
+    </div>
+    <div class="paragraph-rollup focus-pinned-rollup" data-focus-rollup="${paragraph.id}">
+      ${renderParagraphRollupInner(paragraph)}
+    </div>
+  `;
+}
+
+export function applyFocusModeDom() {
+  const shell = document.getElementById("app-shell");
+  const pane = document.getElementById("outline-pane");
+  const btn = document.getElementById("toggle-focus-btn");
+  const active = Boolean(state.focusMode && state.currentPaper);
+
+  if (shell) shell.classList.toggle("focus-mode-active", active);
+  if (pane) pane.classList.toggle("focus-mode-active", active);
+  if (btn) {
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+    btn.textContent = active ? "Exit Focus" : "Focus Mode";
+  }
+
+  document.querySelectorAll(".focus-target").forEach((el) => el.classList.remove("focus-target"));
+  document
+    .querySelectorAll(".focus-ancestor")
+    .forEach((el) => el.classList.remove("focus-ancestor"));
+
+  if (!active) {
+    renderFocusContextHeader();
+    return;
+  }
+
+  const targetId = resolveActivePartId();
+  if (!targetId) {
+    renderFocusContextHeader();
+    return;
+  }
+  const found = findPartInPaper(state.currentPaper, targetId);
+  if (!found) {
+    renderFocusContextHeader();
+    return;
+  }
+
+  state.focusedPartId = targetId;
+  document.getElementById(`part-card-${targetId}`)?.classList.add("focus-target", "is-focused");
+  document.getElementById(`paragraph-card-${found.paragraph.id}`)?.classList.add("focus-ancestor");
+  document.getElementById(`section-card-${found.section.id}`)?.classList.add("focus-ancestor");
+  renderFocusContextHeader();
+}
+
+export function setFocusMode(enabled) {
+  const next = Boolean(enabled);
+  if (next && !state.currentPaper) {
+    showToast("Open a paper before entering Focus Mode.", "info");
+    return;
+  }
+  state.focusMode = next;
+  if (next) {
+    callbacks.onFocusModeChanged(true);
+    const targetId = resolveActivePartId();
+    if (targetId) {
+      state.focusedPartId = targetId;
+    }
+    applyFocusModeDom();
+    if (state.focusedPartId) {
+      focusPartById(state.focusedPartId, { focusDraft: true, scroll: false });
+    }
+  } else {
+    applyFocusModeDom();
+    callbacks.onFocusModeChanged(false);
+  }
+}
+
+export function toggleFocusMode() {
+  setFocusMode(!state.focusMode);
 }
 
 function renderAccuracyPillInner(part) {
@@ -354,11 +789,12 @@ function renderCritiqueDrawerInner(part) {
         <span>Last graded: ${escapeHtml(new Date(part.accuracy_checked_at).toLocaleString())}${
         part.accuracy_stale ? " &middot; Draft/readings edited since this grade" : ""
       }</span>
-        <button class="btn btn-ghost" type="button" data-action="load-part-evaluations" data-part-id="${
+        <button class="btn btn-ghost" type="button" data-action="toggle-history" data-part-id="${
           part.id
-        }" style="font-size: 11px;">History</button>
-      </div>
-      <div data-eval-history="${part.id}"></div>`
+        }" style="font-size: 11px;">${
+        state.openHistory.has(part.id) ? "Hide History" : "Evaluation History"
+      } (${Number(part.evaluation_count || 0)})</button>
+      </div>`
     : "";
 
   return `
@@ -370,6 +806,536 @@ function renderCritiqueDrawerInner(part) {
     ${citationsHtml}
     ${checkedAt}
   `;
+}
+
+function getInlineQuoteBadgeItems(part) {
+  const draftQuotes = extractDirectQuotes(part.draft_text || "", 20);
+  const saved = Array.isArray(part.quote_verifications) ? part.quote_verifications : [];
+  const savedByNorm = new Map();
+  for (const qv of saved) {
+    if (!qv || typeof qv !== "object" || !qv.quote) continue;
+    const norm = String(qv.quote).replace(/\s+/g, " ").trim();
+    if (norm && !savedByNorm.has(norm)) {
+      savedByNorm.set(norm, qv);
+    }
+  }
+
+  const items = [];
+  for (const q of draftQuotes) {
+    const matched = savedByNorm.get(q);
+    if (matched) {
+      items.push({
+        quote: q,
+        status: matched.best_match || matched.match_type || "unverified",
+        matched_doc_id: matched.matched_doc_id || matched.doc_id || "",
+        matched_doc_title: matched.matched_doc_title || matched.doc_title || "",
+        page: matched.page || "",
+        detail: matched.detail || "",
+        checks: Array.isArray(matched.checks) ? matched.checks : [],
+      });
+    } else {
+      items.push({
+        quote: q,
+        status: "unverified",
+        matched_doc_id: "",
+        matched_doc_title: "",
+        page: "",
+        detail: "Direct quotation not yet verified against attached PDF Library docs. Click to verify now.",
+        checks: [],
+      });
+    }
+  }
+  return items;
+}
+
+function renderQuoteBadgesStripInner(part) {
+  const items = getInlineQuoteBadgeItems(part);
+  const checking = state.partQuoteChecking.has(part.id);
+  if (items.length === 0 && !checking) {
+    return "";
+  }
+
+  const statusLabels = {
+    exact: "Exact",
+    near: "Near",
+    not_found: "Not Found",
+    unverified: "Unverified",
+    error: "Error",
+  };
+
+  const openIdx = state.partQuoteDetailOpen.has(part.id)
+    ? state.partQuoteDetailOpen.get(part.id)
+    : null;
+
+  const pillsHtml = items
+    .map((item, idx) => {
+      const st = item.status || "unverified";
+      const label = statusLabels[st] || st;
+      const shortQuote =
+        item.quote.length > 44 ? `${item.quote.slice(0, 43)}…` : item.quote;
+      const pageTag = item.page ? ` · p. ${item.page}` : "";
+      const activeCls = openIdx === idx ? " active" : "";
+      const title =
+        st === "unverified"
+          ? "Click to verify this direct quotation via PDF Library MCP"
+          : `Click to inspect quote verification details (${label}${pageTag})`;
+      return `
+        <button
+          class="quote-inline-badge status-${escapeHtml(st)}${activeCls}"
+          type="button"
+          data-action="quote-badge-click"
+          data-part-id="${part.id}"
+          data-quote-idx="${idx}"
+          data-quote-status="${escapeHtml(st)}"
+          title="${escapeHtml(title)}"
+        >
+          <span class="quote-inline-status">${escapeHtml(label)}${escapeHtml(pageTag)}</span>
+          <span class="quote-inline-text">&ldquo;${escapeHtml(shortQuote)}&rdquo;</span>
+        </button>
+      `;
+    })
+    .join("");
+
+  let detailHtml = "";
+  if (openIdx !== null && items[openIdx]) {
+    const sel = items[openIdx];
+    const checksHtml =
+      sel.checks.length > 0
+        ? `<ul class="quote-detail-checks">${sel.checks
+            .map((chk) => {
+              const cType = chk.match_type || "not_found";
+              return `<li><span class="quote-badge ${escapeHtml(cType)}">${escapeHtml(
+                cType.replace("_", " ")
+              )}</span><strong>${escapeHtml(chk.doc_title || chk.doc_id || "Doc")}</strong>${
+                chk.page ? ` (p. ${escapeHtml(chk.page)})` : ""
+              }: ${escapeHtml(chk.detail || "")}</li>`;
+            })
+            .join("")}</ul>`
+        : "";
+    detailHtml = `
+      <div class="quote-detail-panel" data-quote-detail="${part.id}">
+        <div class="quote-detail-head">
+          <span>
+            <span class="quote-badge ${escapeHtml(sel.status)}">${escapeHtml(
+      (statusLabels[sel.status] || sel.status).toUpperCase()
+    )}</span>
+            <strong>${escapeHtml(sel.matched_doc_title || sel.matched_doc_id || "No matched doc")}</strong>
+            ${sel.page ? `<span>(p. ${escapeHtml(sel.page)})</span>` : ""}
+          </span>
+          <div style="display: flex; gap: 4px;">
+            <button class="btn btn-ghost" type="button" data-action="verify-part-quotes" data-part-id="${
+              part.id
+            }" style="font-size: 11px;">Re-verify</button>
+            <button class="btn btn-ghost" type="button" data-action="open-quote-in-library" data-part-id="${
+              part.id
+            }" data-quote-idx="${openIdx}" style="font-size: 11px;">Open in Library</button>
+            <button class="btn btn-ghost" type="button" data-action="close-quote-detail" data-part-id="${
+              part.id
+            }" style="font-size: 11px;">&times;</button>
+          </div>
+        </div>
+        <div class="quote-detail-quote">&ldquo;${escapeHtml(sel.quote)}&rdquo;</div>
+        ${sel.detail ? `<div class="quote-detail-msg">${escapeHtml(sel.detail)}</div>` : ""}
+        ${checksHtml}
+      </div>
+    `;
+  }
+
+  const verifiedAtHtml = part.quote_verified_at
+    ? `<span class="quote-verified-ts">Checked ${escapeHtml(
+        new Date(part.quote_verified_at).toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+        })
+      )}</span>`
+    : "";
+
+  return `
+    <div class="quote-strip-header">
+      <div class="quote-strip-title">
+        <span>Direct Quotes (${items.length})</span>
+        ${checking ? `<span class="quote-checking-tag">Verifying via PDF Library&hellip;</span>` : verifiedAtHtml}
+      </div>
+      <button
+        class="btn btn-ghost"
+        type="button"
+        data-action="verify-part-quotes"
+        data-part-id="${part.id}"
+        ${checking ? "disabled" : ""}
+        style="font-size: 11.5px;"
+      >${checking ? "Verifying…" : "Verify Quotes"}</button>
+    </div>
+    <div class="quote-badges-row">${pillsHtml}</div>
+    ${detailHtml}
+  `;
+}
+
+function renderSuggestDrawerInner(part) {
+  const entry = state.partSuggestedReadings.get(part.id);
+  if (!entry || !entry.open) return "";
+
+  const headerHtml = `
+    <div class="suggest-drawer-header">
+      <span class="suggest-drawer-title">Suggested PDF Library Passages</span>
+      <div style="display: flex; gap: 4px; align-items: center;">
+        <button class="btn btn-ghost" type="button" data-action="suggest-part-readings" data-part-id="${
+          part.id
+        }" ${entry.loading ? "disabled" : ""} style="font-size: 11px;">${
+    entry.loading ? "Searching…" : "Refresh"
+  }</button>
+        <button class="btn btn-ghost" type="button" data-action="open-suggest-in-library" data-part-id="${
+          part.id
+        }" style="font-size: 11px;">Open in Library</button>
+        <button class="btn btn-ghost" type="button" data-action="close-suggest-drawer" data-part-id="${
+          part.id
+        }" style="font-size: 11px;">&times;</button>
+      </div>
+    </div>
+  `;
+
+  if (entry.loading) {
+    return `${headerHtml}<div class="suggest-status-note">Extracting scholarly terms and querying MCP <code>search</code> + <code>concordance</code>&hellip;</div>`;
+  }
+  if (entry.error) {
+    return `${headerHtml}<div class="suggest-error-note">${escapeHtml(entry.error)}</div>`;
+  }
+  const data = entry.data;
+  if (!data) return headerHtml;
+
+  const warningsHtml =
+    Array.isArray(data.warnings) && data.warnings.length > 0
+      ? `<div class="suggest-warning-banner">${data.warnings
+          .map(
+            (w) =>
+              `<div><strong>Warning (${escapeHtml(w.stage || "mcp")}${
+                w.doc_id ? ` · ${escapeHtml(w.doc_id)}` : ""
+              }):</strong> ${escapeHtml(w.error || "")}</div>`
+          )
+          .join("")}</div>`
+      : "";
+
+  const termsHtml =
+    Array.isArray(data.terms) && data.terms.length > 0
+      ? `<div class="suggest-terms-row">
+          <span class="suggest-terms-label">Terms:</span>
+          ${data.terms
+            .map((t) => `<span class="suggest-term-pill">${escapeHtml(t)}</span>`)
+            .join("")}
+        </div>`
+      : "";
+
+  const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
+  if (suggestions.length === 0) {
+    return `${headerHtml}${warningsHtml}${termsHtml}<div class="suggest-status-note">No passages matched query <code>${escapeHtml(
+      data.query || ""
+    )}</code>.</div>`;
+  }
+
+  const itemsHtml = suggestions
+    .map((sugg, idx) => {
+      const attachedPill = sugg.already_attached
+        ? `<span class="suggest-attached-pill" title="Already attached to: ${escapeHtml(
+            (sugg.attached_scopes || []).join(", ")
+          )}">Already Attached</span>`
+        : "";
+      return `
+        <div class="suggest-inline-item">
+          <div class="suggest-inline-head">
+            <div>
+              <strong>${escapeHtml(sugg.doc_title || sugg.doc_id)}</strong>
+              <span class="suggest-meta-muted">
+                <code>${escapeHtml(sugg.doc_id)}</code> &middot;
+                ${escapeHtml(sugg.source_tool || sugg.kind)}
+                ${sugg.locator ? ` &middot; ${escapeHtml(sugg.locator)}` : ""}
+              </span>
+            </div>
+            ${attachedPill}
+          </div>
+          <div class="suggest-excerpt">${escapeHtml(sugg.excerpt || sugg.content_text || "")}</div>
+          <div class="suggest-attach-bar">
+            <span class="suggest-attach-label">Attach to:</span>
+            <button class="btn btn-light suggest-attach-btn" type="button" data-action="attach-suggested-reading" data-part-id="${
+              part.id
+            }" data-sugg-idx="${idx}" data-scope-type="part">Part</button>
+            <button class="btn btn-light suggest-attach-btn" type="button" data-action="attach-suggested-reading" data-part-id="${
+              part.id
+            }" data-sugg-idx="${idx}" data-scope-type="paragraph">Paragraph</button>
+            <button class="btn btn-light suggest-attach-btn" type="button" data-action="attach-suggested-reading" data-part-id="${
+              part.id
+            }" data-sugg-idx="${idx}" data-scope-type="section">Section</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  return `${headerHtml}${warningsHtml}${termsHtml}<div class="suggest-inline-list">${itemsHtml}</div>`;
+}
+
+function renderHistoryDrawerInner(part) {
+  if (!state.openHistory.has(part.id)) return "";
+  const entry = state.partEvaluations.get(part.id);
+  const evalCount = Number(part.evaluation_count || 0);
+
+  const headerHtml = `
+    <div class="history-drawer-header">
+      <div class="history-drawer-title">
+        <span>Evaluation History</span>
+        <span class="eval-count-badge">${evalCount}</span>
+      </div>
+      <div style="display: flex; gap: 4px;">
+        <button class="btn btn-ghost" type="button" data-action="refresh-part-history" data-part-id="${
+          part.id
+        }" style="font-size: 11px;">Refresh</button>
+        <button class="btn btn-ghost" type="button" data-action="toggle-history" data-part-id="${
+          part.id
+        }" style="font-size: 11px;">&times;</button>
+      </div>
+    </div>
+  `;
+
+  if (!entry || entry.loading) {
+    return `${headerHtml}<div class="history-empty-note">Loading Red/Yellow/Green evaluation history&hellip;</div>`;
+  }
+  if (entry.error) {
+    return `${headerHtml}<div class="history-error-note">${escapeHtml(entry.error)}</div>`;
+  }
+  const evals = Array.isArray(entry.evaluations) ? entry.evaluations : [];
+  if (evals.length === 0) {
+    return `${headerHtml}<div class="history-empty-note">No Red/Yellow/Green evaluation runs recorded for this Part yet.</div>`;
+  }
+
+  const runsHtml = evals
+    .map((run, idx) => {
+      const st = run.status || "ungraded";
+      const ts = run.created_at ? new Date(run.created_at).toLocaleString() : "";
+      const trigger = run.trigger_source || "manual";
+      const modelTag = [run.provider, run.model].filter(Boolean).join("/");
+      const citations = Array.isArray(run.citations) ? run.citations : [];
+      const quotes = Array.isArray(run.quote_verifications) ? run.quote_verifications : [];
+
+      const citationsHtml =
+        citations.length > 0
+          ? `<div class="history-subblock">
+              <strong>Citations:</strong>
+              <ul class="coach-bullets">
+                ${citations
+                  .map((c) => {
+                    if (typeof c === "string") return `<li>${escapeHtml(c)}</li>`;
+                    const head = [c.source, c.locator].filter(Boolean).join(", ");
+                    const excerpt = c.excerpt ? ` — "${c.excerpt}"` : "";
+                    const note = c.note ? ` (${c.note})` : "";
+                    return `<li><strong>${escapeHtml(head || "Reading")}</strong>${escapeHtml(
+                      excerpt + note
+                    )}</li>`;
+                  })
+                  .join("")}
+              </ul>
+            </div>`
+          : "";
+
+      const quotesHtml =
+        quotes.length > 0
+          ? `<div class="history-subblock">
+              <strong>Quote Checks:</strong>
+              ${quotes
+                .map((qv) => {
+                  const mt = qv.best_match || qv.match_type || "unverified";
+                  const docLabel = qv.matched_doc_title || qv.doc_title || qv.matched_doc_id || "";
+                  const pageStr = qv.page ? ` (p. ${qv.page})` : "";
+                  return `<div class="quote-check-item">
+                    <span class="quote-badge ${escapeHtml(mt)}">${escapeHtml(
+                    mt.replace("_", " ")
+                  )}</span>
+                    <span>&ldquo;${escapeHtml(qv.quote || "")}&rdquo;</span>
+                    ${docLabel ? `<span> &mdash; ${escapeHtml(docLabel + pageStr)}</span>` : ""}
+                  </div>`;
+                })
+                .join("")}
+            </div>`
+          : "";
+
+      const snapshotHtml = run.draft_snapshot
+        ? `<details class="history-snapshot-details">
+            <summary>Draft Snapshot Graded (#${evals.length - idx})</summary>
+            ${
+              run.job_snapshot
+                ? `<div class="history-job-snapshot"><strong>Part Job:</strong> ${escapeHtml(
+                    run.job_snapshot
+                  )}</div>`
+                : ""
+            }
+            <blockquote class="history-draft-snapshot">${escapeHtml(run.draft_snapshot)}</blockquote>
+          </details>`
+        : "";
+
+      return `
+        <article class="history-run-card status-${escapeHtml(st)}">
+          <div class="history-run-meta">
+            <span class="history-status-pill ${escapeHtml(st)}">${escapeHtml(
+        st.toUpperCase()
+      )}</span>
+            <span class="history-meta-pill">${escapeHtml(trigger)}</span>
+            ${modelTag ? `<span class="history-meta-pill">${escapeHtml(modelTag)}</span>` : ""}
+            ${ts ? `<span class="history-run-ts">${escapeHtml(ts)}</span>` : ""}
+          </div>
+          <div class="history-run-summary">${escapeHtml(run.summary || "")}</div>
+          ${
+            run.rationale
+              ? `<div class="history-run-rationale">${escapeHtml(run.rationale)}</div>`
+              : ""
+          }
+          ${quotesHtml}
+          ${citationsHtml}
+          ${snapshotHtml}
+        </article>
+      `;
+    })
+    .join("");
+
+  return `${headerHtml}<div class="history-runs-list">${runsHtml}</div>`;
+}
+
+export async function loadPartEvaluationHistory(partId, force = false) {
+  const existing = state.partEvaluations.get(partId);
+  if (!force && existing && existing.loaded && !existing.loading) {
+    return;
+  }
+  state.partEvaluations.set(partId, {
+    loading: true,
+    loaded: false,
+    error: null,
+    evaluations: existing?.evaluations || [],
+  });
+  patchPartSubviews(partId);
+  try {
+    const res = await api.listPartEvaluations(partId);
+    const evals = Array.isArray(res.evaluations) ? res.evaluations : [];
+    state.partEvaluations.set(partId, {
+      loading: false,
+      loaded: true,
+      error: null,
+      evaluations: evals,
+    });
+    const found = findPartInPaper(state.currentPaper, partId);
+    if (found) {
+      found.part.evaluation_count = evals.length;
+    }
+  } catch (err) {
+    state.partEvaluations.set(partId, {
+      loading: false,
+      loaded: false,
+      error: err.message,
+      evaluations: existing?.evaluations || [],
+    });
+  }
+  patchPartSubviews(partId);
+}
+
+async function togglePartHistory(partId) {
+  const willOpen = !state.openHistory.has(partId);
+  if (willOpen) {
+    state.openHistory.add(partId);
+    patchPartSubviews(partId);
+    await loadPartEvaluationHistory(partId, false);
+  } else {
+    state.openHistory.delete(partId);
+    patchPartSubviews(partId);
+  }
+}
+
+async function runPartQuoteVerification(partId) {
+  const found = findPartInPaper(state.currentPaper, partId);
+  if (!found) return;
+  if (state.partQuoteChecking.has(partId)) return;
+
+  state.partQuoteChecking.add(partId);
+  patchPartSubviews(partId);
+  try {
+    await flushPendingAutosaves();
+    const preLive = findPartInPaper(state.currentPaper, partId);
+    const sentDraft = preLive ? preLive.part.draft_text || "" : "";
+    const res = await api.verifyPartQuotes(partId);
+    const live = findPartInPaper(state.currentPaper, partId);
+    const clientStale = !live || (live.part.draft_text || "") !== sentDraft;
+    if (live && !res.stale && !clientStale) {
+      live.part.quote_verifications = Array.isArray(res.quote_verifications)
+        ? res.quote_verifications
+        : [];
+      live.part.quote_verified_at = res.quote_verified_at || null;
+    }
+    if (res.quote_count === 0) {
+      showToast("No >=20-character direct quotes found in this Part.", "info");
+    } else if (res.warning) {
+      showToast(res.warning, "info");
+    } else if (res.stale || clientStale) {
+      showToast("Draft changed while verifying quotes; re-run when ready.", "info");
+    } else {
+      const sc = res.status_counts || {};
+      showToast(
+        `Verified ${res.quote_count} quote(s): ${sc.exact || 0} exact, ${sc.near || 0} near, ${
+          sc.not_found || 0
+        } not found.`,
+        (sc.not_found || 0) > 0 ? "info" : "success"
+      );
+    }
+  } catch (err) {
+    if (err.code === "library_not_configured") {
+      showToast("Configure PDF Library in Settings to verify direct quotes.", "error");
+    } else {
+      showToast(`Quote verification failed: ${err.message}`, "error");
+    }
+  } finally {
+    state.partQuoteChecking.delete(partId);
+    patchPartSubviews(partId);
+  }
+}
+
+async function runPartSuggestReadings(partId) {
+  const found = findPartInPaper(state.currentPaper, partId);
+  if (!found) return;
+  const prev = state.partSuggestedReadings.get(partId) || {};
+  state.partSuggestedReadings.set(partId, {
+    ...prev,
+    loading: true,
+    open: true,
+    error: null,
+  });
+  patchPartSubviews(partId);
+
+  try {
+    await flushPendingAutosaves();
+    const res = await api.suggestPartReadings(partId);
+    state.partSuggestedReadings.set(partId, {
+      loading: false,
+      open: true,
+      data: res,
+      error: null,
+    });
+    const count = (res.suggestions || []).length;
+    if (res.warnings && res.warnings.length > 0) {
+      showToast(
+        `Found ${count} suggested passage(s) with ${res.warnings.length} non-fatal warning(s).`,
+        "info"
+      );
+    } else {
+      showToast(`Found ${count} relevant PDF Library passage(s).`, "success");
+    }
+  } catch (err) {
+    state.partSuggestedReadings.set(partId, {
+      loading: false,
+      open: true,
+      data: prev.data || null,
+      error: err.message,
+    });
+    if (err.code === "library_not_configured") {
+      showToast("Configure PDF Library in Settings to suggest relevant passages.", "error");
+    } else {
+      showToast(`Suggest readings failed: ${err.message}`, "error");
+    }
+  } finally {
+    patchPartSubviews(partId);
+  }
 }
 
 function isCritiqueOpen(part) {
@@ -432,12 +1398,18 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
   const st = part.accuracy_status || "ungraded";
   const exampleExpanded = state.openExamples.has(part.id);
   const critiqueExpanded = isCritiqueOpen(part);
+  const historyExpanded = state.openHistory.has(part.id);
+  const evalCount = Number(part.evaluation_count || 0);
   const hasExample = Boolean((part.example_text || "").trim());
   const canMergePrev = partIndex > 0;
   const canMergeNext = partIndex < totalPartsInPara - 1;
+  const quoteStripHtml = renderQuoteBadgesStripInner(part);
+  const suggestEntry = state.partSuggestedReadings.get(part.id);
+  const suggestOpen = Boolean(suggestEntry && suggestEntry.open);
+  const focusedCls = state.focusedPartId === part.id ? " is-focused" : "";
 
   return `
-    <div class="part-card status-${escapeHtml(st)}" id="part-card-${part.id}" data-part-id="${
+    <div class="part-card status-${escapeHtml(st)}${focusedCls}" id="part-card-${part.id}" data-part-id="${
     part.id
   }">
       <div class="part-top-bar">
@@ -454,9 +1426,24 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
             data-part-accuracy-pill="${part.id}"
             title="Toggle frontier accuracy critique &amp; quote verification details"
           >${renderAccuracyPillInner(part)}</button>
+          <button
+            class="btn btn-ghost history-toggle-btn ${historyExpanded ? "active" : ""}"
+            type="button"
+            data-action="toggle-history"
+            data-part-id="${part.id}"
+            data-part-history-btn="${part.id}"
+            aria-expanded="${historyExpanded ? "true" : "false"}"
+            title="Toggle persistent Red/Yellow/Green evaluation history drawer"
+          >History <span class="eval-count-badge" data-eval-count="${part.id}">${evalCount}</span></button>
         </div>
 
         <div class="part-top-right">
+          <button class="btn btn-ghost" type="button" data-action="verify-part-quotes" data-part-id="${
+            part.id
+          }" title="Verify >=20-char direct quotes via PDF Library MCP (zero LLM calls)">Verify Quotes</button>
+          <button class="btn btn-ghost" type="button" data-action="suggest-part-readings" data-part-id="${
+            part.id
+          }" title="Auto-suggest relevant PDF Library passages for this Part">Suggest Readings</button>
           <button class="btn btn-ghost" type="button" data-action="check-part-accuracy" data-part-id="${
             part.id
           }" title="Run frontier Red/Yellow/Green accuracy check on this Part">Check Accuracy</button>
@@ -573,6 +1560,18 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
         placeholder="Write 1 to 3 academic sentences fulfilling this Part's job..."
       >${escapeHtml(part.draft_text || "")}</textarea>
 
+      <div class="part-quote-badges-strip ${quoteStripHtml ? "" : "hidden"}" data-quote-badges="${
+    part.id
+  }">
+        ${quoteStripHtml}
+      </div>
+
+      <div class="part-suggest-drawer ${suggestOpen ? "" : "hidden"}" data-suggest-drawer="${
+    part.id
+  }">
+        ${renderSuggestDrawerInner(part)}
+      </div>
+
       <div class="part-coach-strip ${
         state.partCoachLoading.has(part.id) ? "is-streaming" : ""
       }" data-coach-strip="${part.id}">
@@ -584,6 +1583,13 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
         data-critique-drawer="${part.id}"
       >
         ${renderCritiqueDrawerInner(part)}
+      </div>
+
+      <div
+        class="part-history-drawer ${historyExpanded ? "" : "hidden"}"
+        data-history-drawer="${part.id}"
+      >
+        ${renderHistoryDrawerInner(part)}
       </div>
     </div>
   `;
@@ -759,7 +1765,7 @@ export function renderOutlineEditor() {
     });
 
     html.push(`
-        <div style="margin-top: 6px;">
+        <div class="section-add-para-row" style="margin-top: 6px;">
           <button class="btn btn-light" type="button" data-action="add-paragraph" data-section-id="${sec.id}">
             + Add Paragraph to Section ${sIdx + 1}
           </button>
@@ -769,7 +1775,7 @@ export function renderOutlineEditor() {
   });
 
   html.push(`
-    <div style="text-align: center; margin-top: 16px;">
+    <div class="paper-append-sec-row" style="text-align: center; margin-top: 16px;">
       <button class="btn btn-primary" type="button" data-action="add-section">+ Append New Section</button>
     </div>
   `);
@@ -778,6 +1784,7 @@ export function renderOutlineEditor() {
   renderStatusStrip();
   renderNavigatorRail();
   renderManuscriptPreview();
+  applyFocusModeDom();
 }
 
 function patchCoachStripOnly(partId) {
@@ -801,7 +1808,10 @@ export function patchPartSubviews(partId, { updateExampleValue = false } = {}) {
 
   const card = document.getElementById(`part-card-${partId}`);
   if (card) {
-    card.className = `part-card status-${st}`;
+    const cardClasses = ["part-card", `status-${st}`];
+    if (state.focusedPartId === partId) cardClasses.push("is-focused");
+    if (state.focusMode && state.focusedPartId === partId) cardClasses.push("focus-target");
+    card.className = cardClasses.join(" ");
   }
 
   const meterEl = document.querySelector(`[data-part-meter="${partId}"]`);
@@ -821,6 +1831,54 @@ export function patchPartSubviews(partId, { updateExampleValue = false } = {}) {
     pillEl.innerHTML = renderAccuracyPillInner(part);
   }
 
+  const historyOpen = state.openHistory.has(partId);
+  const histBtn = document.querySelector(`[data-part-history-btn="${partId}"]`);
+  if (histBtn) {
+    histBtn.classList.toggle("active", historyOpen);
+    histBtn.setAttribute("aria-expanded", historyOpen ? "true" : "false");
+  }
+  const evalCountEl = document.querySelector(`[data-eval-count="${partId}"]`);
+  if (evalCountEl) {
+    evalCountEl.textContent = String(Number(part.evaluation_count || 0));
+  }
+  const histDrawer = document.querySelector(`[data-history-drawer="${partId}"]`);
+  if (histDrawer) {
+    histDrawer.classList.toggle("hidden", !historyOpen);
+    const histEntry = state.partEvaluations.get(partId);
+    const latestRunId =
+      histEntry && Array.isArray(histEntry.evaluations) && histEntry.evaluations.length > 0
+        ? histEntry.evaluations[0].id
+        : "";
+    const histSig = [
+      historyOpen ? "1" : "0",
+      Number(part.evaluation_count || 0),
+      histEntry?.loading ? "L" : "I",
+      histEntry?.loaded ? "D" : "N",
+      histEntry?.evaluations?.length ?? 0,
+      latestRunId,
+      histEntry?.error || "",
+    ].join("|");
+    if (histDrawer.dataset.historySig !== histSig) {
+      histDrawer.dataset.historySig = histSig;
+      histDrawer.innerHTML = renderHistoryDrawerInner(part);
+    }
+  }
+
+  const quoteStripEl = document.querySelector(`[data-quote-badges="${partId}"]`);
+  if (quoteStripEl) {
+    const qHtml = renderQuoteBadgesStripInner(part);
+    quoteStripEl.classList.toggle("hidden", !qHtml);
+    quoteStripEl.innerHTML = qHtml;
+  }
+
+  const suggestEl = document.querySelector(`[data-suggest-drawer="${partId}"]`);
+  if (suggestEl) {
+    const suggestEntry = state.partSuggestedReadings.get(partId);
+    const sOpen = Boolean(suggestEntry && suggestEntry.open);
+    suggestEl.classList.toggle("hidden", !sOpen);
+    suggestEl.innerHTML = renderSuggestDrawerInner(part);
+  }
+
   const coachEl = document.querySelector(`[data-coach-strip="${partId}"]`);
   if (coachEl) {
     coachEl.classList.toggle("is-streaming", state.partCoachLoading.has(partId));
@@ -831,6 +1889,12 @@ export function patchPartSubviews(partId, { updateExampleValue = false } = {}) {
     const rollupEl = document.querySelector(`[data-paragraph-rollup="${paragraph.id}"]`);
     if (rollupEl) {
       rollupEl.innerHTML = renderParagraphRollupInner(paragraph);
+    }
+    if (state.focusMode) {
+      const focusRollupEl = document.querySelector(`[data-focus-rollup="${paragraph.id}"]`);
+      if (focusRollupEl) {
+        focusRollupEl.innerHTML = renderParagraphRollupInner(paragraph);
+      }
     }
   }
 
@@ -875,6 +1939,11 @@ export function patchPartSubviews(partId, { updateExampleValue = false } = {}) {
   }
 
   renderStatusStrip();
+  if ((state.readinessFilter || "all") !== "all") {
+    renderNavigatorRail();
+  } else {
+    renderReadinessFilterPanel();
+  }
   renderManuscriptPreview();
 }
 
@@ -1031,24 +2100,74 @@ function scheduleDebouncedCoach(partId, draftText, immediate = false) {
 export function attachEditorEvents() {
   const root = document.getElementById("outline-editor-root");
   const nav = document.getElementById("navigator-tree");
+  const filterPanel = document.getElementById("readiness-filter-panel");
+  const focusHeader = document.getElementById("focus-context-header");
+
+  if (filterPanel) {
+    filterPanel.addEventListener("click", (ev) => {
+      const filterBtn = ev.target.closest("[data-readiness-filter]");
+      if (filterBtn) {
+        setReadinessFilter(filterBtn.dataset.readinessFilter, { jump: true, cycleIfSame: false });
+        return;
+      }
+      const jumpBtn = ev.target.closest("[data-readiness-jump]");
+      if (jumpBtn) {
+        jumpReadinessMatch(jumpBtn.dataset.readinessJump === "prev" ? -1 : 1);
+      }
+    });
+  }
+
+  if (focusHeader) {
+    focusHeader.addEventListener("click", (ev) => {
+      const navBtn = ev.target.closest("[data-focus-nav]");
+      if (navBtn) {
+        stepFocusedPart(navBtn.dataset.focusNav === "prev" ? -1 : 1);
+        return;
+      }
+      const actBtn = ev.target.closest("[data-focus-action]");
+      if (actBtn && actBtn.dataset.focusAction === "exit") {
+        setFocusMode(false);
+      }
+    });
+  }
 
   if (nav) {
     nav.addEventListener("click", (ev) => {
+      const resetBtn = ev.target.closest("[data-readiness-filter]");
+      if (resetBtn) {
+        setReadinessFilter(resetBtn.dataset.readinessFilter, { jump: false });
+        return;
+      }
       const secBtn = ev.target.closest("[data-scroll-section]");
       if (secBtn) {
-        const el = document.getElementById(`section-card-${secBtn.dataset.scrollSection}`);
+        const secId = Number(secBtn.dataset.scrollSection);
+        if (state.focusMode && state.currentPaper) {
+          const sec = (state.currentPaper.sections || []).find((s) => s.id === secId);
+          const firstPt = sec?.paragraphs?.[0]?.parts?.[0];
+          if (firstPt) {
+            focusPartById(firstPt.id, { focusDraft: true, scroll: true });
+            return;
+          }
+        }
+        const el = document.getElementById(`section-card-${secId}`);
         if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
         return;
       }
       const partBtn = ev.target.closest("[data-scroll-part]");
       if (partBtn) {
-        const el = document.getElementById(`part-card-${partBtn.dataset.scrollPart}`);
-        if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+        focusPartById(Number(partBtn.dataset.scrollPart), { focusDraft: true, scroll: true });
       }
     });
   }
 
   if (!root) return;
+
+  root.addEventListener("focusin", (ev) => {
+    const card = ev.target.closest?.("[data-part-id]");
+    if (card && card.dataset.partId) {
+      setFocusedPart(Number(card.dataset.partId), { updateFocusDom: false });
+    }
+  });
 
   // Input listeners (delegated; never replaces active input element)
   root.addEventListener("input", (ev) => {
@@ -1094,6 +2213,7 @@ export function attachEditorEvents() {
       else sec.job = target.value;
       renderNavigatorRail();
       renderManuscriptPreview();
+      if (state.focusMode) renderFocusContextHeader();
       scheduleAutosave(`section-${sectionId}`, async () => {
         if (!sec.title.trim()) return;
         await api.updateSection(sectionId, { title: sec.title, job: sec.job });
@@ -1109,6 +2229,7 @@ export function attachEditorEvents() {
           para.job = target.value;
           renderNavigatorRail();
           renderManuscriptPreview();
+          if (state.focusMode) renderFocusContextHeader();
           scheduleAutosave(`paragraph-${paragraphId}`, async () => {
             await api.updateParagraph(paragraphId, { job: para.job });
           });
@@ -1161,6 +2282,9 @@ export function attachEditorEvents() {
         found.part.accuracy_status = "ungraded";
         found.part.accuracy_stale = false;
         found.part.coach_feedback = null;
+        found.part.quote_verifications = [];
+        found.part.quote_verified_at = null;
+        state.partQuoteDetailOpen.delete(partId);
       } else if (found.part.accuracy_status !== "ungraded") {
         found.part.accuracy_stale = true;
       }
@@ -1279,14 +2403,121 @@ export function attachEditorEvents() {
 
       if (action === "toggle-example") {
         const partId = Number(btn.dataset.partId);
-        const willOpen = !state.openExamples.has(partId);
-        if (willOpen) state.openExamples.add(partId);
-        else state.openExamples.delete(partId);
-        const drawer = document.querySelector(`[data-example-drawer="${partId}"]`);
-        if (drawer) drawer.classList.toggle("hidden", !willOpen);
-        const chevron = document.querySelector(`[data-example-chevron="${partId}"]`);
-        if (chevron) chevron.innerHTML = willOpen ? "&#9662;" : "&#9656;";
-        btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+        togglePartExample(partId);
+        return;
+      }
+
+      if (action === "toggle-history") {
+        const partId = Number(btn.dataset.partId);
+        await togglePartHistory(partId);
+        return;
+      }
+
+      if (action === "refresh-part-history") {
+        const partId = Number(btn.dataset.partId);
+        state.openHistory.add(partId);
+        await loadPartEvaluationHistory(partId, true);
+        return;
+      }
+
+      if (action === "verify-part-quotes") {
+        const partId = Number(btn.dataset.partId);
+        await runPartQuoteVerification(partId);
+        return;
+      }
+
+      if (action === "quote-badge-click") {
+        const partId = Number(btn.dataset.partId);
+        const idx = Number(btn.dataset.quoteIdx);
+        const status = btn.dataset.quoteStatus || "unverified";
+        if (status === "unverified") {
+          await runPartQuoteVerification(partId);
+          return;
+        }
+        const cur = state.partQuoteDetailOpen.get(partId);
+        if (cur === idx) {
+          state.partQuoteDetailOpen.delete(partId);
+        } else {
+          state.partQuoteDetailOpen.set(partId, idx);
+        }
+        patchPartSubviews(partId);
+        return;
+      }
+
+      if (action === "close-quote-detail") {
+        const partId = Number(btn.dataset.partId);
+        state.partQuoteDetailOpen.delete(partId);
+        patchPartSubviews(partId);
+        return;
+      }
+
+      if (action === "open-quote-in-library") {
+        const partId = Number(btn.dataset.partId);
+        const idx = Number(btn.dataset.quoteIdx);
+        const found = findPartInPaper(state.currentPaper, partId);
+        if (!found) return;
+        const items = getInlineQuoteBadgeItems(found.part);
+        const item = items[idx];
+        if (!item) return;
+        callbacks.onOpenLibraryVerifyQuote(item.matched_doc_id || "", item.quote || "");
+        return;
+      }
+
+      if (action === "suggest-part-readings") {
+        const partId = Number(btn.dataset.partId);
+        await runPartSuggestReadings(partId);
+        return;
+      }
+
+      if (action === "close-suggest-drawer") {
+        const partId = Number(btn.dataset.partId);
+        const entry = state.partSuggestedReadings.get(partId);
+        if (entry) {
+          state.partSuggestedReadings.set(partId, { ...entry, open: false });
+          patchPartSubviews(partId);
+        }
+        return;
+      }
+
+      if (action === "open-suggest-in-library") {
+        const partId = Number(btn.dataset.partId);
+        const entry = state.partSuggestedReadings.get(partId);
+        callbacks.onOpenLibrarySuggestions(partId, entry?.data || null);
+        return;
+      }
+
+      if (action === "attach-suggested-reading") {
+        const partId = Number(btn.dataset.partId);
+        const suggIdx = Number(btn.dataset.suggIdx);
+        const scopeType = btn.dataset.scopeType || "part";
+        const found = findPartInPaper(state.currentPaper, partId);
+        const entry = state.partSuggestedReadings.get(partId);
+        const sugg = entry?.data?.suggestions?.[suggIdx];
+        if (!found || !sugg || !sugg.attach_payload) return;
+
+        let scopeId = found.part.id;
+        if (scopeType === "paragraph") scopeId = found.paragraph.id;
+        else if (scopeType === "section") scopeId = found.section.id;
+        else if (scopeType === "paper") scopeId = paperId;
+
+        btn.disabled = true;
+        try {
+          await flushPendingAutosaves();
+          await api.attachReading(paperId, {
+            ...sugg.attach_payload,
+            scope_type: scopeType,
+            scope_id: scopeId,
+          });
+          sugg.already_attached = true;
+          if (!Array.isArray(sugg.attached_scopes)) sugg.attached_scopes = [];
+          if (!sugg.attached_scopes.includes(scopeType)) {
+            sugg.attached_scopes.push(scopeType);
+          }
+          await callbacks.onReloadPaper(paperId);
+          showToast(`Attached suggested passage to ${scopeType}.`, "success");
+        } finally {
+          btn.disabled = false;
+        }
         return;
       }
 
@@ -1389,10 +2620,14 @@ export function attachEditorEvents() {
             mergePartFromServer(partId, res.part);
             state.dismissedRedCritiques.delete(partId);
             state.openCritiques.add(partId);
+            state.partEvaluations.delete(partId);
             patchPartSubviews(partId);
+            if (state.openHistory.has(partId)) {
+              loadPartEvaluationHistory(partId, true);
+            }
             showToast(
               `Accuracy graded: ${(res.part.accuracy_status || "").toUpperCase()}`,
-               "success"
+              "success"
             );
           }
         } finally {
@@ -1427,27 +2662,7 @@ export function attachEditorEvents() {
 
       if (action === "load-part-evaluations") {
         const partId = Number(btn.dataset.partId);
-        const container = document.querySelector(`[data-eval-history="${partId}"]`);
-        if (!container) return;
-        const res = await api.listPartEvaluations(partId);
-        const evals = res.evaluations || [];
-        if (evals.length === 0) {
-          container.innerHTML = `<div style="font-size: 11.5px; margin-top: 6px;">No evaluation history recorded yet.</div>`;
-        } else {
-          container.innerHTML = `<div style="margin-top: 8px; padding-top: 6px; border-top: 1px dashed rgba(0,0,0,0.12); font-size: 11.5px;">
-            <strong>Evaluation Runs (${evals.length}):</strong>
-            <ul class="coach-bullets">
-              ${evals
-                .map(
-                  (evItem) =>
-                    `<li><strong>${escapeHtml(evItem.status.toUpperCase())}</strong> (${escapeHtml(
-                      evItem.provider
-                    )}/${escapeHtml(evItem.model)}) &mdash; ${escapeHtml(evItem.summary)}</li>`
-                )
-                .join("")}
-            </ul>
-          </div>`;
-        }
+        await togglePartHistory(partId);
         return;
       }
 
