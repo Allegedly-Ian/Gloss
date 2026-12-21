@@ -265,6 +265,39 @@ test("embedded quoted questions, ellipses, and trailing unpunctuated clauses seg
   ]);
 });
 
+test("Unicode initials, ordinals, superscripts, App. A., and quoted single-letter boundaries match Python parity", () => {
+  assertSentenceParity("This appeared on May 1st. Next came Clarke's reply.", [
+    "This appeared on May 1st.",
+    "Next came Clarke's reply.",
+  ]);
+  assertSentenceParity("\u00c9. Cartan developed torsion geometry.", [
+    "\u00c9. Cartan developed torsion geometry.",
+  ]);
+  assertSentenceParity("St. \u00c9tienne wrote widely.", [
+    "St. \u00c9tienne wrote widely.",
+  ]);
+  assertSentenceParity("\u03bf\u1f50\u03c3\u03af\u03b1.", [
+    "\u03bf\u1f50\u03c3\u03af\u03b1.",
+  ]);
+  assertSentenceParity("Spacetime is curved.\u00b2 Einstein agreed.", [
+    "Spacetime is curved.",
+    "\u00b2 Einstein agreed.",
+  ]);
+  assertSentenceParity("(See M.) Maudlin disagrees.", [
+    "(See M.)",
+    "Maudlin disagrees.",
+  ]);
+  assertSentenceParity('He named the region "A." W. V. O. Quine disagreed.', [
+    'He named the region "A."',
+    "W. V. O. Quine disagreed.",
+  ]);
+  assertSentenceParity("See App. A.", ["See App. A."]);
+  assertSentenceParity("See App. A. However, the proof omits torsion.", [
+    "See App. A.",
+    "However, the proof omits torsion.",
+  ]);
+});
+
 test("isBoundaryTrigger detects boundary punctuation and suppresses delete/undo/redo events", () => {
   for (const mark of [".", "?", "!", ";", ":", "\u2014"]) {
     assert.equal(
