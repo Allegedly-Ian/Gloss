@@ -1,10 +1,146 @@
 /**
- * Live Assembled Manuscript preview (Clean vs Annotated + PDF Library Footnotes)
- * & one-click Markdown / LaTeX / JSON export triggers.
+ * Right Companion Pane controller:
+ * - Live Assembled Manuscript preview (Clean vs Annotated + PDF Library Footnotes,
+ *   synchronized active-Part highlight & smooth scroll, click-to-focus reverse sync)
+ * - Pinned PDF Library Reading workbench (reading switcher, escaped page-marked passages,
+ *   selection-based & click-to-insert exact quotation + printed page locator)
+ * - One-click Markdown / LaTeX / JSON export triggers.
  */
 
 import { api } from "./api.js";
-import { escapeHtml, extractDirectQuotes, flushPendingAutosaves, state } from "./state.js";
+import {
+  escapeHtml,
+  extractDirectQuotes,
+  findPartInPaper,
+  flushPendingAutosaves,
+  getOrderedPartRefs,
+  listPaperScopes,
+  setCompanionMode,
+  setPinnedReadingId,
+  showToast,
+  state,
+  syncPinnedReading,
+} from "./state.js";
+import {
+  findSelectionLocator,
+  parseReadingPassages,
+  renderReadingPassagesHtml,
+} from "./workbench_helpers.js";
+
+let msCallbacks = {
+  onFocusPart: () => {},
+  onInsertQuote: () => {},
+  onOpenLibrary: () => {},
+  onCompanionModeChanged: () => {},
+};
+
+let lastReadingSelection = { readingId: null, text: "", locator: "" };
+
+export function configureManuscriptCallbacks(cbs) {
+  msCallbacks = { ...msCallbacks, ...cbs };
+}
+
+function resolveDisplayActivePart(paper) {
+  if (!paper) return null;
+  if (state.focusedPartId) {
+    const found = findPartInPaper(paper, state.focusedPartId);
+    if (found) return found;
+  }
+  const ordered = getOrderedPartRefs(paper);
+  return ordered.length > 0 ? ordered[0] : null;
+}
+
+function describeReadingScope(paper, scopeType, scopeId) {
+  const scopes = listPaperScopes(paper);
+  const found = scopes.find(
+    (s) => s.scope_type === scopeType && Number(s.scope_id) === Number(scopeId)
+  );
+  return found ? found.label.trim() : `${scopeType} #${scopeId}`;
+}
+
+export function updateCompanionActivePartBadge() {
+  const activeRef = resolveDisplayActivePart(state.currentPaper);
+  const badge = document.getElementById("companion-active-part-badge");
+  if (badge) {
+    badge.textContent = activeRef ? `Active: Part ${activeRef.code}` : "";
+  }
+  const targetBadge = document.querySelector("[data-pinned-target-label]");
+  if (targetBadge) {
+    targetBadge.textContent = activeRef
+      ? `Insert into Part ${activeRef.code}`
+      : "No Part selected";
+  }
+}
+
+export function syncCompanionModeUi() {
+  const mode = state.companionMode === "reading" ? "reading" : "manuscript";
+  document.querySelectorAll("[data-companion-mode]").forEach((btn) => {
+    const active = btn.dataset.companionMode === mode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  const msView = document.getElementById("companion-manuscript-view");
+  const readView = document.getElementById("companion-reading-view");
+  if (msView) msView.classList.toggle("hidden", mode !== "manuscript");
+  if (readView) readView.classList.toggle("hidden", mode !== "reading");
+  updateCompanionActivePartBadge();
+}
+
+/**
+ * Highlight the active Part in the Live Manuscript preview and smoothly scroll
+ * `#manuscript-pane` without stealing textarea focus or crashing on empty Parts.
+ */
+export function syncManuscriptActivePart(
+  partId = state.focusedPartId,
+  { scroll = true, behavior = "smooth" } = {}
+) {
+  updateCompanionActivePartBadge();
+  const pane = document.getElementById("manuscript-pane");
+  const root = document.getElementById("manuscript-preview-root");
+  if (!pane || !root) return false;
+
+  root.querySelectorAll(".is-active-part").forEach((node) => {
+    if (partId == null || Number(node.dataset.msPartId) !== Number(partId)) {
+      node.classList.remove("is-active-part");
+    }
+  });
+
+  if (partId === null || partId === undefined) return false;
+  const target = root.querySelector(`[data-ms-part-id="${Number(partId)}"]`);
+  if (!target) return false;
+  target.classList.add("is-active-part");
+
+  if (
+    scroll &&
+    state.viewMode === "split" &&
+    state.companionMode === "manuscript" &&
+    typeof pane.getBoundingClientRect === "function" &&
+    typeof target.getBoundingClientRect === "function"
+  ) {
+    const paneRect = pane.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    if (paneRect.height > 0) {
+      const marginTop = 72;
+      const marginBottom = 80;
+      const outAbove = targetRect.top < paneRect.top + marginTop;
+      const outBelow = targetRect.bottom > paneRect.bottom - marginBottom;
+      if (outAbove || outBelow) {
+        const delta =
+          targetRect.top -
+          paneRect.top -
+          Math.max(56, (paneRect.height - targetRect.height) / 2);
+        const nextTop = Math.max(0, pane.scrollTop + delta);
+        if (typeof pane.scrollTo === "function") {
+          pane.scrollTo({ top: nextTop, behavior });
+        } else {
+          pane.scrollTop = nextTop;
+        }
+      }
+    }
+  }
+
+  return true;
+}
 
 function formatLocator(raw) {
   const clean = String(raw || "").trim().replace(/\s+/g, " ");
@@ -175,19 +311,21 @@ function createFootnoteCollector(paper) {
   return { entries, collectForPart, collectForScope, renderMarkers };
 }
 
-export function renderManuscriptPreview() {
+export function renderManuscriptPreview({ syncScroll = false } = {}) {
   const root = document.getElementById("manuscript-preview-root");
   if (!root) return;
 
   const paper = state.currentPaper;
   if (!paper) {
     root.innerHTML = `<p style="color: var(--ink-muted); text-align: center;">No paper loaded.</p>`;
+    updateCompanionActivePartBadge();
     return;
   }
 
   const includePlaceholders = state.includePlaceholders;
   const annotated = state.exportMode === "annotated";
   const footnotes = state.includeFootnotes ? createFootnoteCollector(paper) : null;
+  const activePartId = state.focusedPartId != null ? Number(state.focusedPartId) : null;
   const html = [];
 
   html.push(`<h1 class="ms-title">${escapeHtml(paper.title || "Untitled Paper")}</h1>`);
@@ -273,8 +411,9 @@ export function renderManuscriptPreview() {
                 )}</div>`
               : "";
 
+          const isActiveCls = activePartId === Number(pt.id) ? " is-active-part" : "";
           partHtmls.push(`
-            <div class="ms-annotated-part" data-ms-part-id="${pt.id}">
+            <div class="ms-annotated-part${isActiveCls}" data-ms-part-id="${pt.id}" title="Click to focus Part ${code} in editor">
               <div class="ms-annotated-part-meta">
                 <span class="ms-annotated-code">Part ${code}</span>
                 <span class="ms-annotated-tag status-${escapeHtml(st)}">${escapeHtml(
@@ -363,7 +502,10 @@ export function renderManuscriptPreview() {
               ptNums.forEach((n) => paraSeenNums.add(n));
               markers = footnotes.renderMarkers(ptNums);
             }
-            partSpans.push(`<span class="${cls}" data-ms-part-id="${pt.id}">${inner}${markers}</span>`);
+            const isActiveCls = activePartId === Number(pt.id) ? " is-active-part" : "";
+            partSpans.push(
+              `<span class="${cls}${isActiveCls}" data-ms-part-id="${pt.id}" title="Click to focus this Part in editor">${inner}${markers}</span>`
+            );
           }
         }
         if (partSpans.length > 0) {
@@ -437,6 +579,247 @@ export function renderManuscriptPreview() {
   }
 
   root.innerHTML = html.join("");
+  updateCompanionActivePartBadge();
+  if (syncScroll) {
+    syncManuscriptActivePart(state.focusedPartId, { scroll: true });
+  }
+}
+
+export function renderPinnedReadingPane() {
+  const root = document.getElementById("pinned-reading-root");
+  if (!root) return;
+
+  const paper = state.currentPaper;
+  if (!paper) {
+    root.innerHTML = `<div class="pinned-empty-state">No paper loaded.</div>`;
+    return;
+  }
+
+  const readings = Array.isArray(paper.readings) ? paper.readings : [];
+  const pinned = syncPinnedReading(paper);
+  const activeRef = resolveDisplayActivePart(paper);
+  const activeCode = activeRef ? activeRef.code : "";
+
+  if (!pinned || readings.length === 0) {
+    root.innerHTML = `
+      <div class="pinned-reading-empty-card">
+        <h3 class="pinned-empty-title">No Attached Readings Yet</h3>
+        <p class="pinned-empty-copy">
+          Attach page ranges, concordances, or search excerpts from your PDF Library to read them side-by-side here and insert exact quotations with printed page locators straight into your active Part box.
+        </p>
+        <button class="btn btn-primary" type="button" data-workbench-action="open-library">
+          Open Readings &amp; PDF Library
+        </button>
+      </div>
+    `;
+    return;
+  }
+
+  const optionsHtml = readings
+    .map((r) => {
+      const selected = Number(r.id) === Number(pinned.id) ? "selected" : "";
+      const title = r.doc_title || r.doc_id || `Reading #${r.id}`;
+      const loc = r.locator ? ` (${r.locator})` : "";
+      return `<option value="${r.id}" ${selected}>${escapeHtml(`${title}${loc}`)}</option>`;
+    })
+    .join("");
+
+  const scopeLabel = describeReadingScope(paper, pinned.scope_type, pinned.scope_id);
+  const passagesHtml = renderReadingPassagesHtml(pinned, { activePartCode: activeCode });
+
+  root.innerHTML = `
+    <div class="pinned-reading-toolbar">
+      <div class="pinned-reading-picker-row">
+        <label for="pinned-reading-select" class="sr-only">Pinned Reading</label>
+        <select id="pinned-reading-select" class="form-select pinned-reading-select" aria-label="Select pinned reading">
+          ${optionsHtml}
+        </select>
+        <button
+          id="insert-selected-quote-btn"
+          class="btn btn-primary"
+          type="button"
+          data-workbench-action="insert-selected-quote"
+          title="Highlight exact text below and click to insert quotation + printed page locator at the active Part cursor"
+        >Insert Selected Quote</button>
+        <button
+          class="btn btn-light"
+          type="button"
+          data-workbench-action="open-library"
+          title="Open Readings &amp; PDF Library drawer"
+        >Library</button>
+      </div>
+      <div class="pinned-reading-meta-row">
+        <div class="pinned-reading-source-meta">
+          <strong>${escapeHtml(pinned.doc_title || pinned.doc_id || "Reading")}</strong>
+          ${pinned.doc_id ? `<code>${escapeHtml(pinned.doc_id)}</code>` : ""}
+          ${pinned.locator ? `<span>&middot; ${escapeHtml(pinned.locator)}</span>` : ""}
+          <span>&middot; ${escapeHtml(scopeLabel)}</span>
+        </div>
+        <span class="pinned-target-pill" data-pinned-target-label>${escapeHtml(
+          activeCode ? `Insert into Part ${activeCode}` : "No Part selected"
+        )}</span>
+      </div>
+      <div class="pinned-reading-hint">
+        Highlight any exact phrase below and click <strong>Insert Selected Quote</strong>, or click <strong>Insert Quote</strong> on any page-marked block.
+      </div>
+    </div>
+    <div class="pinned-passages-list" id="pinned-passages-list">
+      ${passagesHtml}
+    </div>
+  `;
+}
+
+export function renderCompanionPane({ syncScroll = false } = {}) {
+  syncCompanionModeUi();
+  renderManuscriptPreview({
+    syncScroll: syncScroll && state.companionMode === "manuscript",
+  });
+  if (state.companionMode === "reading") {
+    renderPinnedReadingPane();
+  }
+}
+
+function captureCurrentReadingSelection(pinnedRoot, pinnedReading) {
+  if (!pinnedRoot || !pinnedReading || typeof window === "undefined") return null;
+  const sel = window.getSelection?.();
+  if (!sel || sel.isCollapsed) return null;
+  const raw = String(sel.toString() || "").replace(/\s+/g, " ").trim();
+  if (!raw) return null;
+  const anchorNode = sel.anchorNode;
+  const focusNode = sel.focusNode;
+  const inside =
+    (anchorNode && pinnedRoot.contains(anchorNode)) ||
+    (focusNode && pinnedRoot.contains(focusNode));
+  if (!inside) return null;
+
+  let locator = "";
+  const candidateEl =
+    anchorNode && anchorNode.nodeType === 1 ? anchorNode : anchorNode?.parentElement;
+  const card = candidateEl?.closest?.("[data-passage-locator]");
+  if (card && card.dataset.passageLocator) {
+    locator = card.dataset.passageLocator;
+  } else {
+    const passages = parseReadingPassages(
+      pinnedReading.content_text || "",
+      pinnedReading.locator || ""
+    );
+    locator = findSelectionLocator(raw, passages, pinnedReading.locator || "");
+  }
+  return { readingId: pinnedReading.id, text: raw, locator };
+}
+
+export function attachManuscriptEvents() {
+  const pane = document.getElementById("manuscript-pane");
+  if (!pane) return;
+
+  pane.addEventListener("click", (ev) => {
+    const modeBtn = ev.target.closest("[data-companion-mode]");
+    if (modeBtn) {
+      const nextMode = setCompanionMode(modeBtn.dataset.companionMode);
+      msCallbacks.onCompanionModeChanged(nextMode);
+      renderCompanionPane({ syncScroll: nextMode === "manuscript" });
+      return;
+    }
+
+    const msPartEl = ev.target.closest("#manuscript-preview-root [data-ms-part-id]");
+    if (msPartEl) {
+      const selText = window.getSelection?.()?.toString?.().trim() || "";
+      if (selText) return;
+      const partId = Number(msPartEl.dataset.msPartId);
+      if (partId) {
+        msCallbacks.onFocusPart(partId);
+      }
+    }
+  });
+
+  const pinnedRoot = document.getElementById("pinned-reading-root");
+  if (pinnedRoot) {
+    const recordSel = () => {
+      const pinned = syncPinnedReading(state.currentPaper);
+      if (!pinned) return;
+      const captured = captureCurrentReadingSelection(pinnedRoot, pinned);
+      if (captured) {
+        lastReadingSelection = captured;
+      }
+    };
+
+    pinnedRoot.addEventListener("mouseup", recordSel);
+    pinnedRoot.addEventListener("keyup", recordSel);
+
+    // Keep text selection alive when clicking "Insert Selected Quote".
+    pinnedRoot.addEventListener("mousedown", (ev) => {
+      const selBtn = ev.target.closest('[data-workbench-action="insert-selected-quote"]');
+      if (selBtn) {
+        recordSel();
+        ev.preventDefault();
+      }
+    });
+
+    pinnedRoot.addEventListener("change", (ev) => {
+      if (ev.target.id === "pinned-reading-select") {
+        setPinnedReadingId(Number(ev.target.value));
+        lastReadingSelection = { readingId: null, text: "", locator: "" };
+        renderPinnedReadingPane();
+      }
+    });
+
+    pinnedRoot.addEventListener("click", (ev) => {
+      const actBtn = ev.target.closest("[data-workbench-action]");
+      if (!actBtn) return;
+      const action = actBtn.dataset.workbenchAction;
+
+      if (action === "open-library") {
+        msCallbacks.onOpenLibrary();
+        return;
+      }
+
+      const pinned = syncPinnedReading(state.currentPaper);
+      if (!pinned) {
+        showToast("Attach and pin a reading extract first.", "info");
+        return;
+      }
+
+      if (action === "insert-passage-quote") {
+        const idx = Number(actBtn.dataset.passageIndex);
+        const passages = parseReadingPassages(pinned.content_text || "", pinned.locator || "");
+        const block = passages[idx];
+        if (!block || !block.text) {
+          showToast("Passage block is empty.", "info");
+          return;
+        }
+        msCallbacks.onInsertQuote(block.text, {
+          source: pinned.doc_title || pinned.doc_id || "",
+          docTitle: pinned.doc_title || "",
+          docId: pinned.doc_id || "",
+          locator: block.locator || pinned.locator || "",
+        });
+        return;
+      }
+
+      if (action === "insert-selected-quote") {
+        const live = captureCurrentReadingSelection(pinnedRoot, pinned);
+        const chosen =
+          live ||
+          (lastReadingSelection.readingId === pinned.id && lastReadingSelection.text
+            ? lastReadingSelection
+            : null);
+        if (!chosen || !chosen.text) {
+          showToast(
+            "Highlight a phrase in the pinned reading first, or click Insert Quote on a passage block.",
+            "info"
+          );
+          return;
+        }
+        lastReadingSelection = { readingId: null, text: "", locator: "" };
+        msCallbacks.onInsertQuote(chosen.text, {
+          source: pinned.doc_title || pinned.doc_id || "",
+          docTitle: pinned.doc_title || "",
+          docId: pinned.doc_id || "",
+          locator: chosen.locator || pinned.locator || "",
+        });
+      }
+    });
+  }
 }
 
 export async function triggerDownloadExport(format) {

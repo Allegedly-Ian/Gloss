@@ -23,6 +23,7 @@
           <label for="paper-select" class="sr-only">Active Paper</label>
           <select id="paper-select" class="paper-select" aria-label="Select paper"></select>
           <button id="new-paper-btn" class="btn btn-subtle" type="button" title="Create a new paper">+ New</button>
+          <button id="duplicate-paper-btn" class="btn btn-subtle" type="button" title="Duplicate active paper (outline, drafts, and readings)">Duplicate</button>
           <button id="import-outline-btn" class="btn btn-subtle" type="button" title="Import Markdown or JSON outline">Import</button>
           <button id="parse-outline-btn" class="btn btn-subtle" type="button" title="Parse messy raw notes or outlines into boxes with preview">Parse Notes</button>
           <button id="load-sample-btn" class="btn btn-subtle" type="button" title="Choose a physics-to-metaphysics philosophy template">Templates</button>
@@ -80,6 +81,26 @@
         <span id="autosave-indicator" class="status-indicator">Saved</span>
         <span class="status-sep">&middot;</span>
         <span id="scheduler-status-pill" class="status-indicator">Hourly Accuracy: checking&hellip;</span>
+        <span class="status-sep">&middot;</span>
+        <div class="sweep-preview-wrap">
+          <button
+            id="sweep-preview-btn"
+            class="btn btn-light sweep-preview-trigger"
+            type="button"
+            aria-expanded="false"
+            aria-controls="sweep-preview-popover"
+            title="Inspect dirty vs cached Parts before running an Accuracy Sweep"
+          >
+            <span>Sweep Preview</span>
+            <span id="sweep-dirty-badge" class="sweep-dirty-badge">0</span>
+          </button>
+          <div
+            id="sweep-preview-popover"
+            class="sweep-preview-popover hidden"
+            role="dialog"
+            aria-label="Hourly Accuracy Sweep Preview"
+          ></div>
+        </div>
       </div>
     </div>
 
@@ -100,30 +121,56 @@
         <div id="outline-editor-root" class="outline-editor-root"></div>
       </main>
 
-      <!-- Right Live Assembled Manuscript Preview (visible in Split & Manuscript views) -->
-      <section id="manuscript-pane" class="manuscript-pane" aria-label="Assembled manuscript preview">
-        <div class="manuscript-toolbar">
-          <div class="manuscript-toolbar-left">
-            <h2 class="pane-heading">Assembled Manuscript</h2>
-            <div class="export-mode-group" role="group" aria-label="Export mode">
-              <button class="export-mode-btn active" data-export-mode="clean" type="button" aria-pressed="true">Clean</button>
-              <button class="export-mode-btn" data-export-mode="annotated" type="button" aria-pressed="false">Annotated</button>
-            </div>
-            <label class="checkbox-inline">
-              <input type="checkbox" id="include-footnotes-toggle" />
-              <span>Library Footnotes</span>
-            </label>
-            <label class="checkbox-inline">
-              <input type="checkbox" id="include-placeholders-toggle" />
-              <span>Show <code>[TODO]</code></span>
-            </label>
+      <!-- Right Companion Pane: Live Assembled Manuscript or Pinned PDF Library Reading -->
+      <section id="manuscript-pane" class="manuscript-pane" aria-label="Companion workbench pane">
+        <div class="companion-mode-bar" role="tablist" aria-label="Right companion pane mode">
+          <div class="companion-tabs">
+            <button
+              class="companion-tab active"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              data-companion-mode="manuscript"
+            >Live Manuscript</button>
+            <button
+              class="companion-tab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              data-companion-mode="reading"
+            >Pinned Reading</button>
           </div>
-          <div class="manuscript-toolbar-right">
-            <button id="ms-export-md-btn" class="btn btn-subtle" type="button">Download .md</button>
-            <button id="ms-export-tex-btn" class="btn btn-subtle" type="button">Download .tex</button>
-          </div>
+          <span id="companion-active-part-badge" class="companion-active-part-badge"></span>
         </div>
-        <article id="manuscript-preview-root" class="manuscript-sheet"></article>
+
+        <div id="companion-manuscript-view" class="companion-panel">
+          <div class="manuscript-toolbar">
+            <div class="manuscript-toolbar-left">
+              <h2 class="pane-heading">Assembled Manuscript</h2>
+              <div class="export-mode-group" role="group" aria-label="Export mode">
+                <button class="export-mode-btn active" data-export-mode="clean" type="button" aria-pressed="true">Clean</button>
+                <button class="export-mode-btn" data-export-mode="annotated" type="button" aria-pressed="false">Annotated</button>
+              </div>
+              <label class="checkbox-inline">
+                <input type="checkbox" id="include-footnotes-toggle" />
+                <span>Library Footnotes</span>
+              </label>
+              <label class="checkbox-inline">
+                <input type="checkbox" id="include-placeholders-toggle" />
+                <span>Show <code>[TODO]</code></span>
+              </label>
+            </div>
+            <div class="manuscript-toolbar-right">
+              <button id="ms-export-md-btn" class="btn btn-subtle" type="button">Download .md</button>
+              <button id="ms-export-tex-btn" class="btn btn-subtle" type="button">Download .tex</button>
+            </div>
+          </div>
+          <article id="manuscript-preview-root" class="manuscript-sheet"></article>
+        </div>
+
+        <div id="companion-reading-view" class="companion-panel hidden" aria-label="Pinned reading workbench">
+          <div id="pinned-reading-root" class="pinned-reading-root"></div>
+        </div>
       </section>
 
       <!-- Slide-over / Docked Readings & PDF Library Drawer -->

@@ -82,6 +82,10 @@ export const api = {
     requestJson("POST", `/api/papers/${paperId}/parse-outline`, { body: payload }),
   getPaper: (paperId) => requestJson("GET", `/api/papers/${paperId}`),
   getPaperDiagnostics: (paperId) => requestJson("GET", `/api/papers/${paperId}/diagnostics`),
+  getPaperAccuracyPreview: (paperId) =>
+    requestJson("GET", `/api/papers/${paperId}/accuracy-preview`),
+  duplicatePaper: (paperId, payload = {}) =>
+    requestJson("POST", `/api/papers/${paperId}/duplicate`, { body: payload }),
   updatePaper: (paperId, patch) => requestJson("PATCH", `/api/papers/${paperId}`, { body: patch }),
   deletePaper: (paperId) => requestJson("DELETE", `/api/papers/${paperId}`),
 
@@ -109,8 +113,13 @@ export const api = {
     requestJson("POST", `/api/paragraphs/${paragraphId}/parts`, { body: payload }),
   updatePart: (partId, patch) =>
     requestJson("PATCH", `/api/parts/${partId}`, { body: patch }),
-  movePart: (partId, direction) =>
-    requestJson("POST", `/api/parts/${partId}/move`, { body: { direction } }),
+  movePart: (partId, directionOrPayload) => {
+    const body =
+      typeof directionOrPayload === "object" && directionOrPayload !== null
+        ? directionOrPayload
+        : { direction: directionOrPayload };
+    return requestJson("POST", `/api/parts/${partId}/move`, { body });
+  },
   splitPart: (partId, payload = {}) =>
     requestJson("POST", `/api/parts/${partId}/split`, { body: payload }),
   mergePart: (partId, payload) =>

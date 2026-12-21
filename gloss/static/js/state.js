@@ -12,10 +12,18 @@ export const state = {
   pendingSweepReload: false,
 
   viewMode: "outline", // "outline" | "split" | "manuscript"
+  companionMode: "manuscript", // "manuscript" | "reading"
+  pinnedReadingId: null, // reading.id currently pinned in Split View companion pane
   includePlaceholders: false,
   exportMode: "clean", // "clean" | "annotated"
   includeFootnotes: false,
   templates: [],
+
+  sweepPreviewOpen: false,
+  sweepPreviewLoading: false,
+  sweepPreviewData: null,
+  sweepPreviewError: null,
+  openMovePartId: null, // partId whose cross-paragraph Move to Paragraph panel is open
 
   libraryDrawerOpen: false,
   libraryTab: "attached", // "attached" | "browse"
@@ -64,20 +72,64 @@ export function escapeHtml(str) {
 }
 
 export function showToast(message, kind = "info", durationMs = 4200) {
+  if (typeof document === "undefined") return;
   const container = document.getElementById("toast-container");
   if (!container) return;
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
   el.textContent = message;
   container.appendChild(el);
-  window.setTimeout(() => {
+  globalThis.setTimeout(() => {
     el.remove();
   }, durationMs);
 }
 
 export function setAutosaveStatus(label) {
+  if (typeof document === "undefined") return;
   const el = document.getElementById("autosave-indicator");
   if (el) el.textContent = label;
+}
+
+export function setCompanionMode(mode) {
+  state.companionMode = mode === "reading" ? "reading" : "manuscript";
+  return state.companionMode;
+}
+
+export function setPinnedReadingId(readingId) {
+  if (readingId === null || readingId === undefined || readingId === "") {
+    state.pinnedReadingId = null;
+    return null;
+  }
+  const num = Number(readingId);
+  state.pinnedReadingId = Number.isInteger(num) && num > 0 ? num : null;
+  return state.pinnedReadingId;
+}
+
+export function resolvePinnedReading(paper = state.currentPaper, preferredId = state.pinnedReadingId) {
+  const readings = Array.isArray(paper?.readings) ? paper.readings : [];
+  if (readings.length === 0) return null;
+  if (preferredId !== null && preferredId !== undefined) {
+    const match = readings.find((r) => Number(r.id) === Number(preferredId));
+    if (match) return match;
+  }
+  return readings[0];
+}
+
+export function syncPinnedReading(paper = state.currentPaper) {
+  const resolved = resolvePinnedReading(paper, state.pinnedReadingId);
+  state.pinnedReadingId = resolved ? Number(resolved.id) : null;
+  return resolved;
+}
+
+export function pinReadingInState(readingId, { switchToReading = true } = {}) {
+  setPinnedReadingId(readingId);
+  if (switchToReading) {
+    setCompanionMode("reading");
+  }
+  return {
+    companionMode: state.companionMode,
+    pinnedReadingId: state.pinnedReadingId,
+  };
 }
 
 export function findPartInPaper(paper, partId) {
@@ -351,6 +403,7 @@ export function replacePartInState(updatedPart) {
           }
         }
         para.job_rollup = computeParagraphJobRollup(para.parts || []);
+        para.rollup = para.job_rollup;
         recomputePaperTallies();
         return;
       }
@@ -425,9 +478,9 @@ export function scheduleAutosave(key, fn, delayMs = AUTOSAVE_DEBOUNCE_MS) {
   const gen = state.autosaveGeneration;
   setAutosaveStatus("Saving…");
   if (state.autosaveTimers.has(key)) {
-    window.clearTimeout(state.autosaveTimers.get(key).timerId);
+    globalThis.clearTimeout(state.autosaveTimers.get(key).timerId);
   }
-  const timerId = window.setTimeout(() => {
+  const timerId = globalThis.setTimeout(() => {
     const entry = state.autosaveTimers.get(key);
     state.autosaveTimers.delete(key);
     if (entry && entry.gen === state.autosaveGeneration) {
@@ -439,7 +492,7 @@ export function scheduleAutosave(key, fn, delayMs = AUTOSAVE_DEBOUNCE_MS) {
 
 export function cancelAutosaveTimer(key) {
   if (state.autosaveTimers.has(key)) {
-    window.clearTimeout(state.autosaveTimers.get(key).timerId);
+    globalThis.clearTimeout(state.autosaveTimers.get(key).timerId);
     state.autosaveTimers.delete(key);
     if (!hasPendingAutosaves()) {
       setAutosaveStatus("Saved");
@@ -453,7 +506,7 @@ export async function flushAutosaveKeys(keys) {
     if (state.autosaveTimers.has(key)) {
       const entry = state.autosaveTimers.get(key);
       state.autosaveTimers.delete(key);
-      window.clearTimeout(entry.timerId);
+      globalThis.clearTimeout(entry.timerId);
       if (entry.gen === state.autosaveGeneration) {
         launchAutosaveTask(key, entry.fn, entry.gen);
       }
@@ -473,7 +526,7 @@ export async function flushPendingAutosaves() {
       const pending = Array.from(state.autosaveTimers.entries());
       state.autosaveTimers.clear();
       for (const [key, entry] of pending) {
-        window.clearTimeout(entry.timerId);
+        globalThis.clearTimeout(entry.timerId);
         if (entry.gen === state.autosaveGeneration) {
           launchAutosaveTask(key, entry.fn, entry.gen);
         }
@@ -488,7 +541,7 @@ export async function flushPendingAutosaves() {
 export function discardPendingAutosaves() {
   state.autosaveGeneration += 1;
   for (const entry of state.autosaveTimers.values()) {
-    window.clearTimeout(entry.timerId);
+    globalThis.clearTimeout(entry.timerId);
   }
   state.autosaveTimers.clear();
   setAutosaveStatus("Saved");
@@ -496,7 +549,7 @@ export function discardPendingAutosaves() {
 
 export function clearAllCoachTimers() {
   for (const timer of state.partCoachTimers.values()) {
-    window.clearTimeout(timer);
+    globalThis.clearTimeout(timer);
   }
   state.partCoachTimers.clear();
   for (const ctrl of state.partCoachAbort.values()) {

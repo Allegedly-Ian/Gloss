@@ -4,12 +4,20 @@
  */
 
 import { api } from "./api.js";
-import { renderManuscriptPreview } from "./manuscript.js";
+import {
+  renderCompanionPane,
+  renderManuscriptPreview,
+  syncManuscriptActivePart,
+} from "./manuscript.js";
 import {
   countAcademicSentences,
   formatSentenceMeter,
   isBoundaryTrigger,
 } from "./sentences.js";
+import {
+  formatQuotedCitationInsertion,
+  insertTextAtCursor,
+} from "./workbench_helpers.js";
 import {
   cancelAutosaveTimer,
   clearAllCoachTimers,
@@ -35,9 +43,12 @@ import {
 
 const COACH_DEBOUNCE_MS = 650;
 
+const partDraftSelection = new Map(); // partId -> { start, end }
+
 let callbacks = {
   onReloadPaper: async () => {},
   onReloadPaperList: async () => {},
+  onDuplicatePaper: async () => {},
   onOpenLibraryForScope: () => {},
   onOpenLibrarySuggestions: () => {},
   onOpenLibraryVerifyQuote: () => {},
@@ -51,6 +62,44 @@ export function configureEditorCallbacks(cbs) {
   callbacks = { ...callbacks, ...cbs };
 }
 
+function isPartModifiedSinceLastGrade(part) {
+  if (!part) return false;
+  const st = part.accuracy_status || "ungraded";
+  if (st !== "green" && st !== "yellow" && st !== "red") return false;
+  if (!String(part.draft_text || "").trim()) return false;
+  if (typeof part.modified_since_last_grade === "boolean") {
+    return part.modified_since_last_grade;
+  }
+  return Boolean(part.accuracy_stale);
+}
+
+export function computeClientDirtyCount(paper) {
+  if (!paper) return 0;
+  let dirty = 0;
+  for (const ref of getOrderedPartRefs(paper)) {
+    const pt = ref.part;
+    if (!String(pt.draft_text || "").trim()) continue;
+    const st = pt.accuracy_status || "ungraded";
+    if (st !== "green" && st !== "yellow" && st !== "red") {
+      dirty += 1;
+    } else if (isPartModifiedSinceLastGrade(pt) || pt.accuracy_stale) {
+      dirty += 1;
+    }
+  }
+  return dirty;
+}
+
+export function updateSweepDirtyBadge(explicitCount = null) {
+  const badge = document.getElementById("sweep-dirty-badge");
+  if (!badge) return;
+  const count =
+    typeof explicitCount === "number" && Number.isFinite(explicitCount)
+      ? Math.max(0, Math.trunc(explicitCount))
+      : computeClientDirtyCount(state.currentPaper);
+  badge.textContent = String(count);
+  badge.classList.toggle("has-dirty", count > 0);
+}
+
 export function renderStatusStrip() {
   const strip = document.getElementById("paper-stats-strip");
   const badge = document.getElementById("readings-count-badge");
@@ -59,6 +108,7 @@ export function renderStatusStrip() {
   if (!paper) {
     strip.textContent = "No paper selected.";
     if (badge) badge.textContent = "0";
+    updateSweepDirtyBadge(0);
     return;
   }
   const secCount = (paper.sections || []).length;
@@ -69,6 +119,7 @@ export function renderStatusStrip() {
   const counts = computeReadinessCounts(paper);
   const activeFilter = state.readinessFilter || "all";
   if (badge) badge.textContent = String((paper.readings || []).length);
+  updateSweepDirtyBadge();
 
   strip.innerHTML = `
     <button class="stat-chip stat-filter-chip ${
@@ -318,6 +369,7 @@ export function setFocusedPart(partId, { updateFocusDom = true } = {}) {
       applyFocusModeDom();
     }
   }
+  syncManuscriptActivePart(partId, { scroll: true });
 }
 
 export function focusPartById(partId, { focusDraft = true, scroll = true } = {}) {
@@ -822,7 +874,11 @@ function renderCritiqueDrawerInner(part) {
   const checkedAt = part.accuracy_checked_at
     ? `<div style="margin-top: 6px; display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--ink-muted);">
         <span>Last graded: ${escapeHtml(new Date(part.accuracy_checked_at).toLocaleString())}${
-        part.accuracy_stale ? " &middot; Draft/readings edited since this grade" : ""
+        isPartModifiedSinceLastGrade(part)
+          ? " &middot; Modified since last grade"
+          : part.accuracy_stale
+          ? " &middot; Draft/readings edited since this grade"
+          : ""
       }</span>
         <button class="btn btn-ghost" type="button" data-action="toggle-history" data-part-id="${
           part.id
@@ -1555,6 +1611,7 @@ function mergePartFromServer(
   if (!latestDraft.trim()) {
     merged.accuracy_status = "ungraded";
     merged.accuracy_stale = false;
+    merged.modified_since_last_grade = false;
     if ((serverPart.draft_text || "").trim()) {
       merged.coach_feedback = null;
     }
@@ -1573,6 +1630,7 @@ function mergePartFromServer(
       merged.accuracy_checked_at = live.accuracy_checked_at;
       merged.last_graded_hash = live.last_graded_hash;
       merged.accuracy_stale = live.accuracy_stale;
+      merged.modified_since_last_grade = live.modified_since_last_grade;
       merged.evaluation_count = live.evaluation_count;
     }
 
@@ -1588,6 +1646,7 @@ function mergePartFromServer(
     const draftDiffers = !overwriteDraft && latestDraft !== serverPart.draft_text;
     if ((draftDiffers || jobDiffers) && merged.accuracy_status !== "ungraded") {
       merged.accuracy_stale = true;
+      merged.modified_since_last_grade = true;
     }
     if ((live.coach_seq || 0) > (serverPart.coach_seq || 0) && !overwriteDraft) {
       merged.coach_seq = live.coach_seq;
@@ -1598,6 +1657,118 @@ function mergePartFromServer(
   replacePartInState(merged);
 }
 
+function listPaperParagraphs(paper) {
+  const out = [];
+  if (!paper || !Array.isArray(paper.sections)) return out;
+  paper.sections.forEach((sec, sIdx) => {
+    (sec.paragraphs || []).forEach((para, pIdx) => {
+      out.push({
+        id: para.id,
+        sectionId: sec.id,
+        sectionTitle: sec.title || `Section ${sIdx + 1}`,
+        sIdx,
+        pIdx,
+        code: `${sIdx + 1}.${pIdx + 1}`,
+        job: para.job || "",
+        partCount: (para.parts || []).length,
+      });
+    });
+  });
+  return out;
+}
+
+function renderMovePositionOptionsHtml(targetPara, sourceParaId, currentPos = 0) {
+  const count = Number(targetPara?.partCount || 0);
+  const samePara = Number(targetPara?.id) === Number(sourceParaId);
+  const maxPos = samePara ? Math.max(0, count - 1) : count;
+  const defaultPos = samePara ? Math.min(currentPos, maxPos) : maxPos;
+  const opts = [];
+  for (let pos = 0; pos <= maxPos; pos += 1) {
+    let label = `Position ${pos + 1}`;
+    if (pos === 0 && maxPos === 0) label = "1 (Only Part)";
+    else if (pos === 0) label = "1 (Start)";
+    else if (pos === maxPos) label = `${pos + 1} (End)`;
+    const sel = pos === defaultPos ? "selected" : "";
+    opts.push(`<option value="${pos}" ${sel}>${escapeHtml(label)}</option>`);
+  }
+  return opts.join("");
+}
+
+function renderMovePartPanelInner(part) {
+  const paper = state.currentPaper;
+  if (!paper || !part) return "";
+  const paragraphs = listPaperParagraphs(paper);
+  if (paragraphs.length === 0) return "";
+
+  const otherPara = paragraphs.find((p) => Number(p.id) !== Number(part.paragraph_id));
+  const defaultTarget = otherPara || paragraphs[0];
+
+  const bySection = new Map();
+  for (const p of paragraphs) {
+    if (!bySection.has(p.sectionId)) {
+      bySection.set(p.sectionId, { title: p.sectionTitle, items: [] });
+    }
+    bySection.get(p.sectionId).items.push(p);
+  }
+
+  const optgroupsHtml = Array.from(bySection.values())
+    .map((group) => {
+      const options = group.items
+        .map((p) => {
+          const isCurrent = Number(p.id) === Number(part.paragraph_id);
+          const sel = Number(p.id) === Number(defaultTarget.id) ? "selected" : "";
+          const snippet = p.job ? `: ${p.job.slice(0, 44)}` : "";
+          const suffix = isCurrent ? " (current)" : "";
+          return `<option value="${p.id}" ${sel}>${escapeHtml(
+            `¶ ${p.code}${snippet}${suffix}`
+          )}</option>`;
+        })
+        .join("");
+      return `<optgroup label="${escapeHtml(group.title)}">${options}</optgroup>`;
+    })
+    .join("");
+
+  const posOptionsHtml = renderMovePositionOptionsHtml(
+    defaultTarget,
+    part.paragraph_id,
+    Number(part.position || 0)
+  );
+
+  return `
+    <div class="move-part-row">
+      <label class="move-part-field">
+        <span class="move-part-label">Target Paragraph</span>
+        <select class="form-select move-part-para-select" data-move-target-paragraph="${part.id}">
+          ${optgroupsHtml}
+        </select>
+      </label>
+      <label class="move-part-field move-part-pos-field">
+        <span class="move-part-label">Position</span>
+        <select class="form-select move-part-pos-select" data-move-target-position="${part.id}">
+          ${posOptionsHtml}
+        </select>
+      </label>
+      <div class="move-part-actions">
+        <button
+          class="btn btn-primary move-part-confirm-btn"
+          type="button"
+          data-action="confirm-move-part-paragraph"
+          data-part-id="${part.id}"
+        >Move Part</button>
+        <button
+          class="btn btn-ghost"
+          type="button"
+          data-action="close-move-part-panel"
+          data-part-id="${part.id}"
+        >Cancel</button>
+      </div>
+    </div>
+    <div class="move-part-hint">
+      Preserves Part ID, revision snapshots, evaluation history, and part-scoped readings; recomputes source &amp; destination paragraph rollups atomically.
+    </div>
+  `;
+}
+
 function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
   const sentCount =
     typeof part.sentence_count === "number"
@@ -1605,10 +1776,12 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
       : countAcademicSentences(part.draft_text || "");
   const meter = formatSentenceMeter(sentCount);
   const st = part.accuracy_status || "ungraded";
+  const modifiedSinceGrade = isPartModifiedSinceLastGrade(part);
   const exampleExpanded = state.openExamples.has(part.id);
   const critiqueExpanded = isCritiqueOpen(part);
   const historyExpanded = state.openHistory.has(part.id);
   const revisionsExpanded = state.openRevisions.has(part.id);
+  const moveOpen = state.openMovePartId === part.id;
   const evalCount = Number(part.evaluation_count || 0);
   const revCount = Number(part.revision_count || 0);
   const hasExample = Boolean((part.example_text || "").trim());
@@ -1637,6 +1810,11 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
             data-part-accuracy-pill="${part.id}"
             title="Toggle frontier accuracy critique &amp; quote verification details"
           >${renderAccuracyPillInner(part)}</button>
+          <span
+            class="modified-grade-badge ${modifiedSinceGrade ? "" : "hidden"}"
+            data-part-modified-badge="${part.id}"
+            title="This Part's draft, job, or attached readings changed since its last frontier accuracy grade"
+          >Modified since last grade</span>
           <button
             class="btn btn-ghost history-toggle-btn ${historyExpanded ? "active" : ""}"
             type="button"
@@ -1730,6 +1908,18 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
           data-part-id="${part.id}"
           title="Insert transitional bridge Part below"
         >+ Bridge &darr;</button>
+        <button
+          class="btn btn-ghost structure-btn ${moveOpen ? "active" : ""}"
+          type="button"
+          data-action="toggle-move-part-panel"
+          data-part-id="${part.id}"
+          aria-expanded="${moveOpen ? "true" : "false"}"
+          title="Move this Part to another Paragraph while preserving revisions &amp; evaluations"
+        >Move to Paragraph</button>
+      </div>
+
+      <div class="part-move-panel ${moveOpen ? "" : "hidden"}" data-move-part-panel="${part.id}">
+        ${moveOpen ? renderMovePartPanelInner(part) : ""}
       </div>
 
       <div class="job-row">
@@ -1843,7 +2033,7 @@ export function renderOutlineEditor() {
     root.innerHTML = `<div class="paper-header-card"><p>Create or import a paper to begin.</p></div>`;
     renderStatusStrip();
     renderNavigatorRail();
-    renderManuscriptPreview();
+    renderCompanionPane({ syncScroll: false });
     applyFocusModeDom();
     return;
   }
@@ -1862,9 +2052,14 @@ export function renderOutlineEditor() {
           placeholder="Paper Title"
           aria-label="Paper title"
         />
-        <button class="btn btn-danger-ghost" type="button" data-action="delete-paper" title="Delete this paper">
-          Delete Paper
-        </button>
+        <div class="paper-meta-top-actions">
+          <button class="btn btn-light" type="button" data-action="duplicate-paper" title="Duplicate this paper (outline, drafts, and attached readings)">
+            Duplicate Paper
+          </button>
+          <button class="btn btn-danger-ghost" type="button" data-action="delete-paper" title="Delete this paper">
+            Delete Paper
+          </button>
+        </div>
       </div>
       <div class="paper-author-row">
         <span class="field-inline-label">Author</span>
@@ -2033,7 +2228,9 @@ export function renderOutlineEditor() {
   root.innerHTML = html.join("");
   renderStatusStrip();
   renderNavigatorRail();
-  renderManuscriptPreview();
+  renderCompanionPane({
+    syncScroll: state.viewMode === "split" && state.companionMode === "manuscript",
+  });
   applyFocusModeDom();
 }
 
@@ -2079,6 +2276,11 @@ export function patchPartSubviews(partId, { updateExampleValue = false } = {}) {
   if (pillEl) {
     pillEl.className = `accuracy-pill ${st}`;
     pillEl.innerHTML = renderAccuracyPillInner(part);
+  }
+
+  const modBadgeEl = document.querySelector(`[data-part-modified-badge="${partId}"]`);
+  if (modBadgeEl) {
+    modBadgeEl.classList.toggle("hidden", !isPartModifiedSinceLastGrade(part));
   }
 
   const historyOpen = state.openHistory.has(partId);
@@ -2253,8 +2455,93 @@ export function patchPartSubviews(partId, { updateExampleValue = false } = {}) {
     renderReadinessFilterPanel();
   }
   if (state.viewMode !== "outline") {
-    renderManuscriptPreview();
+    renderManuscriptPreview({
+      syncScroll: state.viewMode === "split" && state.companionMode === "manuscript",
+    });
   }
+}
+
+export function insertQuoteIntoActivePart(
+  quoteText,
+  { source = "", docTitle = "", docId = "", locator = "" } = {}
+) {
+  const paper = state.currentPaper;
+  if (!paper) {
+    showToast("Open a paper before inserting a quotation.", "info");
+    return false;
+  }
+  const partId = resolveActivePartId();
+  if (!partId) {
+    showToast("Add or select a Part box before inserting a quotation.", "info");
+    return false;
+  }
+  const found = findPartInPaper(paper, partId);
+  if (!found) return false;
+
+  const formatted = formatQuotedCitationInsertion(quoteText, {
+    source,
+    docTitle,
+    docId,
+    locator,
+  });
+  if (!formatted) {
+    showToast("Select non-empty text to insert as a quotation.", "info");
+    return false;
+  }
+
+  const draftEl = document.querySelector(`[data-field="part-draft"][data-part-id="${partId}"]`);
+  const currentVal = draftEl ? draftEl.value : found.part.draft_text || "";
+  const savedSel = partDraftSelection.get(partId);
+  const selStart = savedSel
+    ? savedSel.start
+    : draftEl && typeof draftEl.selectionStart === "number"
+    ? draftEl.selectionStart
+    : currentVal.length;
+  const selEnd = savedSel
+    ? savedSel.end
+    : draftEl && typeof draftEl.selectionEnd === "number"
+    ? draftEl.selectionEnd
+    : selStart;
+
+  const next = insertTextAtCursor(currentVal, formatted, selStart, selEnd);
+  const ownerPaper = paper;
+  found.part.draft_text = next.text;
+  found.part.sentence_count = countAcademicSentences(next.text);
+  if (found.part.accuracy_status !== "ungraded") {
+    found.part.accuracy_stale = true;
+    found.part.modified_since_last_grade = true;
+  }
+
+  if (draftEl) {
+    draftEl.value = next.text;
+  }
+  partDraftSelection.set(partId, { start: next.selectionStart, end: next.selectionEnd });
+  state.focusedPartId = partId;
+  recomputePaperTallies();
+  updateParagraphRollupInState(found.paragraph.id);
+  patchPartSubviews(partId);
+
+  if (draftEl && typeof draftEl.focus === "function") {
+    draftEl.focus();
+    if (typeof draftEl.setSelectionRange === "function") {
+      draftEl.setSelectionRange(next.selectionStart, next.selectionEnd);
+    }
+  }
+
+  scheduleAutosave(`part-draft-${partId}`, async () => {
+    const cur = findPartInPaper(ownerPaper, partId);
+    if (!cur) return;
+    const updated = await api.updatePart(partId, { draft_text: cur.part.draft_text });
+    if (state.currentPaper && state.currentPaper.id === ownerPaper.id) {
+      mergePartFromServer(partId, updated);
+      patchPartSubviews(partId);
+    }
+  });
+
+  scheduleDebouncedCoach(partId, next.text, false);
+  const locBit = locator ? ` (${locator})` : "";
+  showToast(`Inserted quote${locBit} into Part ${found.code}.`, "success");
+  return true;
 }
 
 export async function triggerPartCoach(partId, draftText) {
@@ -2584,6 +2871,43 @@ export function attachEditorEvents() {
     }
   });
 
+  const recordDraftSelection = (ev) => {
+    const target = ev.target;
+    if (!target || target.dataset?.field !== "part-draft") return;
+    const pid = Number(target.dataset.partId);
+    if (!pid) return;
+    if (typeof target.selectionStart === "number") {
+      partDraftSelection.set(pid, {
+        start: target.selectionStart,
+        end: typeof target.selectionEnd === "number" ? target.selectionEnd : target.selectionStart,
+      });
+    }
+  };
+
+  root.addEventListener("select", recordDraftSelection, true);
+  root.addEventListener("keyup", recordDraftSelection);
+  root.addEventListener("mouseup", recordDraftSelection);
+  root.addEventListener("focusout", recordDraftSelection);
+
+  root.addEventListener("change", (ev) => {
+    const target = ev.target;
+    if (!target || !target.dataset?.moveTargetParagraph || !state.currentPaper) return;
+    const partId = Number(target.dataset.moveTargetParagraph);
+    const targetParaId = Number(target.value);
+    const found = findPartInPaper(state.currentPaper, partId);
+    const targetPara = listPaperParagraphs(state.currentPaper).find(
+      (p) => Number(p.id) === targetParaId
+    );
+    const posSelect = root.querySelector(`[data-move-target-position="${partId}"]`);
+    if (found && targetPara && posSelect) {
+      posSelect.innerHTML = renderMovePositionOptionsHtml(
+        targetPara,
+        found.part.paragraph_id,
+        Number(found.part.position || 0)
+      );
+    }
+  });
+
   // Input listeners (delegated; never replaces active input element)
   root.addEventListener("input", (ev) => {
     const target = ev.target;
@@ -2678,6 +3002,7 @@ export function attachEditorEvents() {
         found.part.job = target.value;
         if ((found.part.draft_text || "").trim() && found.part.accuracy_status !== "ungraded") {
           found.part.accuracy_stale = true;
+          found.part.modified_since_last_grade = true;
         }
         updateParagraphRollupInState(found.paragraph.id);
         renderNavigatorRail();
@@ -2706,17 +3031,25 @@ export function attachEditorEvents() {
       const found = findPartInPaper(ownerPaper, partId);
       if (!found) return;
       const val = target.value;
+      if (typeof target.selectionStart === "number") {
+        partDraftSelection.set(partId, {
+          start: target.selectionStart,
+          end: typeof target.selectionEnd === "number" ? target.selectionEnd : target.selectionStart,
+        });
+      }
       found.part.draft_text = val;
       found.part.sentence_count = countAcademicSentences(val);
       if (!val.trim()) {
         found.part.accuracy_status = "ungraded";
         found.part.accuracy_stale = false;
+        found.part.modified_since_last_grade = false;
         found.part.coach_feedback = null;
         found.part.quote_verifications = [];
         found.part.quote_verified_at = null;
         state.partQuoteDetailOpen.delete(partId);
       } else if (found.part.accuracy_status !== "ungraded") {
         found.part.accuracy_stale = true;
+        found.part.modified_since_last_grade = true;
       }
       recomputePaperTallies();
       updateParagraphRollupInState(found.paragraph.id);
@@ -2759,6 +3092,102 @@ export function attachEditorEvents() {
 
       if (action === "open-diagnostics") {
         callbacks.onOpenDiagnostics();
+        return;
+      }
+
+      if (action === "duplicate-paper") {
+        await callbacks.onDuplicatePaper(btn);
+        return;
+      }
+
+      if (action === "toggle-move-part-panel" || action === "close-move-part-panel") {
+        const partId = Number(btn.dataset.partId);
+        const prevOpen = state.openMovePartId;
+        const nextOpen =
+          action === "close-move-part-panel" || prevOpen === partId ? null : partId;
+        state.openMovePartId = nextOpen;
+
+        if (prevOpen && prevOpen !== nextOpen) {
+          const oldPanel = root.querySelector(`[data-move-part-panel="${prevOpen}"]`);
+          if (oldPanel) {
+            oldPanel.classList.add("hidden");
+            oldPanel.innerHTML = "";
+          }
+          const oldBtn = root.querySelector(
+            `[data-action="toggle-move-part-panel"][data-part-id="${prevOpen}"]`
+          );
+          if (oldBtn) {
+            oldBtn.classList.remove("active");
+            oldBtn.setAttribute("aria-expanded", "false");
+          }
+        }
+
+        const panel = root.querySelector(`[data-move-part-panel="${partId}"]`);
+        const toggleBtn = root.querySelector(
+          `[data-action="toggle-move-part-panel"][data-part-id="${partId}"]`
+        );
+        if (nextOpen === partId) {
+          const found = findPartInPaper(state.currentPaper, partId);
+          if (panel && found) {
+            panel.innerHTML = renderMovePartPanelInner(found.part);
+            panel.classList.remove("hidden");
+          }
+          if (toggleBtn) {
+            toggleBtn.classList.add("active");
+            toggleBtn.setAttribute("aria-expanded", "true");
+          }
+        } else {
+          if (panel) {
+            panel.classList.add("hidden");
+            panel.innerHTML = "";
+          }
+          if (toggleBtn) {
+            toggleBtn.classList.remove("active");
+            toggleBtn.setAttribute("aria-expanded", "false");
+          }
+        }
+        return;
+      }
+
+      if (action === "confirm-move-part-paragraph") {
+        const partId = Number(btn.dataset.partId);
+        const paraSelect = root.querySelector(`[data-move-target-paragraph="${partId}"]`);
+        const posSelect = root.querySelector(`[data-move-target-position="${partId}"]`);
+        const targetParagraphId = Number(paraSelect?.value);
+        const targetPosition = Number(posSelect?.value);
+        if (!Number.isInteger(targetParagraphId) || targetParagraphId < 1) {
+          showToast("Select a destination Paragraph first.", "info");
+          return;
+        }
+        if (!Number.isInteger(targetPosition) || targetPosition < 0) {
+          showToast("Select a valid destination position.", "error");
+          return;
+        }
+        btn.disabled = true;
+        try {
+          await flushPendingAutosaves();
+          if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+          const res = await api.movePart(partId, {
+            paragraph_id: targetParagraphId,
+            position: targetPosition,
+          });
+          state.openMovePartId = null;
+          state.focusedPartId = partId;
+          if (state.currentPaper?.id === paperId) {
+            await callbacks.onReloadPaper(paperId);
+            focusPartById(partId, { focusDraft: false, scroll: true });
+            const movedFound = findPartInPaper(state.currentPaper, partId);
+            const destLabel = movedFound
+              ? `Paragraph ${movedFound.sIdx + 1}.${movedFound.pIdx + 1}`
+              : `Paragraph #${targetParagraphId}`;
+            const crossNote = res?.moved_across_paragraphs
+              ? " (revisions & evaluations preserved)"
+              : "";
+            showToast(`Moved Part to ${destLabel}${crossNote}.`, "success");
+          }
+        } finally {
+          if (document.contains(btn)) btn.disabled = false;
+        }
         return;
       }
 

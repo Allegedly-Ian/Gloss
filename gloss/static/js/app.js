@@ -7,6 +7,7 @@ import {
   attachEditorEvents,
   configureEditorCallbacks,
   focusPartById,
+  insertQuoteIntoActivePart,
   loadPartEvaluationHistory,
   loadPartRevisions,
   renderOutlineEditor,
@@ -17,6 +18,7 @@ import {
   toggleFocusMode,
   togglePartExample,
   triggerPartCoach,
+  updateSweepDirtyBadge,
 } from "./editor.js";
 import {
   attachLibraryEvents,
@@ -28,7 +30,13 @@ import {
   renderLibraryDrawer,
   resetLibraryPaperState,
 } from "./library.js";
-import { renderManuscriptPreview, triggerDownloadExport } from "./manuscript.js";
+import {
+  attachManuscriptEvents,
+  configureManuscriptCallbacks,
+  renderCompanionPane,
+  renderManuscriptPreview,
+  triggerDownloadExport,
+} from "./manuscript.js";
 import {
   attachModalEvents,
   configureModalCallbacks,
@@ -45,11 +53,16 @@ import {
   findPartInPaper,
   flushPendingAutosaves,
   hasPendingAutosaves,
+  pinReadingInState,
+  setCompanionMode,
   showToast,
   state,
+  syncPinnedReading,
 } from "./state.js";
+import { formatAccuracyPreviewSummary } from "./workbench_helpers.js";
 
 let loadPaperToken = 0;
+let sweepPreviewToken = 0;
 let pollInFlight = false;
 
 async function refreshPaperSelect(selectFirstIfMissing = false) {
@@ -103,6 +116,11 @@ async function loadPaper(paperId, { resetDismissedRed = false, skipFlush = false
     state.readinessJumpIndex = 0;
     state.focusedPartId = null;
     state.filterPartId = null;
+    state.pinnedReadingId = null;
+    state.openMovePartId = null;
+    state.sweepPreviewData = null;
+    state.sweepPreviewError = null;
+    closeSweepPreviewPopover();
     resetLibraryPaperState();
   } else {
     state.partEvaluations.clear();
@@ -116,6 +134,7 @@ async function loadPaper(paperId, { resetDismissedRed = false, skipFlush = false
   if (reqToken !== loadPaperToken) return;
 
   state.currentPaper = tree;
+  syncPinnedReading(tree);
   if (switchingPaper || !state.activeScope) {
     state.activeScope = { scope_type: "paper", scope_id: tree.id };
   }
@@ -124,6 +143,9 @@ async function loadPaper(paperId, { resetDismissedRed = false, skipFlush = false
   if (select) select.value = String(tree.id);
 
   renderOutlineEditor();
+  if (state.sweepPreviewOpen) {
+    loadSweepPreview({ skipFlush: true });
+  }
   if (state.openHistory.size > 0) {
     for (const openPartId of Array.from(state.openHistory)) {
       if (findPartInPaper(tree, openPartId)) {
@@ -161,21 +183,269 @@ function isModalOpen() {
   return Boolean(backdrop && !backdrop.classList.contains("hidden"));
 }
 
-async function runPaperAccuracySweep(targetPaperId) {
+async function runPaperAccuracySweep(targetPaperId, force = false) {
   await flushPendingAutosaves();
-  const res = await api.sweepPaperAccuracy(targetPaperId, false);
+  const res = await api.sweepPaperAccuracy(targetPaperId, Boolean(force));
   if (state.currentPaper && state.currentPaper.id === targetPaperId) {
     await loadPaper(targetPaperId, { resetDismissedRed: true });
   }
-  showToast(
-    `Sweep complete: ${res.evaluated_count} graded, ${res.skipped_unchanged_count} unchanged skipped.`,
-    "success"
-  );
+  if (force) {
+    showToast(`Full re-grade complete: ${res.evaluated_count} Part(s) graded.`, "success");
+  } else {
+    showToast(
+      `Sweep complete: ${res.evaluated_count} graded, ${res.skipped_unchanged_count} unchanged skipped.`,
+      "success"
+    );
+  }
   return res;
+}
+
+async function duplicateCurrentPaper(triggerBtn = null) {
+  if (!state.currentPaper) {
+    showToast("Select a paper to duplicate.", "info");
+    return;
+  }
+  const sourcePaperId = state.currentPaper.id;
+  const origText = triggerBtn ? triggerBtn.textContent : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "Duplicating…";
+  }
+  try {
+    await flushPendingAutosaves();
+    if (!state.currentPaper || state.currentPaper.id !== sourcePaperId) return;
+    const cloned = await api.duplicatePaper(sourcePaperId, {});
+    await refreshPaperSelect(false);
+    await loadPaper(cloned.id, { skipFlush: true });
+    showToast(`Duplicated paper as "${cloned.title}".`, "success");
+  } catch (err) {
+    showToast(`Duplicate failed: ${err.message}`, "error");
+  } finally {
+    if (triggerBtn && document.contains(triggerBtn)) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = origText;
+    }
+  }
+}
+
+function closeSweepPreviewPopover() {
+  state.sweepPreviewOpen = false;
+  const popover = document.getElementById("sweep-preview-popover");
+  const btn = document.getElementById("sweep-preview-btn");
+  if (popover) popover.classList.add("hidden");
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
+function renderSweepPreviewPopover() {
+  const popover = document.getElementById("sweep-preview-popover");
+  if (!popover) return;
+  if (!state.sweepPreviewOpen) {
+    popover.classList.add("hidden");
+    return;
+  }
+  popover.classList.remove("hidden");
+
+  if (!state.currentPaper) {
+    popover.innerHTML = `<div class="sweep-pop-body"><p class="sweep-pop-muted">Select a paper to inspect sweep status.</p></div>`;
+    return;
+  }
+
+  const headerHtml = `
+    <div class="sweep-pop-header">
+      <div>
+        <div class="sweep-pop-title">Hourly Accuracy Sweep Preview</div>
+        <div class="sweep-pop-sub">Exact dirty vs. cached inspection (zero LLM calls)</div>
+      </div>
+      <div style="display: flex; gap: 4px; align-items: center;">
+        <button class="btn btn-ghost" type="button" data-sweep-action="refresh" ${
+          state.sweepPreviewLoading ? "disabled" : ""
+        } style="font-size: 11px;">Refresh</button>
+        <button class="btn btn-ghost" type="button" data-sweep-action="close" aria-label="Close sweep preview">&times;</button>
+      </div>
+    </div>
+  `;
+
+  if (state.sweepPreviewLoading && !state.sweepPreviewData) {
+    popover.innerHTML = `${headerHtml}<div class="sweep-pop-body"><p class="sweep-pop-muted">Checking dirty vs. cached Parts&hellip;</p></div>`;
+    return;
+  }
+
+  if (state.sweepPreviewError) {
+    popover.innerHTML = `${headerHtml}<div class="sweep-pop-body"><div class="sweep-pop-error">${escapeHtml(
+      state.sweepPreviewError
+    )}</div></div>`;
+    return;
+  }
+
+  const data = state.sweepPreviewData;
+  if (!data) {
+    popover.innerHTML = `${headerHtml}<div class="sweep-pop-body"><p class="sweep-pop-muted">No preview loaded yet.</p></div>`;
+    return;
+  }
+
+  const summary = formatAccuracyPreviewSummary(data);
+  const dirtyParts = Array.isArray(data.dirty_parts) ? data.dirty_parts : [];
+  const cachedParts = Array.isArray(data.cached_parts) ? data.cached_parts : [];
+  const frontier = data.frontier || {};
+  const scheduler = data.scheduler || {};
+
+  const frontierNote = frontier.configured
+    ? `<span class="sweep-frontier-ok">Frontier: ${escapeHtml(
+        [frontier.provider, frontier.model].filter(Boolean).join(" / ")
+      )}</span>`
+    : `<span class="sweep-frontier-warn">Frontier key not configured · <button class="btn-link" type="button" data-sweep-action="open-settings">Settings</button></span>`;
+
+  const schedNote = scheduler.enabled
+    ? scheduler.next_run_at
+      ? `Next hourly sweep: ${new Date(scheduler.next_run_at).toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+        })}`
+      : `Every ${scheduler.interval_seconds || 3600}s`
+    : "Scheduler paused";
+
+  const dirtyListHtml =
+    dirtyParts.length === 0
+      ? `<div class="sweep-empty-ok">All drafted Parts match their last graded hash (${summary.cachedCount} cached, 0 dirty).</div>`
+      : `<div class="sweep-dirty-list">
+          ${dirtyParts
+            .map((item) => {
+              const isMod = item.reason === "modified_since_last_grade";
+              const reasonLabel = isMod ? "Modified since last grade" : "Never graded";
+              const reasonCls = isMod ? "reason-modified" : "reason-ungraded";
+              const st = item.accuracy_status || "ungraded";
+              const textPreview = item.job || item.draft_excerpt || "(no job)";
+              return `
+                <div class="sweep-part-row">
+                  <div class="sweep-part-main">
+                    <div class="sweep-part-head">
+                      <span class="grade-dot ${escapeHtml(st)}"></span>
+                      <span class="sweep-part-code">Part ${escapeHtml(item.code || "")}</span>
+                      <span class="sweep-reason-pill ${reasonCls}">${escapeHtml(reasonLabel)}</span>
+                    </div>
+                    <div class="sweep-part-desc">${escapeHtml(textPreview)}</div>
+                  </div>
+                  <button
+                    class="btn btn-light sweep-jump-btn"
+                    type="button"
+                    data-sweep-jump-part="${item.part_id}"
+                  >Jump</button>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>`;
+
+  const cachedDetailsHtml =
+    cachedParts.length > 0
+      ? `<details class="sweep-cached-details">
+          <summary>Cached Parts skipped by default sweep (${cachedParts.length})</summary>
+          <div class="sweep-cached-list">
+            ${cachedParts
+              .map(
+                (item) => `
+                  <div class="sweep-cached-row">
+                    <span class="grade-dot ${escapeHtml(item.accuracy_status || "ungraded")}"></span>
+                    <span class="sweep-part-code">Part ${escapeHtml(item.code || "")}</span>
+                    <span class="sweep-cached-excerpt">${escapeHtml(
+                      item.job || item.draft_excerpt || ""
+                    )}</span>
+                    <button class="btn btn-ghost sweep-jump-btn" type="button" data-sweep-jump-part="${
+                      item.part_id
+                    }">Jump</button>
+                  </div>
+                `
+              )
+              .join("")}
+          </div>
+        </details>`
+      : "";
+
+  popover.innerHTML = `
+    ${headerHtml}
+    <div class="sweep-pop-body">
+      <div class="sweep-counts-grid">
+        <div class="sweep-count-card is-dirty">
+          <div class="sweep-count-num">${summary.dirtyCount}</div>
+          <div class="sweep-count-label">Dirty (will grade)</div>
+          <div class="sweep-count-sub">${summary.modifiedCount} modified &middot; ${summary.neverGradedCount} ungraded</div>
+        </div>
+        <div class="sweep-count-card is-cached">
+          <div class="sweep-count-num">${summary.cachedCount}</div>
+          <div class="sweep-count-label">Cached (skipped)</div>
+          <div class="sweep-count-sub">Hash unchanged</div>
+        </div>
+        <div class="sweep-count-card is-empty">
+          <div class="sweep-count-num">${summary.emptyCount}</div>
+          <div class="sweep-count-label">Empty</div>
+          <div class="sweep-count-sub">No draft prose</div>
+        </div>
+      </div>
+
+      <div class="sweep-meta-line">
+        ${frontierNote}
+        <span class="sweep-sched-note">${escapeHtml(schedNote)}</span>
+      </div>
+
+      <div class="sweep-section-heading">Dirty Parts Inspector (${dirtyParts.length})</div>
+      ${dirtyListHtml}
+      ${cachedDetailsHtml}
+    </div>
+    <div class="sweep-pop-footer">
+      <button
+        class="btn btn-primary"
+        type="button"
+        data-sweep-action="run-dirty"
+        ${summary.canGradeDirty ? "" : "disabled"}
+        title="Run frontier accuracy sweep on dirty/changed Parts only (force=false)"
+      >Grade Changed Parts Now (${summary.dirtyCount})</button>
+      <button
+        class="btn btn-light"
+        type="button"
+        data-sweep-action="run-force"
+        ${summary.canGradeForce ? "" : "disabled"}
+        title="Force full frontier re-grade of all drafted Parts including cached ones (force=true)"
+      >Force Full Re-grade (${summary.forceCount})</button>
+    </div>
+  `;
+}
+
+async function loadSweepPreview({ skipFlush = false } = {}) {
+  const paper = state.currentPaper;
+  if (!paper) return;
+  const targetPaperId = paper.id;
+  const reqToken = ++sweepPreviewToken;
+
+  state.sweepPreviewLoading = true;
+  state.sweepPreviewError = null;
+  if (state.sweepPreviewOpen) renderSweepPreviewPopover();
+
+  try {
+    if (!skipFlush) {
+      await flushPendingAutosaves();
+      if (reqToken !== sweepPreviewToken || state.currentPaper?.id !== targetPaperId) return;
+    }
+    const data = await api.getPaperAccuracyPreview(targetPaperId);
+    if (reqToken !== sweepPreviewToken || state.currentPaper?.id !== targetPaperId) return;
+    state.sweepPreviewData = data;
+    state.sweepPreviewError = null;
+    updateSweepDirtyBadge(data.dirty_count);
+  } catch (err) {
+    if (reqToken !== sweepPreviewToken) return;
+    state.sweepPreviewError = err.message || "Failed to load sweep preview.";
+  } finally {
+    if (reqToken === sweepPreviewToken) {
+      state.sweepPreviewLoading = false;
+      if (state.sweepPreviewOpen) renderSweepPreviewPopover();
+    }
+  }
 }
 
 function setViewMode(mode) {
   state.viewMode = mode;
+  if (mode === "manuscript" && state.companionMode !== "manuscript") {
+    setCompanionMode("manuscript");
+  }
   const grid = document.getElementById("workspace-grid");
   if (grid) {
     grid.classList.remove("mode-outline", "mode-split", "mode-manuscript");
@@ -186,7 +456,9 @@ function setViewMode(mode) {
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", active ? "true" : "false");
   });
-  renderManuscriptPreview();
+  renderCompanionPane({
+    syncScroll: mode === "split" && state.companionMode === "manuscript",
+  });
 }
 
 async function pollSchedulerStatus() {
@@ -248,6 +520,7 @@ async function initApp() {
   configureEditorCallbacks({
     onReloadPaper: async (paperId) => loadPaper(paperId),
     onReloadPaperList: async (selectFirst = false) => refreshPaperSelect(selectFirst),
+    onDuplicatePaper: async (btn) => duplicateCurrentPaper(btn),
     onOpenLibraryForScope: (scope, filterPartId) => openLibraryDrawer(scope, filterPartId),
     onOpenLibrarySuggestions: (partId, preloaded) =>
       openLibrarySuggestionsForPart(partId, preloaded),
@@ -269,6 +542,34 @@ async function initApp() {
       }
     },
     onOpenSettings: () => openSettingsModal(),
+    onPinReadingToSplit: (readingId) => {
+      pinReadingInState(readingId, { switchToReading: true });
+      closeLibraryDrawer();
+      setViewMode("split");
+      showToast("Pinned reading side-by-side in Split View.", "info");
+    },
+  });
+
+  configureManuscriptCallbacks({
+    onFocusPart: (partId) => {
+      if (!partId || !state.currentPaper) return;
+      if (state.viewMode === "manuscript") {
+        setViewMode("split");
+      }
+      if (state.readinessFilter !== "all") {
+        setReadinessFilter("all", { jump: false });
+      }
+      focusPartById(partId, { focusDraft: true, scroll: true });
+    },
+    onInsertQuote: (quoteText, meta) => {
+      insertQuoteIntoActivePart(quoteText, meta);
+    },
+    onOpenLibrary: () => openLibraryDrawer(),
+    onCompanionModeChanged: (mode) => {
+      if (mode === "reading" && state.viewMode !== "split") {
+        setViewMode("split");
+      }
+    },
   });
 
   configureModalCallbacks({
@@ -313,6 +614,7 @@ async function initApp() {
 
   attachEditorEvents();
   attachLibraryEvents();
+  attachManuscriptEvents();
   attachModalEvents();
 
   // Warn before page unload when unsaved debounced/in-flight autosaves exist
@@ -339,6 +641,9 @@ async function initApp() {
   });
 
   document.getElementById("new-paper-btn")?.addEventListener("click", () => openNewPaperModal());
+  document.getElementById("duplicate-paper-btn")?.addEventListener("click", (ev) => {
+    duplicateCurrentPaper(ev.currentTarget);
+  });
   document
     .getElementById("import-outline-btn")
     ?.addEventListener("click", () => openImportOutlineModal());
@@ -417,8 +722,13 @@ async function initApp() {
         drawerEl.contains(document.activeElement)
     );
 
-    // Escape closes focused Library drawer first, otherwise exits Focus Mode
+    // Escape closes sweep preview popover, focused Library drawer, or exits Focus Mode
     if (ev.key === "Escape") {
+      if (state.sweepPreviewOpen) {
+        ev.preventDefault();
+        closeSweepPreviewPopover();
+        return;
+      }
       if (focusInLibrary) {
         ev.preventDefault();
         closeLibraryDrawer();
@@ -498,6 +808,96 @@ async function initApp() {
 
   document.getElementById("open-settings-btn")?.addEventListener("click", () => {
     openSettingsModal();
+  });
+
+  // Sweep Preview popover toggle & inspector actions
+  document.getElementById("sweep-preview-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (state.sweepPreviewOpen) {
+      closeSweepPreviewPopover();
+      return;
+    }
+    state.sweepPreviewOpen = true;
+    ev.currentTarget.setAttribute("aria-expanded", "true");
+    renderSweepPreviewPopover();
+    loadSweepPreview();
+  });
+
+  document.getElementById("sweep-preview-popover")?.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    const jumpBtn = ev.target.closest("[data-sweep-jump-part]");
+    if (jumpBtn && state.currentPaper) {
+      const partId = Number(jumpBtn.dataset.sweepJumpPart);
+      closeSweepPreviewPopover();
+      if (state.viewMode === "manuscript") {
+        setViewMode("outline");
+      }
+      if (state.readinessFilter !== "all") {
+        setReadinessFilter("all", { jump: false });
+      }
+      focusPartById(partId, { focusDraft: true, scroll: true });
+      return;
+    }
+
+    const actBtn = ev.target.closest("[data-sweep-action]");
+    if (!actBtn) return;
+    const action = actBtn.dataset.sweepAction;
+
+    if (action === "close") {
+      closeSweepPreviewPopover();
+      return;
+    }
+    if (action === "refresh") {
+      await loadSweepPreview();
+      return;
+    }
+    if (action === "open-settings") {
+      closeSweepPreviewPopover();
+      openSettingsModal();
+      return;
+    }
+    if ((action === "run-dirty" || action === "run-force") && state.currentPaper) {
+      const force = action === "run-force";
+      const targetPaperId = state.currentPaper.id;
+      const popover = document.getElementById("sweep-preview-popover");
+      const actionBtns = popover
+        ? Array.from(popover.querySelectorAll('[data-sweep-action="run-dirty"], [data-sweep-action="run-force"]'))
+        : [actBtn];
+      const origLabel = actBtn.textContent;
+      actionBtns.forEach((b) => {
+        b.disabled = true;
+      });
+      actBtn.textContent = force ? "Re-grading all…" : "Grading changed…";
+      try {
+        await runPaperAccuracySweep(targetPaperId, force);
+        if (state.sweepPreviewOpen && state.currentPaper?.id === targetPaperId) {
+          await loadSweepPreview({ skipFlush: true });
+        }
+      } catch (err) {
+        if (err.code === "missing_api_key") {
+          closeSweepPreviewPopover();
+          showToast("Configure a Frontier Accuracy API key in Settings first.", "error");
+          openSettingsModal();
+        } else {
+          showToast(err.message, "error");
+        }
+      } finally {
+        if (document.contains(actBtn)) {
+          actBtn.textContent = origLabel;
+        }
+        if (state.sweepPreviewOpen) {
+          renderSweepPreviewPopover();
+        }
+      }
+    }
+  });
+
+  document.addEventListener("click", (ev) => {
+    if (!state.sweepPreviewOpen) return;
+    const wrap = ev.target.closest?.(".sweep-preview-wrap");
+    if (!wrap) {
+      closeSweepPreviewPopover();
+    }
   });
 
   document.getElementById("run-sweep-btn")?.addEventListener("click", async (ev) => {

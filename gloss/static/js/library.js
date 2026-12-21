@@ -18,6 +18,7 @@ import {
 let libCallbacks = {
   onPaperReadingsChanged: async () => {},
   onOpenSettings: () => {},
+  onPinReadingToSplit: () => {},
 };
 
 let lastPreviewResult = null;
@@ -515,7 +516,16 @@ async function renderAttachedReadingsTab() {
                 ${r.locator ? ` &middot; <strong>${escapeHtml(r.locator)}</strong>` : ""}
               </div>
             </div>
-            <div style="display: flex; gap: 4px;">
+            <div style="display: flex; gap: 4px; flex-wrap: wrap;">
+              <button class="btn btn-light" type="button" data-lib-action="pin-reading" data-reading-id="${
+                r.id
+              }" title="Pin this reading side-by-side in Split View">${
+        Number(state.pinnedReadingId) === Number(r.id) &&
+        state.viewMode === "split" &&
+        state.companionMode === "reading"
+          ? "Pinned"
+          : "Pin to Split"
+      }</button>
               <button class="btn btn-ghost" type="button" data-lib-action="refresh-reading" data-reading-id="${
                 r.id
               }" title="Re-fetch extract from PDF Library server">Refresh</button>
@@ -880,6 +890,12 @@ export function attachLibraryEvents() {
       if (act === "switch-to-browse") {
         state.libraryTab = "browse";
         await renderLibraryDrawer();
+        return;
+      }
+
+      if (act === "pin-reading") {
+        const readingId = Number(actBtn.dataset.readingId);
+        libCallbacks.onPinReadingToSplit(readingId);
         return;
       }
 

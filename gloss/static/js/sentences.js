@@ -1,6 +1,6 @@
 /**
- * Academic prose sentence counter & sentence/clause boundary detector.
- * Mirrors `gloss/text_metrics.py:count_academic_sentences` deterministically.
+ * Academic prose sentence splitter, counter & sentence/clause boundary detector.
+ * Mirrors `gloss/text_metrics.py:split_academic_sentences` and `count_academic_sentences` deterministically.
  */
 
 const LOWERCASE_SINGLE_LETTER_ABBREVS = new Set(["p", "c", "v", "n"]);
@@ -97,14 +97,18 @@ function previousWordBefore(text, pos) {
   return text.slice(j + 1, end);
 }
 
-export function countAcademicSentences(text) {
-  if (!text || !text.trim()) {
-    return 0;
+export function splitAcademicSentences(text) {
+  if (!text) {
+    return [];
+  }
+  const raw = String(text);
+  if (!raw.trim()) {
+    return [];
   }
 
-  const src = text.trim();
+  const src = raw.trim();
   const n = src.length;
-  let sentences = 0;
+  const sentences = [];
   let segStart = 0;
   let parenDepth = 0;
   let i = 0;
@@ -399,8 +403,9 @@ export function countAcademicSentences(text) {
         }
       }
 
-      if (ALNUM_RE.test(src.slice(segStart, endIdx))) {
-        sentences += 1;
+      const segment = src.slice(segStart, endIdx).trim();
+      if (segment && ALNUM_RE.test(segment)) {
+        sentences.push(segment);
       }
       parenDepth = tempDepth;
       segStart = look;
@@ -411,11 +416,18 @@ export function countAcademicSentences(text) {
     i += 1;
   }
 
-  if (segStart < n && ALNUM_RE.test(src.slice(segStart))) {
-    sentences += 1;
+  if (segStart < n) {
+    const trailing = src.slice(segStart).trim();
+    if (trailing && ALNUM_RE.test(trailing)) {
+      sentences.push(trailing);
+    }
   }
 
   return sentences;
+}
+
+export function countAcademicSentences(text) {
+  return splitAcademicSentences(text).length;
 }
 
 /**
