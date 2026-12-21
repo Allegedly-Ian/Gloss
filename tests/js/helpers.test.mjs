@@ -15,6 +15,7 @@ import {
 } from "../../gloss/static/js/state.js";
 import {
   formatPageLocator,
+  mergePageLocators,
   extractPrintedPageLocator,
   parseReadingPassages,
   findSelectionLocator,
@@ -92,6 +93,52 @@ test("extractPrintedPageLocator and formatPageLocator handle punctuation variant
   assert.equal(formatPageLocator("pm"), "pm");
   assert.equal(formatPageLocator("pp. IV-IV"), "p. iv");
   assert.equal(formatPageLocator("pp. IV-VI"), "pp. iv-vi");
+});
+
+test("mergePageLocators merges numeric and Roman page spans, normalizes reverse order, and preserves non-page fallbacks", () => {
+  // Empty, nullish, whitespace, and one-sided inputs
+  assert.equal(mergePageLocators("", ""), "");
+  assert.equal(mergePageLocators(null, undefined), "");
+  assert.equal(mergePageLocators("   ", "\t\n"), "");
+  assert.equal(mergePageLocators("", "518"), "p. 518");
+  assert.equal(mergePageLocators("printed 518", ""), "p. 518");
+  assert.equal(mergePageLocators(null, "pages 518-519"), "pp. 518-519");
+  assert.equal(mergePageLocators("sec. 2.1", ""), "sec. 2.1");
+
+  // Identical pages (exact and differently formatted equivalents)
+  assert.equal(mergePageLocators("p. 518", "p. 518"), "p. 518");
+  assert.equal(mergePageLocators("518", "printed p. 518"), "p. 518");
+  assert.equal(mergePageLocators("pp. 518-518", "page 518"), "p. 518");
+  assert.equal(mergePageLocators("pp. 518-519", "518\u2013519"), "pp. 518-519");
+  assert.equal(mergePageLocators("p. xii", "printed XII"), "p. xii");
+
+  // Forward and reverse numeric spans
+  assert.equal(mergePageLocators("p. 518", "p. 519"), "pp. 518-519");
+  assert.equal(mergePageLocators("p. 519", "p. 518"), "pp. 518-519");
+  assert.equal(mergePageLocators("518", "524"), "pp. 518-524");
+  assert.equal(mergePageLocators("printed 524", "page 518"), "pp. 518-524");
+
+  // Numeric range expansion (forward, reverse, overlapping, superset, and reversed range bounds)
+  assert.equal(mergePageLocators("pp. 518-519", "p. 521"), "pp. 518-521");
+  assert.equal(mergePageLocators("p. 521", "pp. 518-519"), "pp. 518-521");
+  assert.equal(mergePageLocators("pp. 518-520", "pp. 519-524"), "pp. 518-524");
+  assert.equal(mergePageLocators("pp. 518-524", "p. 520"), "pp. 518-524");
+  assert.equal(mergePageLocators("pp. 520-518", "p. 519"), "pp. 518-520");
+
+  // Roman numeral spans (forward, reverse, subtractive numerals, and range expansion)
+  assert.equal(mergePageLocators("p. xii", "p. xiv"), "pp. xii-xiv");
+  assert.equal(mergePageLocators("p. xiv", "p. xii"), "pp. xii-xiv");
+  assert.equal(mergePageLocators("pp. xii-xiii", "p. xv"), "pp. xii-xv");
+  assert.equal(mergePageLocators("p. xv", "pp. xii-xiii"), "pp. xii-xv");
+  assert.equal(mergePageLocators("printed IX", "pp. xi-xii"), "pp. ix-xii");
+  assert.equal(mergePageLocators("p. iv", "p. ix"), "pp. iv-ix");
+
+  // Non-page fallback preservation and mixed Roman/Arabic safety
+  assert.equal(mergePageLocators("sec. 2.1", "sec. 2.2"), "sec. 2.1");
+  assert.equal(mergePageLocators("ch. 4, sec. 2", "ch. 4, sec. 2"), "ch. 4, sec. 2");
+  assert.equal(mergePageLocators("p. xii", "p. 3"), "p. xii");
+  assert.equal(mergePageLocators("p. 3", "p. xii"), "p. 3");
+  assert.equal(mergePageLocators("pi", "pm"), "pi");
 });
 
 test("parseReadingPassages and findSelectionLocator handle CRLF, empty page banners, and fallback overrides", () => {
@@ -334,4 +381,84 @@ test("end-to-end pure workbench composition: pinned passage -> quote insertion -
   assert.equal(rollup.status, "satisfied");
   assert.equal(rollup.over_budget_parts, 0);
   assert.equal(rollup.total_sentences, 1);
+});
+
+test("mergePageLocators composes with formatQuotedCitationInsertion, countAcademicSentences, and extractDirectQuotes", () => {
+  const passages = parseReadingPassages({
+    content_text: [
+      "--- page 2 (printed xii) ---",
+      "Substantivalism treats the spacetime manifold",
+      "",
+      "--- page 4 (printed xiv) ---",
+      "as an autonomous bearer of geometric properties.",
+      "",
+      "--- page 12 (printed 518) ---",
+      "Diffeomorphic Lorentzian models on the same manifold",
+      "",
+      "--- page 13 (printed 519) ---",
+      "represent the exact same physical situation.",
+      "",
+      "--- page 15 (printed 521) ---",
+      "Determinism fails only if bare points differ physically.",
+    ].join("\n"),
+    locator: "pp. 518-521",
+  });
+  assert.equal(passages.length, 5);
+
+  // 1. Numeric cross-card selection (forward & reverse) across a sentence spanning a page break
+  const numericSpan = mergePageLocators(passages[2].locator, passages[3].locator);
+  assert.equal(numericSpan, "pp. 518-519");
+  assert.equal(mergePageLocators(passages[3].locator, passages[2].locator), "pp. 518-519");
+
+  const numericCitation = formatQuotedCitationInsertion(
+    `${passages[2].text} ${passages[3].text}`,
+    { docTitle: "Earman & Norton 1987", locator: numericSpan }
+  );
+  assert.equal(
+    numericCitation,
+    '"Diffeomorphic Lorentzian models on the same manifold represent the exact same physical situation" (Earman & Norton 1987, pp. 518-519).'
+  );
+  assert.equal(countAcademicSentences(numericCitation), 1);
+  assert.deepEqual(extractDirectQuotes(numericCitation, 20), [
+    "Diffeomorphic Lorentzian models on the same manifold represent the exact same physical situation",
+  ]);
+
+  // 2. Range expansion ('pp. 518-519' + 'p. 521' -> 'pp. 518-521') across two quoted sentences
+  const expandedSpan = mergePageLocators(numericSpan, passages[4].locator);
+  assert.equal(expandedSpan, "pp. 518-521");
+  const multiSentenceCitation = formatQuotedCitationInsertion(
+    `${passages[2].text} ${passages[3].text} ${passages[4].text}`,
+    { docTitle: "Earman & Norton 1987", locator: expandedSpan }
+  );
+  assert.equal(
+    multiSentenceCitation,
+    '"Diffeomorphic Lorentzian models on the same manifold represent the exact same physical situation. Determinism fails only if bare points differ physically" (Earman & Norton 1987, pp. 518-521).'
+  );
+  assert.equal(countAcademicSentences(multiSentenceCitation), 2);
+  assert.deepEqual(extractDirectQuotes(multiSentenceCitation, 20), [
+    "Diffeomorphic Lorentzian models on the same manifold represent the exact same physical situation. Determinism fails only if bare points differ physically",
+  ]);
+
+  // 3. Roman numeral preface span ('p. xii' + 'p. xiv' -> 'pp. xii-xiv') appended into a Part draft
+  const romanSpan = mergePageLocators(passages[0].locator, passages[1].locator);
+  assert.equal(romanSpan, "pp. xii-xiv");
+  const romanCitation = formatQuotedCitationInsertion(
+    `${passages[0].text} ${passages[1].text}`,
+    { source: "Earman 1989", locator: romanSpan }
+  );
+  assert.equal(
+    romanCitation,
+    '"Substantivalism treats the spacetime manifold as an autonomous bearer of geometric properties" (Earman 1989, pp. xii-xiv).'
+  );
+  assert.equal(countAcademicSentences(romanCitation), 1);
+  assert.deepEqual(extractDirectQuotes(romanCitation, 20), [
+    "Substantivalism treats the spacetime manifold as an autonomous bearer of geometric properties",
+  ]);
+
+  const combinedDraft = insertTextAtCursor(numericCitation, romanCitation).text;
+  assert.equal(countAcademicSentences(combinedDraft), 2);
+  assert.deepEqual(extractDirectQuotes(combinedDraft, 20), [
+    "Diffeomorphic Lorentzian models on the same manifold represent the exact same physical situation",
+    "Substantivalism treats the spacetime manifold as an autonomous bearer of geometric properties",
+  ]);
 });

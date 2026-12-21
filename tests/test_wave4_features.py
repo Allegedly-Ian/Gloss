@@ -2177,6 +2177,22 @@ def _extract_esm_imports(cleaned_src: str) -> list[tuple[str, list[str]]]:
         elif clause:
             symbols.append("default")
         imports.append((specifier, symbols))
+    for side_m in re.finditer(r"\bimport\s+['\"]([^'\"]+)['\"]", cleaned_src):
+        imports.append((side_m.group(1).strip(), []))
+    for reexp_m in re.finditer(
+        r"\bexport\s+\{([^}]*)\}\s+from\s+['\"]([^'\"]+)['\"]", cleaned_src
+    ):
+        re_syms: list[str] = []
+        for item in reexp_m.group(1).split(","):
+            tok = item.strip()
+            if not tok:
+                continue
+            orig = re.split(r"\s+as\s+", tok)[0].strip()
+            if orig:
+                re_syms.append(orig)
+        imports.append((reexp_m.group(2).strip(), re_syms))
+    for star_m in re.finditer(r"\bexport\s+\*\s+from\s+['\"]([^'\"]+)['\"]", cleaned_src):
+        imports.append((star_m.group(1).strip(), []))
     return imports
 
 
@@ -2377,6 +2393,7 @@ class Wave4PolishAndFrontendContractTests(unittest.TestCase):
             self.assertEqual(st_js, 200)
             self.assertIn("javascript", hdrs_js.get("content-type", "").lower())
             self.assertIn(b"export function extractPrintedPageLocator", body_js)
+            self.assertIn(b"export function mergePageLocators", body_js)
 
             for traversal_path in (
                 "/static/../../package.json",
@@ -2475,13 +2492,142 @@ class Wave4PolishAndFrontendContractTests(unittest.TestCase):
         ):
             self.assertIn(css_token, app_css)
 
+    def test_split_workbench_selection_isolation_active_part_sync_and_keyboard_contracts(
+        self,
+    ) -> None:
+        js_dir = STATIC_DIR / "js"
+        index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        app_css = (STATIC_DIR / "css" / "app.css").read_text(encoding="utf-8")
+        app_js = (js_dir / "app.js").read_text(encoding="utf-8")
+        editor_js = (js_dir / "editor.js").read_text(encoding="utf-8")
+        manuscript_js = (js_dir / "manuscript.js").read_text(encoding="utf-8")
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+
+        def _extract_js_brace_block(src: str, header_regex: str) -> str:
+            m = re.search(header_regex, src)
+            self.assertIsNotNone(m, f"Missing JS block matching {header_regex}")
+            assert m is not None
+            open_brace = src.find("{", m.end() - 1)
+            self.assertGreaterEqual(open_brace, 0)
+            depth = 0
+            for idx_b in range(open_brace, len(src)):
+                if src[idx_b] == "{":
+                    depth += 1
+                elif src[idx_b] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src[open_brace + 1 : idx_b]
+            self.fail(f"Unclosed brace block for {header_regex}")
+
+        # 1. manuscript.js: #pinned-passages-list selection scoping, .pinned-passage-head removal,
+        #    cross-card mergePageLocators, and initial active-Part highlight / button title sync
+        capture_body = _extract_js_brace_block(
+            manuscript_js,
+            r"function\s+captureCurrentReadingSelection\s*\([^)]*\)\s*\{",
+        )
+        for sel_token in (
+            "#pinned-passages-list",
+            "passagesList.contains(anchorNode)",
+            "passagesList.contains(focusNode)",
+            "[data-passage-text]",
+            "cloneContents",
+            ".pinned-passage-head",
+            ".pinned-reading-toolbar",
+            ".remove()",
+            "mergePageLocators(anchorLoc, focusLoc)",
+        ):
+            self.assertIn(
+                sel_token,
+                capture_body,
+                f"captureCurrentReadingSelection() missing expected guard: {sel_token}",
+            )
+
+        for sync_token in (
+            "function resolveManuscriptActivePartId(",
+            "resolveDisplayActivePart(paper)?.part?.id",
+            ".pinned-insert-block-btn",
+        ):
+            self.assertIn(sync_token, manuscript_js)
+
+        # 2. app.css: user-select: none on toolbar & passage headers, user-select: text on body,
+        #    and sticky top: 0 (not negative -20px) on .pinned-reading-toolbar
+        def _extract_css_rule(selector: str) -> str:
+            m = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", app_css)
+            self.assertIsNotNone(m, f"Missing CSS rule for {selector} in app.css")
+            assert m is not None
+            return m.group(1)
+
+        toolbar_css = _extract_css_rule(".pinned-reading-toolbar")
+        self.assertRegex(toolbar_css, r"\bposition\s*:\s*sticky\s*;")
+        self.assertRegex(toolbar_css, r"\btop\s*:\s*0(?:px)?\s*;")
+        self.assertNotIn("-20px", toolbar_css)
+        self.assertRegex(toolbar_css, r"\buser-select\s*:\s*none\s*;")
+
+        head_css = _extract_css_rule(".pinned-passage-head")
+        self.assertRegex(head_css, r"\buser-select\s*:\s*none\s*;")
+
+        passage_text_css = _extract_css_rule(".pinned-passage-text")
+        self.assertRegex(passage_text_css, r"\buser-select\s*:\s*text\s*;")
+
+        # 3. editor.js & app.js: closeMovePartPanel export, Escape priority & focus restoration,
+        #    KeyS / KeyR Split Workbench shortcuts, and Left/Right tablist arrow navigation
+        self.assertIn("export function closeMovePartPanel(", editor_js)
+        self.assertIn('[data-action="toggle-move-part-panel"]', editor_js)
+
+        esc_body = _extract_js_brace_block(
+            app_js,
+            r'if\s*\(\s*ev\.key\s*===\s*"Escape"\s*\)\s*\{',
+        )
+        idx_sweep = esc_body.find("closeSweepPreviewPopover({ restoreFocus: true })")
+        idx_lib = esc_body.find("closeLibraryDrawer()")
+        idx_move = esc_body.find("closeMovePartPanel({ restoreFocus: true })")
+        idx_focus = esc_body.find("setFocusMode(false)")
+        self.assertGreaterEqual(idx_sweep, 0)
+        self.assertGreater(idx_lib, idx_sweep)
+        self.assertGreater(idx_move, idx_lib)
+        self.assertGreater(idx_focus, idx_move)
+        self.assertIn("state.openMovePartId !== null", esc_body)
+
+        for app_shortcut_token in (
+            'ev.code === "KeyS"',
+            'ev.code === "KeyR"',
+            'attachTablistArrowNav(".view-mode-group", "[data-view-mode]")',
+            'attachTablistArrowNav(".companion-tabs", "[data-companion-mode]")',
+            'ev.key !== "ArrowLeft"',
+            'ev.key !== "ArrowRight"',
+        ):
+            self.assertIn(app_shortcut_token, app_js)
+
+        self.assertRegex(
+            index_html,
+            r'class="companion-tabs"[^>]*\brole="tablist"',
+        )
+        self.assertIn("Alt+S", index_html)
+        self.assertIn("Alt+R", index_html)
+        self.assertIn("Alt+S", readme)
+        self.assertIn("Alt+R", readme)
+
     def test_es2022_modules_and_js_unit_suites_static_graph_and_optional_node_runner(self) -> None:
         js_dir = STATIC_DIR / "js"
         js_Tests_dir = REPO_ROOT / "tests" / "js"
 
         app_modules = sorted(js_dir.glob("*.js"))
         test_modules = sorted(js_Tests_dir.glob("*.test.mjs"))
-        self.assertGreaterEqual(len(app_modules), 9)
+        for required_app_mod in (
+            "api.js",
+            "app.js",
+            "editor.js",
+            "library.js",
+            "manuscript.js",
+            "modals.js",
+            "sentences.js",
+            "state.js",
+            "workbench_helpers.js",
+        ):
+            self.assertTrue(
+                (js_dir / required_app_mod).is_file(),
+                f"Missing required frontend ES2022 module: gloss/static/js/{required_app_mod}",
+            )
         for required_test in (
             "sentences.test.mjs",
             "state.test.mjs",
@@ -2496,15 +2642,23 @@ class Wave4PolishAndFrontendContractTests(unittest.TestCase):
         # 1. Lex every JS and MJS file (balanced delimiters, strings, template literals, regexes, comments)
         cleaned_by_path: dict[Path, str] = {}
         exports_by_path: dict[Path, set[str]] = {}
+        imports_by_path: dict[Path, list[tuple[str, list[str]]]] = {}
         for mod_path in [*app_modules, *test_modules]:
-            cleaned = _lex_and_check_es2022_module(mod_path.resolve())
-            cleaned_by_path[mod_path.resolve()] = cleaned
-            exports_by_path[mod_path.resolve()] = _extract_esm_exports(cleaned)
+            resolved_mod = mod_path.resolve()
+            cleaned = _lex_and_check_es2022_module(resolved_mod)
+            self.assertNotRegex(
+                cleaned,
+                r"\bmodule\.exports\b|\brequire\s*\(",
+                f"CommonJS construct found in ES2022 module {mod_path.name}",
+            )
+            cleaned_by_path[resolved_mod] = cleaned
+            exports_by_path[resolved_mod] = _extract_esm_exports(cleaned)
+            imports_by_path[resolved_mod] = _extract_esm_imports(cleaned)
 
         # 2. Verify every relative import resolves to an existing module and valid exported symbols
-        for mod_path, cleaned in cleaned_by_path.items():
-            imports = _extract_esm_imports(cleaned)
-            if mod_path in [p.resolve() for p in test_modules]:
+        resolved_test_set = {p.resolve() for p in test_modules}
+        for mod_path, imports in imports_by_path.items():
+            if mod_path in resolved_test_set:
                 specifiers = {sp for sp, _ in imports}
                 self.assertIn("node:test", specifiers, f"{mod_path.name} must import node:test")
                 self.assertIn(
@@ -2533,10 +2687,50 @@ class Wave4PolishAndFrontendContractTests(unittest.TestCase):
                         f"Symbol '{sym}' imported by {mod_path.name} is not exported by {target.name}",
                     )
 
+        # Explicit Round-2 symbol export/import resolution checks
+        wb_resolved = (js_dir / "workbench_helpers.js").resolve()
+        ms_resolved = (js_dir / "manuscript.js").resolve()
+        ed_resolved = (js_dir / "editor.js").resolve()
+        app_resolved = (js_dir / "app.js").resolve()
+        helpers_test_resolved = (js_Tests_dir / "helpers.test.mjs").resolve()
+
+        self.assertIn("mergePageLocators", exports_by_path[wb_resolved])
+        self.assertTrue(
+            any(
+                (ms_resolved.parent / sp).resolve() == wb_resolved and "mergePageLocators" in syms
+                for sp, syms in imports_by_path[ms_resolved]
+                if not sp.startswith("node:")
+            ),
+            "manuscript.js must import mergePageLocators from workbench_helpers.js",
+        )
+        self.assertTrue(
+            any(
+                (helpers_test_resolved.parent / sp).resolve() == wb_resolved
+                and "mergePageLocators" in syms
+                for sp, syms in imports_by_path[helpers_test_resolved]
+                if not sp.startswith("node:")
+            ),
+            "tests/js/helpers.test.mjs must import mergePageLocators from workbench_helpers.js",
+        )
+        self.assertIn("closeMovePartPanel", exports_by_path[ed_resolved])
+        self.assertTrue(
+            any(
+                (app_resolved.parent / sp).resolve() == ed_resolved
+                and "closeMovePartPanel" in syms
+                for sp, syms in imports_by_path[app_resolved]
+                if not sp.startswith("node:")
+            ),
+            "app.js must import closeMovePartPanel from editor.js",
+        )
+
         # 3. Verify pure headless modules avoid unguarded browser globals
         for pure_name in ("sentences.js", "workbench_helpers.js"):
             pure_clean = cleaned_by_path[(js_dir / pure_name).resolve()]
             self.assertNotRegex(pure_clean, r"\b(?:window|document)\b")
+        self.assertNotRegex(
+            wb_resolved.read_text(encoding="utf-8"),
+            r"\b(?:window|document)\b",
+        )
         state_raw = (js_dir / "state.js").read_text(encoding="utf-8")
         self.assertIn('typeof document === "undefined"', state_raw)
         self.assertNotRegex(cleaned_by_path[(js_dir / "state.js").resolve()], r"\bwindow\b")
@@ -2702,6 +2896,196 @@ class Wave4PolishAndFrontendContractTests(unittest.TestCase):
         self.assertIsNone(prefixed_roman_re.fullmatch("pm"))
         self.assertEqual(_py_normalize_page_num("pi"), "pi")
         self.assertEqual(_py_normalize_page_num("pm"), "pm")
+
+        # (e) Extract parseNumericLocatorBounds / parseRomanLocatorBounds regexes and verify mergePageLocators
+        num_bounds_fn = re.search(
+            r"function\s+parseNumericLocatorBounds\s*\([^)]*\)\s*\{([\s\S]*?)\n\}",
+            wb_src,
+        )
+        self.assertIsNotNone(
+            num_bounds_fn, "Missing parseNumericLocatorBounds() in workbench_helpers.js"
+        )
+        assert num_bounds_fn is not None
+        num_bounds_rx = re.search(
+            r"\.match\(\s*/((?:\\.|\[(?:\\.|[^\]])*\]|[^/\n])+)/([a-z]*)\s*\)",
+            num_bounds_fn.group(1),
+        )
+        self.assertIsNotNone(num_bounds_rx)
+        assert num_bounds_rx is not None
+        numeric_bounds_re = _compile_js_regex_literal(
+            num_bounds_rx.group(1), num_bounds_rx.group(2)
+        )
+
+        rom_bounds_fn = re.search(
+            r"function\s+parseRomanLocatorBounds\s*\([^)]*\)\s*\{([\s\S]*?)\n\}",
+            wb_src,
+        )
+        self.assertIsNotNone(
+            rom_bounds_fn, "Missing parseRomanLocatorBounds() in workbench_helpers.js"
+        )
+        assert rom_bounds_fn is not None
+        rom_bounds_rx = re.search(
+            r"\.match\(\s*/((?:\\.|\[(?:\\.|[^\]])*\]|[^/\n])+)/([a-z]*)\s*\)",
+            rom_bounds_fn.group(1),
+        )
+        self.assertIsNotNone(rom_bounds_rx)
+        assert rom_bounds_rx is not None
+        roman_bounds_re = _compile_js_regex_literal(
+            rom_bounds_rx.group(1), rom_bounds_rx.group(2)
+        )
+
+        roman_vals = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+
+        def _py_roman_to_int(s: str) -> int:
+            s_low = s.lower()
+            total = 0
+            for idx_r, ch_r in enumerate(s_low):
+                cur = roman_vals.get(ch_r, 0)
+                nxt = roman_vals.get(s_low[idx_r + 1], 0) if idx_r + 1 < len(s_low) else 0
+                total += -cur if cur < nxt else cur
+            return total
+
+        def _py_is_strict_roman_range(raw: str) -> bool:
+            m_rr = re.match(
+                r"^([ivxlcdm]+)(?:\s*[-\u2013\u2014]\s*([ivxlcdm]+))?$",
+                raw,
+                re.IGNORECASE,
+            )
+            return bool(
+                m_rr
+                and strict_roman_re.fullmatch(m_rr.group(1))
+                and (not m_rr.group(2) or strict_roman_re.fullmatch(m_rr.group(2)))
+            )
+
+        def _py_format_page_locator(raw: str | None) -> str:
+            clean = re.sub(r"\s+", " ", ("" if raw is None else str(raw)).strip())
+            if not clean:
+                return ""
+            had_printed = bool(re.match(r"^printed(?:\s*[:#]\s*|\s+)", clean, re.IGNORECASE))
+            if had_printed:
+                rest = re.sub(
+                    r"^printed(?:\s*[:#]\s*|\s+)", "", clean, count=1, flags=re.IGNORECASE
+                ).strip()
+                rom_pref = re.match(
+                    r"^(?:pages?\s+|pp?(?:\.\s*|\s+))([ivxlcdm]+(?:\s*[-\u2013\u2014]\s*[ivxlcdm]+)?)$",
+                    rest,
+                    re.IGNORECASE,
+                )
+                if (
+                    re.fullmatch(
+                        r"(?:pages?\s+|pp?\.?\s*)?\d+(?:\s*[-\u2013\u2014]\s*\d+)?",
+                        rest,
+                        re.IGNORECASE,
+                    )
+                    or (rom_pref and _py_is_strict_roman_range(rom_pref.group(1)))
+                    or _py_is_strict_roman_range(rest)
+                ):
+                    clean = rest
+            wp = re.fullmatch(
+                r"pages?\s+(\d+)(?:\s*[-\u2013\u2014]\s*(\d+))?", clean, re.IGNORECASE
+            )
+            if wp:
+                return (
+                    f"pp. {wp.group(1)}-{wp.group(2)}"
+                    if wp.group(2) and wp.group(2) != wp.group(1)
+                    else f"p. {wp.group(1)}"
+                )
+            if re.fullmatch(r"\d+", clean):
+                return f"p. {clean}"
+            if had_printed:
+                br = re.fullmatch(
+                    r"([ivxlcdm]+)(?:\s*[-\u2013\u2014]\s*([ivxlcdm]+))?",
+                    clean,
+                    re.IGNORECASE,
+                )
+                if (
+                    br
+                    and strict_roman_re.fullmatch(br.group(1))
+                    and (not br.group(2) or strict_roman_re.fullmatch(br.group(2)))
+                ):
+                    st_r, en_r = br.group(1).lower(), (br.group(2) or "").lower()
+                    return f"pp. {st_r}-{en_r}" if en_r and en_r != st_r else f"p. {st_r}"
+            brg = re.fullmatch(r"(\d+)\s*[-\u2013\u2014]\s*(\d+)", clean)
+            if brg:
+                return (
+                    f"p. {brg.group(1)}"
+                    if brg.group(1) == brg.group(2)
+                    else f"pp. {brg.group(1)}-{brg.group(2)}"
+                )
+            pf = re.fullmatch(
+                r"pp?\.?\s*(\d+)(?:\s*[-\u2013\u2014]\s*(\d+))?", clean, re.IGNORECASE
+            )
+            if pf:
+                return (
+                    f"pp. {pf.group(1)}-{pf.group(2)}"
+                    if pf.group(2) and pf.group(2) != pf.group(1)
+                    else f"p. {pf.group(1)}"
+                )
+            pfr = prefixed_roman_re.fullmatch(clean)
+            if (
+                pfr
+                and strict_roman_re.fullmatch(pfr.group(1))
+                and (not pfr.group(2) or strict_roman_re.fullmatch(pfr.group(2)))
+            ):
+                st_r, en_r = pfr.group(1).lower(), (pfr.group(2) or "").lower()
+                return f"pp. {st_r}-{en_r}" if en_r and en_r != st_r else f"p. {st_r}"
+            return clean
+
+        def _py_merge_page_locators(loc_a: str | None, loc_b: str | None) -> str:
+            a_clean = _py_format_page_locator(loc_a)
+            b_clean = _py_format_page_locator(loc_b)
+            if not a_clean:
+                return b_clean
+            if not b_clean:
+                return a_clean
+            if a_clean == b_clean:
+                return a_clean
+            na = numeric_bounds_re.fullmatch(a_clean)
+            nb = numeric_bounds_re.fullmatch(b_clean)
+            if na and nb:
+                a1, a2 = int(na.group(1)), int(na.group(2) or na.group(1))
+                b1, b2 = int(nb.group(1)), int(nb.group(2) or nb.group(1))
+                lo = min(a1, a2, b1, b2)
+                hi = max(a1, a2, b1, b2)
+                return f"p. {lo}" if lo == hi else f"pp. {lo}-{hi}"
+            ra = roman_bounds_re.fullmatch(a_clean)
+            rb = roman_bounds_re.fullmatch(b_clean)
+            if ra and rb:
+                ra1, ra2 = ra.group(1).lower(), (ra.group(2) or ra.group(1)).lower()
+                rb1, rb2 = rb.group(1).lower(), (rb.group(2) or rb.group(1)).lower()
+                if all(strict_roman_re.fullmatch(tok) for tok in (ra1, ra2, rb1, rb2)):
+                    pts_a = sorted(
+                        [(_py_roman_to_int(ra1), ra1), (_py_roman_to_int(ra2), ra2)],
+                        key=lambda x: x[0],
+                    )
+                    pts_b = sorted(
+                        [(_py_roman_to_int(rb1), rb1), (_py_roman_to_int(rb2), rb2)],
+                        key=lambda x: x[0],
+                    )
+                    lo_pt = pts_a[0] if pts_a[0][0] <= pts_b[0][0] else pts_b[0]
+                    hi_pt = pts_a[1] if pts_a[1][0] >= pts_b[1][0] else pts_b[1]
+                    return (
+                        f"p. {lo_pt[1]}"
+                        if lo_pt[0] == hi_pt[0]
+                        else f"pp. {lo_pt[1]}-{hi_pt[1]}"
+                    )
+            return a_clean
+
+        helpers_test_src = helpers_test_resolved.read_text(encoding="utf-8")
+        merge_cases = re.findall(
+            r'assert\.equal\(\s*mergePageLocators\(\s*(null|undefined|"(?:[^"\\]|\\.)*")\s*,\s*(null|undefined|"(?:[^"\\]|\\.)*")\s*\)\s*,\s*("(?:[^"\\]|\\.)*")\s*\)',
+            helpers_test_src,
+        )
+        self.assertGreaterEqual(len(merge_cases), 28)
+        for raw_a, raw_b, raw_exp in merge_cases:
+            val_a = None if raw_a in ("null", "undefined") else json.loads(raw_a)
+            val_b = None if raw_b in ("null", "undefined") else json.loads(raw_b)
+            expected_merged = json.loads(raw_exp)
+            self.assertEqual(
+                _py_merge_page_locators(val_a, val_b),
+                expected_merged,
+                f"mergePageLocators parity mismatch for ({val_a!r}, {val_b!r})",
+            )
 
         # 6. Optional real Node execution when `node` is installed on the host machine
         node_bin = shutil.which("node")
