@@ -8,11 +8,12 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, Callable, Iterator
 
 from .config import PROVIDER_PRESETS, VALID_PROVIDERS
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+STREAM_FALLBACK_STATUSES: frozenset[int] = frozenset({400, 404, 405, 501})
 
 
 class LLMError(RuntimeError):
@@ -44,6 +45,13 @@ class LLMSchemaError(LLMError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message, status_code=502, code="llm_schema_error")
+
+
+class LLMStreamCancelled(LLMError):
+    """Raised internally when a streaming LLM request is cancelled mid-flight."""
+
+    def __init__(self, message: str = "Streaming request cancelled.") -> None:
+        super().__init__(message, status_code=499, code="stream_cancelled")
 
 
 def redact_secret(text: str, secret: str) -> str:
@@ -283,23 +291,132 @@ def validate_example_payload(payload: dict[str, Any]) -> str:
     return " ".join(example.split()).strip()
 
 
+def extract_partial_coach_fields(raw_buffer: str) -> dict[str, Any]:
+    """Best-effort progressive extraction of completed top-level coach JSON fields while streaming."""
+    if not isinstance(raw_buffer, str) or not raw_buffer.strip():
+        return {}
+
+    brace_idx = raw_buffer.find("{")
+    if brace_idx == -1:
+        return {}
+
+    text = raw_buffer[brace_idx:]
+    decoder = json.JSONDecoder()
+    raw_fields: dict[str, Any] = {}
+
+    try:
+        full_obj, _ = decoder.raw_decode(text)
+        if isinstance(full_obj, dict):
+            raw_fields = full_obj
+    except json.JSONDecodeError:
+        i = 1
+        n = len(text)
+        while i < n:
+            while i < n and text[i] in " \t\r\n,":
+                i += 1
+            if i >= n or text[i] == "}":
+                break
+            if text[i] != '"':
+                break
+            try:
+                key, next_i = decoder.raw_decode(text, i)
+            except json.JSONDecodeError:
+                break
+            if not isinstance(key, str):
+                break
+            i = next_i
+            while i < n and text[i] in " \t\r\n":
+                i += 1
+            if i >= n or text[i] != ":":
+                break
+            i += 1
+            while i < n and text[i] in " \t\r\n":
+                i += 1
+            if i >= n:
+                break
+            try:
+                val, next_i = decoder.raw_decode(text, i)
+                raw_fields[key] = val
+                i = next_i
+            except json.JSONDecodeError:
+                if text[i] == "[":
+                    items: list[str] = []
+                    j = i + 1
+                    while j < n:
+                        while j < n and text[j] in " \t\r\n,":
+                            j += 1
+                        if j >= n or text[j] == "]":
+                            break
+                        try:
+                            elem, next_j = decoder.raw_decode(text, j)
+                        except json.JSONDecodeError:
+                            break
+                        if isinstance(elem, str) and elem.strip():
+                            items.append(elem.strip())
+                        j = next_j
+                    if items:
+                        raw_fields[key] = items
+                break
+
+    partial: dict[str, Any] = {}
+    if isinstance(raw_fields.get("job_state"), str):
+        norm = raw_fields["job_state"].strip().lower().replace(" ", "_").replace("-", "_")
+        if norm in ("not_started", "partial", "satisfied"):
+            partial["job_state"] = norm
+        elif norm in ("complete", "completed", "met"):
+            partial["job_state"] = "satisfied"
+        elif norm in ("in_progress", "incomplete", "partially_met"):
+            partial["job_state"] = "partial"
+        elif norm in ("unstarted", "empty"):
+            partial["job_state"] = "not_started"
+    elif isinstance(raw_fields.get("complete_for_job"), bool):
+        partial["job_state"] = "satisfied" if raw_fields["complete_for_job"] else "partial"
+
+    raw_what = (
+        raw_fields.get("what_else_to_write")
+        if "what_else_to_write" in raw_fields
+        else raw_fields.get("missing_next")
+    )
+    if isinstance(raw_what, list):
+        bullets = [x.strip() for x in raw_what if isinstance(x, str) and x.strip()][:3]
+        if bullets:
+            partial["what_else_to_write"] = bullets
+
+    raw_fulfilled = (
+        raw_fields.get("fulfilled")
+        if "fulfilled" in raw_fields
+        else raw_fields.get("fulfilled_points")
+    )
+    if isinstance(raw_fulfilled, list):
+        fulfilled = [x.strip() for x in raw_fulfilled if isinstance(x, str) and x.strip()]
+        if fulfilled:
+            partial["fulfilled"] = fulfilled
+
+    raw_note = (
+        raw_fields.get("sentence_note")
+        if "sentence_note" in raw_fields
+        else raw_fields.get("scope_note")
+    )
+    if isinstance(raw_note, str) and raw_note.strip():
+        partial["sentence_note"] = raw_note.strip()
+
+    return partial
+
+
 class LLMClient:
-    """Stateless stdlib HTTP client for Gemini, Anthropic, and OpenAI-compatible JSON endpoints."""
+    """Stateless stdlib HTTP client for Gemini, Anthropic, and OpenAI-compatible JSON & SSE endpoints."""
 
     def __init__(self, timeout_seconds: float = 45.0) -> None:
         self.timeout_seconds = timeout_seconds
 
-    def generate_json(
-        self,
+    @staticmethod
+    def validate_config(
         *,
         provider: str,
         model: str,
         api_key: str,
-        system_prompt: str,
-        user_prompt: str,
         base_url: str = "",
-        timeout_seconds: float | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[str, str, str, str]:
         prov = (provider or "").strip().lower()
         if prov not in VALID_PROVIDERS:
             raise LLMConfigError(
@@ -315,8 +432,26 @@ class LLMClient:
                 f"No API key configured for provider '{prov}'. Add your API key in Settings.",
                 code="missing_api_key",
             )
-
         effective_base = (base_url or "").strip().rstrip("/") or PROVIDER_PRESETS[prov]["default_base_url"]
+        return prov, clean_model, clean_key, effective_base
+
+    def _generate_raw_text(
+        self,
+        *,
+        provider: str,
+        model: str,
+        api_key: str,
+        system_prompt: str,
+        user_prompt: str,
+        base_url: str = "",
+        timeout_seconds: float | None = None,
+    ) -> str:
+        prov, clean_model, clean_key, effective_base = self.validate_config(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+        )
         timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
 
         url, headers, body = self._build_wire_request(
@@ -326,6 +461,7 @@ class LLMClient:
             api_key=clean_key,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
+            stream=False,
         )
 
         req = urllib.request.Request(
@@ -369,8 +505,243 @@ class LLMClient:
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise LLMUpstreamError(f"Upstream {prov} API did not return valid JSON.") from exc
 
-        raw_text = self._extract_wire_text(prov, wire_json)
+        return self._extract_wire_text(prov, wire_json)
+
+    def generate_json(
+        self,
+        *,
+        provider: str,
+        model: str,
+        api_key: str,
+        system_prompt: str,
+        user_prompt: str,
+        base_url: str = "",
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        raw_text = self._generate_raw_text(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            base_url=base_url,
+            timeout_seconds=timeout_seconds,
+        )
         return extract_json_object(raw_text)
+
+    def iter_stream_text(
+        self,
+        *,
+        provider: str,
+        model: str,
+        api_key: str,
+        system_prompt: str,
+        user_prompt: str,
+        base_url: str = "",
+        timeout_seconds: float | None = None,
+        on_fallback: Callable[[str], None] | None = None,
+    ) -> Iterator[str]:
+        """Yield incremental text deltas via true line-by-line SSE across Gemini, Anthropic, and OpenAI.
+
+        Automatically falls back to non-streaming JSON when upstream responds with
+        `application/json` or rejects streaming with HTTP 400/404/405/501.
+        """
+        prov, clean_model, clean_key, effective_base = self.validate_config(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+        )
+        timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+
+        url, headers, body = self._build_wire_request(
+            provider=prov,
+            base_url=effective_base,
+            model=clean_model,
+            api_key=clean_key,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            stream=True,
+        )
+
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            except Exception:
+                err_body = ""
+            finally:
+                exc.close()
+            if code in STREAM_FALLBACK_STATUSES:
+                if on_fallback is not None:
+                    on_fallback(f"http_{code}")
+                fallback_text = self._generate_raw_text(
+                    provider=prov,
+                    model=clean_model,
+                    api_key=clean_key,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    base_url=effective_base,
+                    timeout_seconds=timeout,
+                )
+                if fallback_text:
+                    yield fallback_text
+                return
+            safe_detail = redact_secret(err_body, clean_key).strip()
+            msg = f"Upstream {prov} API returned HTTP {code}"
+            if safe_detail:
+                msg = f"{msg}: {safe_detail}"
+            raise LLMUpstreamError(msg, upstream_status=code) from exc
+        except urllib.error.URLError as exc:
+            safe_reason = redact_secret(str(exc.reason), clean_key)
+            raise LLMUpstreamError(
+                f"Could not reach {prov} API endpoint ({safe_reason})."
+            ) from exc
+        except TimeoutError as exc:
+            raise LLMUpstreamError(f"Timed out waiting for {prov} API response.") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            safe_err = redact_secret(str(exc), clean_key)
+            raise LLMUpstreamError(
+                f"Connection error communicating with {prov} API ({safe_err})."
+            ) from exc
+
+        try:
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            if "text/event-stream" not in content_type:
+                if on_fallback is not None:
+                    on_fallback("json_content_type")
+                raw_bytes = resp.read()
+                try:
+                    wire_json = json.loads(raw_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise LLMUpstreamError(
+                        f"Upstream {prov} API did not return valid JSON."
+                    ) from exc
+                fallback_text = self._extract_wire_text(prov, wire_json)
+                if fallback_text:
+                    yield fallback_text
+                return
+
+            event_name = ""
+            data_lines: list[str] = []
+
+            def dispatch_frame(ev: str, lines: list[str]) -> tuple[str, bool]:
+                if not lines:
+                    return "", False
+                payload_str = "\n".join(lines).strip()
+                if not payload_str:
+                    return "", False
+                if payload_str == "[DONE]":
+                    return "", True
+                try:
+                    frame_json = json.loads(payload_str)
+                except json.JSONDecodeError as exc:
+                    safe_snippet = redact_secret(payload_str[:200], clean_key)
+                    raise LLMUpstreamError(
+                        f"Upstream {prov} SSE frame contained invalid JSON ({safe_snippet})."
+                    ) from exc
+                return self._extract_stream_delta(
+                    prov,
+                    ev,
+                    frame_json,
+                    api_key=clean_key,
+                )
+
+            while True:
+                raw_line = resp.readline()
+                if not raw_line:
+                    delta, _ = dispatch_frame(event_name, data_lines)
+                    if delta:
+                        yield delta
+                    break
+
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line == "":
+                    delta, is_done = dispatch_frame(event_name, data_lines)
+                    event_name = ""
+                    data_lines = []
+                    if delta:
+                        yield delta
+                    if is_done:
+                        break
+                    continue
+
+                if line.startswith(":"):
+                    continue
+
+                field, sep, value = line.partition(":")
+                if not sep:
+                    field = line
+                    value = ""
+                elif value.startswith(" "):
+                    value = value[1:]
+
+                if field == "event":
+                    event_name = value.strip()
+                elif field == "data":
+                    data_lines.append(value)
+        except LLMError:
+            raise
+        except TimeoutError as exc:
+            raise LLMUpstreamError(f"Timed out streaming from {prov} API.") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            safe_err = redact_secret(str(exc), clean_key)
+            raise LLMUpstreamError(
+                f"Connection error streaming from {prov} API ({safe_err})."
+            ) from exc
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    def stream_generate_json(
+        self,
+        *,
+        provider: str,
+        model: str,
+        api_key: str,
+        system_prompt: str,
+        user_prompt: str,
+        base_url: str = "",
+        timeout_seconds: float | None = None,
+        on_delta: Callable[[str], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+        on_fallback: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Stream JSON generation over SSE (with automatic JSON fallback) and parse the resulting JSON object."""
+        chunks: list[str] = []
+        stream_iter = self.iter_stream_text(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            base_url=base_url,
+            timeout_seconds=timeout_seconds,
+            on_fallback=on_fallback,
+        )
+        try:
+            for chunk in stream_iter:
+                if should_cancel is not None and should_cancel():
+                    raise LLMStreamCancelled("Streaming request cancelled.")
+                if chunk:
+                    chunks.append(chunk)
+                    if on_delta is not None:
+                        on_delta(chunk)
+        finally:
+            stream_iter.close()
+        return extract_json_object("".join(chunks))
 
     @staticmethod
     def _build_wire_request(
@@ -381,15 +752,21 @@ class LLMClient:
         api_key: str,
         system_prompt: str,
         user_prompt: str,
+        stream: bool = False,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         if provider == "gemini":
             model_id = model[len("models/") :] if model.startswith("models/") else model
             encoded_model = urllib.parse.quote(model_id, safe="-_.")
-            url = f"{base_url}/v1beta/models/{encoded_model}:generateContent"
+            if stream:
+                url = f"{base_url}/v1beta/models/{encoded_model}:streamGenerateContent?alt=sse"
+            else:
+                url = f"{base_url}/v1beta/models/{encoded_model}:generateContent"
             headers = {
                 "x-goog-api-key": api_key,
                 "Content-Type": "application/json",
             }
+            if stream:
+                headers["Accept"] = "text/event-stream, application/json"
             body = {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -407,13 +784,17 @@ class LLMClient:
                 "anthropic-version": "2023-06-01",
                 "Content-Type": "application/json",
             }
-            body = {
+            if stream:
+                headers["Accept"] = "text/event-stream, application/json"
+            body: dict[str, Any] = {
                 "model": model,
                 "max_tokens": 2048,
                 "temperature": 0.2,
                 "system": system_prompt,
                 "messages": [{"role": "user", "content": user_prompt}],
             }
+            if stream:
+                body["stream"] = True
             return url, headers, body
 
         # OpenAI-compatible
@@ -422,6 +803,8 @@ class LLMClient:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
+        if stream:
+            headers["Accept"] = "text/event-stream, application/json"
         body = {
             "model": model,
             "temperature": 0.2,
@@ -431,10 +814,110 @@ class LLMClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if stream:
+            body["stream"] = True
         return url, headers, body
 
     @staticmethod
+    def _extract_stream_delta(
+        provider: str,
+        event_name: str,
+        frame_json: Any,
+        *,
+        api_key: str = "",
+    ) -> tuple[str, bool]:
+        """Extract `(text_delta, is_done)` from one parsed upstream SSE JSON frame."""
+        if not isinstance(frame_json, dict):
+            return "", False
+
+        # Upstream error payload delivered inside an SSE event
+        if event_name == "error" or frame_json.get("type") == "error" or isinstance(frame_json.get("error"), (dict, str)):
+            err_obj = frame_json.get("error")
+            if isinstance(err_obj, dict):
+                detail = str(err_obj.get("message") or json.dumps(err_obj))
+            else:
+                detail = str(err_obj or json.dumps(frame_json))
+            safe_detail = redact_secret(detail[:500], api_key)
+            raise LLMUpstreamError(f"Upstream {provider} stream error: {safe_detail}")
+
+        if provider == "gemini":
+            candidates = frame_json.get("candidates")
+            if not isinstance(candidates, list) or not candidates:
+                return "", False
+            first = candidates[0]
+            content = first.get("content") if isinstance(first, dict) else None
+            parts = content.get("parts") if isinstance(content, dict) else None
+            if not isinstance(parts, list) or not parts:
+                return "", False
+            chunks = [
+                p["text"]
+                for p in parts
+                if isinstance(p, dict)
+                and not p.get("thought")
+                and isinstance(p.get("text"), str)
+            ]
+            return "".join(chunks), False
+
+        if provider == "anthropic":
+            ev_type = str(frame_json.get("type") or event_name or "").strip()
+            if ev_type == "message_stop":
+                return "", True
+            if ev_type == "content_block_delta":
+                delta = frame_json.get("delta")
+                if (
+                    isinstance(delta, dict)
+                    and delta.get("type") == "text_delta"
+                    and isinstance(delta.get("text"), str)
+                ):
+                    return delta["text"], False
+                return "", False
+            if ev_type == "content_block_start":
+                blk = frame_json.get("content_block")
+                if (
+                    isinstance(blk, dict)
+                    and blk.get("type") == "text"
+                    and isinstance(blk.get("text"), str)
+                    and blk["text"]
+                ):
+                    return blk["text"], False
+            return "", False
+
+        # OpenAI-compatible
+        choices = frame_json.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return "", False
+        first = choices[0]
+        if not isinstance(first, dict):
+            return "", False
+        delta = first.get("delta")
+        if isinstance(delta, dict):
+            content = delta.get("content")
+            if isinstance(content, str):
+                return content, False
+            return "", False
+        msg = first.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+            return msg["content"], False
+        return "", False
+
+    @staticmethod
     def _extract_wire_text(provider: str, wire_json: Any) -> str:
+        if provider == "gemini" and isinstance(wire_json, list):
+            chunks: list[str] = []
+            for item in wire_json:
+                if not isinstance(item, dict):
+                    continue
+                candidates = item.get("candidates")
+                if not isinstance(candidates, list) or not candidates:
+                    continue
+                content = candidates[0].get("content") if isinstance(candidates[0], dict) else None
+                parts = content.get("parts") if isinstance(content, dict) else None
+                if isinstance(parts, list):
+                    for p in parts:
+                        if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str):
+                            chunks.append(p["text"])
+            return "".join(chunks)
+
         if not isinstance(wire_json, dict):
             raise LLMSchemaError(f"Expected JSON object envelope from {provider}.")
 
@@ -449,7 +932,7 @@ class LLMClient:
             chunks = [
                 p["text"]
                 for p in parts
-                if isinstance(p, dict) and isinstance(p.get("text"), str)
+                if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)
             ]
             return "".join(chunks)
 

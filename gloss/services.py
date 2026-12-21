@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterator
 
-from .db import Database, ValidationError, utc_now_iso
+from .db import Database, NotFoundError, ValidationError, utc_now_iso
 from .library_mcp import LibraryError, LibraryMCPClient, interpret_verify_quote_result
 from .llm import (
     LLMClient,
     LLMConfigError,
+    LLMError,
+    extract_json_object,
+    extract_partial_coach_fields,
     validate_accuracy_payload,
     validate_coach_payload,
     validate_example_payload,
@@ -74,6 +77,26 @@ class CoachService:
         self._config = config
         self._llm = llm
 
+    @staticmethod
+    def _build_coach_user_prompt(ctx: dict[str, Any]) -> str:
+        paper = ctx["paper"]
+        section = ctx["section"]
+        paragraph = ctx["paragraph"]
+        part = ctx["part"]
+        siblings_block = _format_sibling_parts_block(ctx["sibling_parts"])
+        return (
+            f"PAPER TITLE: {paper['title']}\n"
+            f"PAPER THESIS: {paper['thesis'] or '(not stated)'}\n\n"
+            f"SECTION: {section['title']}\n"
+            f"SECTION JOB: {section['job'] or '(not stated)'}\n\n"
+            f"ENCLOSING PARAGRAPH JOB: {paragraph['job'] or '(not stated)'}\n"
+            f"ALL PARTS IN THIS PARAGRAPH (respect sibling boundaries!):\n{siblings_block}\n\n"
+            f"THIS PART'S EXPLICIT JOB: {part['job'] or '(not stated)'}\n"
+            f"ILLUSTRATIVE EXAMPLE FOR THIS PART: {part['example_text'] or '(none)'}\n"
+            f"CURRENT SENTENCE COUNT: {part['sentence_count']} (target: 1 to 3 sentences)\n"
+            f"AUTHOR'S CURRENT DRAFT FOR THIS PART:\n{part['draft_text'] or '(empty)'}\n"
+        )
+
     def coach_part(
         self,
         part_id: int,
@@ -90,27 +113,13 @@ class CoachService:
                 "stale": True,
                 "coach_feedback": part.get("coach_feedback"),
                 "part": part,
+                "paragraph_rollup": self._db.get_paragraph_rollup(part["paragraph_id"]),
             }
 
         slot = self._config.get_slot_config("fast")
-        paper = ctx["paper"]
-        section = ctx["section"]
-        paragraph = ctx["paragraph"]
         part = ctx["part"]
-        siblings_block = _format_sibling_parts_block(ctx["sibling_parts"])
-
-        user_prompt = (
-            f"PAPER TITLE: {paper['title']}\n"
-            f"PAPER THESIS: {paper['thesis'] or '(not stated)'}\n\n"
-            f"SECTION: {section['title']}\n"
-            f"SECTION JOB: {section['job'] or '(not stated)'}\n\n"
-            f"ENCLOSING PARAGRAPH JOB: {paragraph['job'] or '(not stated)'}\n"
-            f"ALL PARTS IN THIS PARAGRAPH (respect sibling boundaries!):\n{siblings_block}\n\n"
-            f"THIS PART'S EXPLICIT JOB: {part['job'] or '(not stated)'}\n"
-            f"ILLUSTRATIVE EXAMPLE FOR THIS PART: {part['example_text'] or '(none)'}\n"
-            f"CURRENT SENTENCE COUNT: {part['sentence_count']} (target: 1 to 3 sentences)\n"
-            f"AUTHOR'S CURRENT DRAFT FOR THIS PART:\n{part['draft_text'] or '(empty)'}\n"
-        )
+        had_nonempty_draft = bool((part["draft_text"] or "").strip())
+        user_prompt = self._build_coach_user_prompt(ctx)
 
         raw_json = self._llm.generate_json(
             provider=slot["provider"],
@@ -126,14 +135,230 @@ class CoachService:
             sentence_count=part["sentence_count"],
         )
 
-        became_stale, updated_part = self._db.save_coach_result(part_id, effective_seq, feedback)
+        became_stale, updated_part = self._db.save_coach_result(
+            part_id,
+            effective_seq,
+            feedback,
+            had_nonempty_draft=had_nonempty_draft,
+        )
+        paragraph_rollup = self._db.get_paragraph_rollup(updated_part["paragraph_id"])
         return {
             "part_id": part_id,
             "seq": effective_seq,
             "stale": became_stale,
             "coach_feedback": updated_part.get("coach_feedback") if became_stale else feedback,
             "part": updated_part,
+            "paragraph_rollup": paragraph_rollup,
         }
+
+    def stream_coach_part(
+        self,
+        part_id: int,
+        *,
+        draft_text: str | None = None,
+        seq: int | None = None,
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Validate part + fast LLM config eagerly, prepare DB state, and return an SSE event iterator.
+
+        Raises `NotFoundError` (404) or `LLMConfigError` (400) before returning the iterator
+        so HTTP handlers can emit JSON errors before writing `text/event-stream` headers.
+        """
+        self._db.get_part(part_id)
+        slot = self._config.get_slot_config("fast")
+        self._llm.validate_config(
+            provider=slot["provider"],
+            model=slot["model"],
+            api_key=slot["api_key"],
+            base_url=slot["base_url"],
+        )
+        is_stale, effective_seq, ctx = self._db.prepare_coach_request(part_id, draft_text, seq)
+        return self._iter_coach_stream(
+            part_id=part_id,
+            slot=slot,
+            is_stale=is_stale,
+            effective_seq=effective_seq,
+            ctx=ctx,
+        )
+
+    def _iter_coach_stream(
+        self,
+        *,
+        part_id: int,
+        slot: dict[str, str],
+        is_stale: bool,
+        effective_seq: int,
+        ctx: dict[str, Any],
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
+        if is_stale:
+            part = ctx["part"]
+            paragraph_rollup = self._db.get_paragraph_rollup(part["paragraph_id"])
+            yield (
+                "meta",
+                {
+                    "part_id": part_id,
+                    "seq": effective_seq,
+                    "stale": True,
+                    "provider": slot["provider"],
+                    "model": slot["model"],
+                    "paragraph_id": part["paragraph_id"],
+                    "mode": "stale",
+                },
+            )
+            yield (
+                "done",
+                {
+                    "part_id": part_id,
+                    "seq": effective_seq,
+                    "stale": True,
+                    "coach_feedback": part.get("coach_feedback"),
+                    "part": part,
+                    "paragraph_rollup": paragraph_rollup,
+                },
+            )
+            return
+
+        part = ctx["part"]
+        paragraph = ctx["paragraph"]
+        had_nonempty_draft = bool((part["draft_text"] or "").strip())
+        user_prompt = self._build_coach_user_prompt(ctx)
+
+        yield (
+            "meta",
+            {
+                "part_id": part_id,
+                "seq": effective_seq,
+                "stale": False,
+                "provider": slot["provider"],
+                "model": slot["model"],
+                "paragraph_id": paragraph["id"],
+                "mode": "stream",
+            },
+        )
+
+        fallback_reason: str | None = None
+
+        def _on_fallback(reason: str) -> None:
+            nonlocal fallback_reason
+            fallback_reason = reason
+
+        chunks: list[str] = []
+        total_chars = 0
+        raw_stream: Iterator[str] | None = None
+
+        try:
+            raw_stream = self._llm.iter_stream_text(
+                provider=slot["provider"],
+                model=slot["model"],
+                api_key=slot["api_key"],
+                base_url=slot["base_url"],
+                system_prompt=COACH_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                on_fallback=_on_fallback,
+            )
+            for chunk in raw_stream:
+                if self._db.is_coach_seq_stale(
+                    part_id,
+                    effective_seq,
+                    had_nonempty_draft=had_nonempty_draft,
+                ):
+                    latest_part = self._db.get_part(part_id)
+                    paragraph_rollup = self._db.get_paragraph_rollup(latest_part["paragraph_id"])
+                    yield (
+                        "done",
+                        {
+                            "part_id": part_id,
+                            "seq": effective_seq,
+                            "stale": True,
+                            "coach_feedback": latest_part.get("coach_feedback"),
+                            "part": latest_part,
+                            "paragraph_rollup": paragraph_rollup,
+                            "fallback": fallback_reason,
+                        },
+                    )
+                    return
+
+                if not chunk:
+                    continue
+                chunks.append(chunk)
+                total_chars += len(chunk)
+                accumulated = "".join(chunks)
+                partial = extract_partial_coach_fields(accumulated)
+                yield (
+                    "delta",
+                    {
+                        "part_id": part_id,
+                        "seq": effective_seq,
+                        "chunk": chunk,
+                        "chars": total_chars,
+                        "partial": partial,
+                        "fallback": fallback_reason,
+                    },
+                )
+
+            raw_json = extract_json_object("".join(chunks))
+            feedback = validate_coach_payload(
+                raw_json,
+                draft_text=part["draft_text"],
+                sentence_count=part["sentence_count"],
+            )
+            became_stale, updated_part = self._db.save_coach_result(
+                part_id,
+                effective_seq,
+                feedback,
+                had_nonempty_draft=had_nonempty_draft,
+            )
+            paragraph_rollup = self._db.get_paragraph_rollup(updated_part["paragraph_id"])
+            yield (
+                "done",
+                {
+                    "part_id": part_id,
+                    "seq": effective_seq,
+                    "stale": became_stale,
+                    "coach_feedback": updated_part.get("coach_feedback") if became_stale else feedback,
+                    "part": updated_part,
+                    "paragraph_rollup": paragraph_rollup,
+                    "fallback": fallback_reason,
+                },
+            )
+        except LLMError as exc:
+            yield (
+                "error",
+                {
+                    "part_id": part_id,
+                    "seq": effective_seq,
+                    "error": str(exc),
+                    "code": exc.code,
+                    "status": exc.status_code,
+                },
+            )
+        except NotFoundError as exc:
+            yield (
+                "error",
+                {
+                    "part_id": part_id,
+                    "seq": effective_seq,
+                    "error": str(exc),
+                    "code": "not_found",
+                    "status": 404,
+                },
+            )
+        except Exception as exc:
+            yield (
+                "error",
+                {
+                    "part_id": part_id,
+                    "seq": effective_seq,
+                    "error": str(exc),
+                    "code": "internal_error",
+                    "status": 500,
+                },
+            )
+        finally:
+            if raw_stream is not None:
+                try:
+                    raw_stream.close()
+                except Exception:
+                    pass
 
 
 class ExampleGeneratorService:

@@ -209,6 +209,37 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
     def _send_error_json(self, status: int, message: str, code: str = "error") -> None:
         self._send_json(status, {"error": message, "code": code})
 
+    def _send_sse_stream(self, events: Any) -> None:
+        """Stream flushed Server-Sent Events over HTTP/1.0 without `Content-Length`."""
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.flush()
+
+            for event_name, payload in events:
+                frame = (
+                    f"event: {event_name}\n"
+                    f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                ).encode("utf-8")
+                self.wfile.write(frame)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            # Client closed the stream mid-flight (e.g., AbortController during rapid typing).
+            pass
+        finally:
+            close_fn = getattr(events, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
     # ------------------------------------------------------------------
     # Static Asset Serving
     # ------------------------------------------------------------------
@@ -629,7 +660,10 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             return
 
         m = re.fullmatch(r"/api/parts/(\d+)/coach", path)
-        if m and method == "POST":
+        if m:
+            if method != "POST":
+                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+                return
             part_id = int(m.group(1))
             body = self._read_json_body(allow_empty=True)
             draft_text = body["draft_text"] if "draft_text" in body else None
@@ -639,6 +673,23 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             seq = int(raw_seq) if raw_seq is not None else None
             res = app.coach.coach_part(part_id, draft_text=draft_text, seq=seq)
             self._send_json(200, res)
+            return
+
+        m = re.fullmatch(r"/api/parts/(\d+)/coach/stream", path)
+        if m:
+            if method != "POST":
+                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+                return
+            part_id = int(m.group(1))
+            body = self._read_json_body(allow_empty=True)
+            draft_text = body["draft_text"] if "draft_text" in body else None
+            if draft_text is not None and not isinstance(draft_text, str):
+                raise ValidationError("'draft_text' must be a string or null.")
+            raw_seq = body.get("seq")
+            seq = int(raw_seq) if raw_seq is not None else None
+            # Validates part existence (404) & fast slot config (400) before sending SSE headers.
+            stream = app.coach.stream_coach_part(part_id, draft_text=draft_text, seq=seq)
+            self._send_sse_stream(stream)
             return
 
         m = re.fullmatch(r"/api/parts/(\d+)/generate-example", path)

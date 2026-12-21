@@ -25,6 +25,8 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+SCHEMA_VERSION = 2
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -37,6 +39,7 @@ CREATE TABLE IF NOT EXISTS papers (
     title TEXT NOT NULL,
     thesis TEXT NOT NULL DEFAULT '',
     author TEXT NOT NULL DEFAULT '',
+    template_id TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -76,6 +79,7 @@ CREATE TABLE IF NOT EXISTS parts (
     accuracy_rationale TEXT NOT NULL DEFAULT '',
     accuracy_citations TEXT NOT NULL DEFAULT '[]',
     quote_verifications TEXT NOT NULL DEFAULT '[]',
+    quote_verified_at TEXT,
     accuracy_checked_at TEXT,
     last_graded_hash TEXT NOT NULL DEFAULT '',
     coach_feedback TEXT,
@@ -135,6 +139,117 @@ def _safe_json_loads(raw: str | None, fallback: Any) -> Any:
         return fallback
 
 
+def compute_paragraph_job_rollup(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute deterministic Paragraph-level job-fulfillment rollup from hydrated Parts."""
+    total_parts = len(parts)
+    drafted_parts = 0
+    coached_parts = 0
+    satisfied_parts = 0
+    partial_parts = 0
+    uncoached_parts = 0
+    not_started_parts = 0
+    over_budget_parts = 0
+    total_sentences = 0
+    accuracy_counts = {"green": 0, "yellow": 0, "red": 0, "ungraded": 0}
+    remaining_items: list[str] = []
+    next_part_id: int | None = None
+
+    for idx, pt in enumerate(parts):
+        draft_text = str(pt.get("draft_text") or "")
+        has_draft = bool(draft_text.strip())
+        if has_draft:
+            drafted_parts += 1
+
+        sent_cnt = int(pt.get("sentence_count") or 0)
+        total_sentences += sent_cnt
+        if sent_cnt > 3:
+            over_budget_parts += 1
+
+        acc_st = str(pt.get("accuracy_status") or "ungraded")
+        if acc_st in accuracy_counts:
+            accuracy_counts[acc_st] += 1
+        else:
+            accuracy_counts["ungraded"] += 1
+
+        fb = pt.get("coach_feedback")
+        raw_state: str | None = None
+        if isinstance(fb, dict):
+            coached_parts += 1
+            if isinstance(fb.get("job_state"), str):
+                raw_state = fb["job_state"].strip().lower()
+            elif isinstance(fb.get("complete_for_job"), bool):
+                raw_state = "satisfied" if fb["complete_for_job"] else ("partial" if has_draft else "not_started")
+
+        if raw_state == "satisfied" and has_draft:
+            part_bucket = "satisfied"
+            satisfied_parts += 1
+        elif raw_state == "partial":
+            part_bucket = "partial"
+            partial_parts += 1
+        elif has_draft and raw_state is None:
+            part_bucket = "uncoached"
+            uncoached_parts += 1
+        else:
+            part_bucket = "not_started"
+            not_started_parts += 1
+
+        if part_bucket != "satisfied":
+            if next_part_id is None and pt.get("id") is not None:
+                next_part_id = int(pt["id"])
+            if len(remaining_items) < 4:
+                hint = ""
+                if isinstance(fb, dict):
+                    missing = fb.get("what_else_to_write") or fb.get("missing_next") or []
+                    if isinstance(missing, list):
+                        for entry in missing:
+                            if isinstance(entry, str) and entry.strip():
+                                hint = entry.strip()
+                                break
+                if not hint:
+                    job_text = str(pt.get("job") or "").strip()
+                    hint = job_text if job_text else f"Part {idx + 1} needs prose"
+                remaining_items.append(hint)
+
+    if total_parts == 0:
+        status = "not_started"
+        completion_pct = 0
+        drafted_pct = 0
+        summary = "No parts yet."
+    else:
+        completion_pct = int(round((satisfied_parts / total_parts) * 100))
+        drafted_pct = int(round((drafted_parts / total_parts) * 100))
+        if satisfied_parts == total_parts:
+            status = "satisfied"
+            summary = f"All {total_parts} parts satisfy their jobs."
+        elif drafted_parts == 0 and satisfied_parts == 0 and partial_parts == 0:
+            status = "not_started"
+            summary = f"0/{total_parts} parts drafted."
+        else:
+            status = "partial"
+            summary = f"{satisfied_parts}/{total_parts} parts satisfied · {drafted_parts}/{total_parts} drafted"
+        if over_budget_parts > 0:
+            summary = f"{summary} · {over_budget_parts} over 3-sentence budget"
+
+    return {
+        "status": status,
+        "total_parts": total_parts,
+        "drafted_parts": drafted_parts,
+        "coached_parts": coached_parts,
+        "satisfied_parts": satisfied_parts,
+        "partial_parts": partial_parts,
+        "uncoached_parts": uncoached_parts,
+        "not_started_parts": not_started_parts,
+        "over_budget_parts": over_budget_parts,
+        "total_sentences": total_sentences,
+        "completion_pct": completion_pct,
+        "drafted_pct": drafted_pct,
+        "accuracy_counts": accuracy_counts,
+        "remaining_items": remaining_items,
+        "next_part_id": next_part_id,
+        "summary": summary,
+    }
+
+
 class Database:
     """Thread-safe SQLite access layer using short-lived connections and `BEGIN IMMEDIATE` writes."""
 
@@ -157,12 +272,65 @@ class Database:
             conn.execute("PRAGMA synchronous = NORMAL;")
             conn.executescript(SCHEMA_SQL)
             conn.execute("PRAGMA foreign_keys = ON;")
+            self._run_migrations(conn)
         finally:
             conn.close()
         try:
             os.chmod(self.db_path, 0o600)
         except OSError:
             pass
+
+    @staticmethod
+    def _ensure_column_conn(
+        conn: sqlite3.Connection,
+        table: str,
+        column: str,
+        col_ddl: str,
+    ) -> bool:
+        """Idempotently add a column to `table` using a `PRAGMA table_info` guard."""
+        existing = {
+            str(r["name"])
+            for r in conn.execute(f"PRAGMA table_info({table});").fetchall()
+        }
+        if column in existing:
+            return False
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_ddl};")
+        return True
+
+    def _run_migrations(self, conn: sqlite3.Connection) -> None:
+        """Run additive `PRAGMA user_version` schema migrations inside `BEGIN IMMEDIATE`."""
+        current_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+        if current_version >= SCHEMA_VERSION:
+            return
+
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            current_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+            if current_version < 2:
+                self._ensure_column_conn(conn, "papers", "template_id", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column_conn(conn, "parts", "quote_verified_at", "TEXT")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_eval_runs_paper_part "
+                    "ON evaluation_runs(paper_id, part_id);"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_parts_accuracy_status "
+                    "ON parts(accuracy_status);"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_papers_template_id "
+                    "ON papers(template_id);"
+                )
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+            conn.execute("COMMIT;")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+
+    def get_schema_version(self) -> int:
+        with self.read_conn() as conn:
+            return int(conn.execute("PRAGMA user_version;").fetchone()[0])
 
     @contextmanager
     def read_conn(self) -> Iterator[sqlite3.Connection]:
@@ -255,6 +423,8 @@ class Database:
     def _hydrate_part_row(
         row: sqlite3.Row,
         cascaded_readings: list[dict[str, Any]],
+        *,
+        evaluation_count: int = 0,
     ) -> dict[str, Any]:
         draft_text = row["draft_text"] or ""
         job = row["job"] or ""
@@ -262,6 +432,7 @@ class Database:
         current_hash = compute_part_grade_hash(draft_text, job, cascaded_readings)
         is_nonempty = bool(draft_text.strip())
         accuracy_stale = is_nonempty and (current_hash != last_graded_hash)
+        row_keys = row.keys()
         return {
             "id": row["id"],
             "paragraph_id": row["paragraph_id"],
@@ -275,10 +446,12 @@ class Database:
             "accuracy_rationale": row["accuracy_rationale"] or "",
             "accuracy_citations": _safe_json_loads(row["accuracy_citations"], []),
             "quote_verifications": _safe_json_loads(row["quote_verifications"], []),
+            "quote_verified_at": row["quote_verified_at"] if "quote_verified_at" in row_keys else None,
             "accuracy_checked_at": row["accuracy_checked_at"],
             "last_graded_hash": last_graded_hash,
             "current_grade_hash": current_hash,
             "accuracy_stale": accuracy_stale,
+            "evaluation_count": int(evaluation_count),
             "coach_feedback": _safe_json_loads(row["coach_feedback"], None),
             "coach_seq": row["coach_seq"],
             "coach_checked_at": row["coach_checked_at"],
@@ -350,7 +523,41 @@ class Database:
             paragraph["id"],
             part["id"],
         )
-        return self._hydrate_part_row(part, readings)
+        cnt_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM evaluation_runs WHERE part_id = ?",
+            (part["id"],),
+        ).fetchone()
+        eval_cnt = int(cnt_row["cnt"]) if cnt_row else 0
+        return self._hydrate_part_row(part, readings, evaluation_count=eval_cnt)
+
+    def _get_paragraph_rollup_conn(
+        self,
+        conn: sqlite3.Connection,
+        paragraph_id: int,
+    ) -> dict[str, Any]:
+        part_rows = conn.execute(
+            "SELECT * FROM parts WHERE paragraph_id = ? ORDER BY position ASC, id ASC",
+            (paragraph_id,),
+        ).fetchall()
+        parts_for_rollup = [
+            {
+                "id": pt["id"],
+                "job": pt["job"] or "",
+                "draft_text": pt["draft_text"] or "",
+                "sentence_count": pt["sentence_count"],
+                "accuracy_status": pt["accuracy_status"],
+                "coach_feedback": _safe_json_loads(pt["coach_feedback"], None),
+            }
+            for pt in part_rows
+        ]
+        return compute_paragraph_job_rollup(parts_for_rollup)
+
+    def get_paragraph_rollup(self, paragraph_id: int) -> dict[str, Any]:
+        with self.read_conn() as conn:
+            row = conn.execute("SELECT id FROM paragraphs WHERE id = ?", (paragraph_id,)).fetchone()
+            if row is None:
+                raise NotFoundError(f"Paragraph {paragraph_id} not found.")
+            return self._get_paragraph_rollup_conn(conn, paragraph_id)
 
     def _verify_scope_belongs_to_paper_conn(
         self,
@@ -468,6 +675,7 @@ class Database:
                         "title": p["title"],
                         "thesis": p["thesis"],
                         "author": p["author"],
+                        "template_id": p["template_id"] if "template_id" in p.keys() else "",
                         "section_count": int(sec_cnt),
                         "paragraph_count": int(para_cnt),
                         "part_count": total_parts,
@@ -485,6 +693,7 @@ class Database:
         thesis: str = "",
         author: str = "",
         init_structure: bool = True,
+        template_id: str = "",
     ) -> dict[str, Any]:
         clean_title = (title or "").strip()
         if not clean_title:
@@ -493,10 +702,17 @@ class Database:
         with self.write_tx() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO papers (title, thesis, author, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO papers (title, thesis, author, template_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (clean_title, (thesis or "").strip(), (author or "").strip(), now, now),
+                (
+                    clean_title,
+                    (thesis or "").strip(),
+                    (author or "").strip(),
+                    (template_id or "").strip(),
+                    now,
+                    now,
+                ),
             )
             paper_id = int(cur.lastrowid)
             if init_structure:
@@ -533,6 +749,7 @@ class Database:
             raise ValidationError("Paper title cannot be empty.")
         thesis = str(tree.get("thesis") or "").strip()
         author = str(tree.get("author") or "").strip()
+        template_id = str(tree.get("template_id") or "").strip()
         sections_in = tree.get("sections")
         if not isinstance(sections_in, list):
             sections_in = []
@@ -541,10 +758,10 @@ class Database:
         with self.write_tx() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO papers (title, thesis, author, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO papers (title, thesis, author, template_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (title, thesis, author, now, now),
+                (title, thesis, author, template_id, now, now),
             )
             paper_id = int(cur.lastrowid)
 
@@ -634,7 +851,17 @@ class Database:
                 "SELECT * FROM readings WHERE paper_id = ? ORDER BY id ASC",
                 (paper_id,),
             ).fetchall()
+            eval_count_rows = conn.execute(
+                """
+                SELECT part_id, COUNT(*) AS cnt
+                FROM evaluation_runs
+                WHERE paper_id = ?
+                GROUP BY part_id
+                """,
+                (paper_id,),
+            ).fetchall()
 
+        eval_counts_by_part = {int(r["part_id"]): int(r["cnt"]) for r in eval_count_rows}
         readings = [self._hydrate_reading_row(r) for r in reading_rows]
         readings_by_scope: dict[tuple[str, int], list[dict[str, Any]]] = {}
         for r in readings:
@@ -668,7 +895,11 @@ class Database:
                     pt_id = pt["id"]
                     pt_readings = readings_by_scope.get(("part", pt_id), [])
                     cascaded = paper_readings + sec_readings + para_readings + pt_readings
-                    hydrated_pt = self._hydrate_part_row(pt, cascaded)
+                    hydrated_pt = self._hydrate_part_row(
+                        pt,
+                        cascaded,
+                        evaluation_count=eval_counts_by_part.get(pt_id, 0),
+                    )
                     parts_out.append(hydrated_pt)
                     accuracy_counts[hydrated_pt["accuracy_status"]] += 1
                     total_parts += 1
@@ -681,6 +912,7 @@ class Database:
                         "section_id": sec_id,
                         "job": pr["job"],
                         "position": pr["position"],
+                        "job_rollup": compute_paragraph_job_rollup(parts_out),
                         "created_at": pr["created_at"],
                         "updated_at": pr["updated_at"],
                         "parts": parts_out,
@@ -705,6 +937,7 @@ class Database:
             "title": paper["title"],
             "thesis": paper["thesis"],
             "author": paper["author"],
+            "template_id": paper["template_id"] if "template_id" in paper.keys() else "",
             "created_at": paper["created_at"],
             "updated_at": paper["updated_at"],
             "part_count": total_parts,
@@ -999,11 +1232,13 @@ class Database:
                 )
             self._touch_paper(conn, paper_id, now)
             para_row = conn.execute("SELECT * FROM paragraphs WHERE id = ?", (paragraph_id,)).fetchone()
+            rollup = self._get_paragraph_rollup_conn(conn, paragraph_id)
         return {
             "id": para_row["id"],
             "section_id": para_row["section_id"],
             "job": para_row["job"],
             "position": para_row["position"],
+            "job_rollup": rollup,
             "created_at": para_row["created_at"],
             "updated_at": para_row["updated_at"],
         }
@@ -1042,11 +1277,13 @@ class Database:
                 )
             self._touch_paper(conn, paper_id, now)
             updated = conn.execute("SELECT * FROM paragraphs WHERE id = ?", (paragraph_id,)).fetchone()
+            rollup = self._get_paragraph_rollup_conn(conn, paragraph_id)
         return {
             "id": updated["id"],
             "section_id": updated["section_id"],
             "job": updated["job"],
             "position": updated["position"],
+            "job_rollup": rollup,
             "created_at": updated["created_at"],
             "updated_at": updated["updated_at"],
         }
@@ -1079,11 +1316,13 @@ class Database:
             conn.execute("UPDATE paragraphs SET updated_at = ? WHERE id = ?", (now, paragraph_id))
             self._touch_paper(conn, int(sec["paper_id"]), now)
             updated = conn.execute("SELECT * FROM paragraphs WHERE id = ?", (paragraph_id,)).fetchone()
+            rollup = self._get_paragraph_rollup_conn(conn, paragraph_id)
         return {
             "id": updated["id"],
             "section_id": updated["section_id"],
             "job": updated["job"],
             "position": updated["position"],
+            "job_rollup": rollup,
             "created_at": updated["created_at"],
             "updated_at": updated["updated_at"],
         }
@@ -1150,7 +1389,17 @@ class Database:
                 paragraph["id"],
                 part["id"],
             )
-            hydrated_part = self._hydrate_part_row(part, cascaded_readings)
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM evaluation_runs WHERE part_id = ?",
+                (part["id"],),
+            ).fetchone()
+            eval_cnt = int(cnt_row["cnt"]) if cnt_row else 0
+            hydrated_part = self._hydrate_part_row(
+                part,
+                cascaded_readings,
+                evaluation_count=eval_cnt,
+            )
+            para_rollup = self._get_paragraph_rollup_conn(conn, paragraph["id"])
             siblings = [
                 {
                     "id": s["id"],
@@ -1178,6 +1427,7 @@ class Database:
                 "id": paragraph["id"],
                 "job": paragraph["job"],
                 "position": paragraph["position"],
+                "job_rollup": para_rollup,
             },
             "part": hydrated_part,
             "sibling_parts": siblings,
@@ -1306,6 +1556,7 @@ class Database:
                         accuracy_rationale = '',
                         accuracy_citations = '[]',
                         quote_verifications = '[]',
+                        quote_verified_at = NULL,
                         accuracy_checked_at = NULL,
                         last_graded_hash = '',
                         coach_feedback = NULL,
@@ -1466,6 +1717,7 @@ class Database:
                             accuracy_rationale = '',
                             accuracy_citations = '[]',
                             quote_verifications = '[]',
+                            quote_verified_at = NULL,
                             accuracy_checked_at = NULL,
                             last_graded_hash = '',
                             coach_seq = ?,
@@ -1496,20 +1748,48 @@ class Database:
         context = self.get_part_context(part_id)
         return False, effective_seq, context
 
+    def is_coach_seq_stale(
+        self,
+        part_id: int,
+        effective_seq: int,
+        *,
+        had_nonempty_draft: bool = False,
+    ) -> bool:
+        """Lightweight read check for whether a newer `coach_seq` or draft clear superseded this run."""
+        with self.read_conn() as conn:
+            row = conn.execute(
+                "SELECT coach_seq, draft_text FROM parts WHERE id = ?",
+                (part_id,),
+            ).fetchone()
+            if row is None:
+                return True
+            current_seq = int(row["coach_seq"] or 0)
+            if effective_seq < current_seq:
+                return True
+            if had_nonempty_draft and not (row["draft_text"] or "").strip():
+                return True
+            return False
+
     def save_coach_result(
         self,
         part_id: int,
         effective_seq: int,
         feedback: dict[str, Any],
+        *,
+        had_nonempty_draft: bool = False,
     ) -> tuple[bool, dict[str, Any]]:
-        """Save coach feedback only if no newer `coach_seq` arrived while LLM was running."""
+        """Save coach feedback only if no newer `coach_seq` or draft clear arrived while LLM was running."""
         now = utc_now_iso()
         with self.write_tx() as conn:
-            row = conn.execute("SELECT coach_seq FROM parts WHERE id = ?", (part_id,)).fetchone()
+            row = conn.execute(
+                "SELECT coach_seq, draft_text FROM parts WHERE id = ?",
+                (part_id,),
+            ).fetchone()
             if row is None:
                 raise NotFoundError(f"Part {part_id} not found.")
             current_seq = int(row["coach_seq"] or 0)
-            if effective_seq < current_seq:
+            draft_cleared = had_nonempty_draft and not (row["draft_text"] or "").strip()
+            if effective_seq < current_seq or draft_cleared:
                 return True, self._hydrate_part_conn(conn, part_id)
 
             conn.execute(

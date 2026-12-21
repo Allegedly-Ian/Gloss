@@ -36,6 +36,31 @@ async function requestJson(method, path, { body = undefined, signal = undefined 
   return data;
 }
 
+function parseSseFrame(rawFrame) {
+  const lines = rawFrame.split("\n");
+  let eventName = "message";
+  const dataLines = [];
+  for (const rawLine of lines) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (!line || line.startsWith(":")) continue;
+    const colonIdx = line.indexOf(":");
+    let field = line;
+    let value = "";
+    if (colonIdx !== -1) {
+      field = line.slice(0, colonIdx);
+      value = line.slice(colonIdx + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+    }
+    if (field === "event") {
+      eventName = value.trim() || "message";
+    } else if (field === "data") {
+      dataLines.push(value);
+    }
+  }
+  if (dataLines.length === 0) return null;
+  return { event: eventName, data: dataLines.join("\n") };
+}
+
 export const api = {
   getHealth: () => requestJson("GET", "/api/health"),
   getSettings: () => requestJson("GET", "/api/settings"),
@@ -82,6 +107,143 @@ export const api = {
       body: { draft_text, seq },
       signal,
     }),
+  streamCoachPart: async (
+    partId,
+    { draft_text, seq },
+    { signal = undefined, onMeta = null, onDelta = null, onError = null } = {}
+  ) => {
+    const fallbackToJson = () => api.coachPart(partId, { draft_text, seq }, signal);
+
+    let resp;
+    try {
+      resp = await fetch(`/api/parts/${partId}/coach/stream`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream, application/json",
+        },
+        body: JSON.stringify({ draft_text, seq }),
+        signal,
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") throw err;
+      return fallbackToJson();
+    }
+
+    if (!resp.ok) {
+      const text = await resp.text();
+      let data = null;
+      if (text) {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = { error: text };
+        }
+      }
+      const code = (data && data.code) || "http_error";
+      const msg = (data && data.error) || `HTTP ${resp.status}`;
+      if (
+        (resp.status === 404 && code !== "not_found") ||
+        resp.status === 405 ||
+        resp.status === 501
+      ) {
+        return fallbackToJson();
+      }
+      throw new ApiError(msg, resp.status, code);
+    }
+
+    const contentType = (resp.headers.get("Content-Type") || "").toLowerCase();
+    if (!contentType.includes("text/event-stream")) {
+      if (contentType.includes("application/json")) {
+        return resp.json();
+      }
+      return fallbackToJson();
+    }
+
+    if (!resp.body || typeof resp.body.getReader !== "function") {
+      return fallbackToJson();
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let donePayload = null;
+
+    const handleFrameText = (frameText) => {
+      const parsedFrame = parseSseFrame(frameText);
+      if (!parsedFrame) return;
+      const rawData = parsedFrame.data.trim();
+      if (!rawData || rawData === "[DONE]") return;
+      let payload;
+      try {
+        payload = JSON.parse(rawData);
+      } catch {
+        return;
+      }
+      if (parsedFrame.event === "meta") {
+        if (onMeta) onMeta(payload);
+      } else if (parsedFrame.event === "delta") {
+        if (onDelta) onDelta(payload);
+      } else if (parsedFrame.event === "done") {
+        donePayload = payload;
+      } else if (parsedFrame.event === "error") {
+        if (onError) onError(payload);
+        throw new ApiError(
+          payload.error || "Streaming coach error",
+          payload.status || 502,
+          payload.code || "llm_error"
+        );
+      }
+    };
+
+    let streamFinished = false;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (value) {
+          buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+          let splitIdx = buffer.indexOf("\n\n");
+          while (splitIdx !== -1) {
+            const frame = buffer.slice(0, splitIdx);
+            buffer = buffer.slice(splitIdx + 2);
+            handleFrameText(frame);
+            splitIdx = buffer.indexOf("\n\n");
+          }
+        }
+        if (done) {
+          streamFinished = true;
+          buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n");
+          if (buffer.trim()) {
+            handleFrameText(buffer);
+          }
+          break;
+        }
+      }
+    } catch (err) {
+      if (err && (err.name === "AbortError" || err instanceof ApiError)) {
+        throw err;
+      }
+      return fallbackToJson();
+    } finally {
+      if (!streamFinished) {
+        try {
+          reader.cancel().catch(() => {});
+        } catch {
+          // Ignore cancel error on closed stream.
+        }
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore already-released stream lock.
+      }
+    }
+
+    if (donePayload !== null) {
+      return donePayload;
+    }
+    return fallbackToJson();
+  },
   generatePartExample: (partId, slot = null) =>
     requestJson("POST", `/api/parts/${partId}/generate-example`, {
       body: slot ? { slot } : {},

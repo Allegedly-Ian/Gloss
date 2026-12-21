@@ -513,11 +513,11 @@ class MockLibraryServer:
 
 
 class MockLLMServer:
-    """Real HTTP mock supporting Gemini, Anthropic, and OpenAI wire formats."""
+    """Real HTTP mock supporting Gemini, Anthropic, and OpenAI JSON and SSE streaming wire formats."""
 
     def __init__(
         self,
-        responder: Callable[[str, str, dict[str, str], dict[str, Any]], str | tuple[int, str]] | None = None,
+        responder: Callable[[str, str, dict[str, str], dict[str, Any]], Any] | None = None,
     ) -> None:
         self.responder = responder
         self.lock = threading.Lock()
@@ -541,25 +541,93 @@ class MockLLMServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def _send_sse_chunks(self, chunks_iter: Any) -> None:
+                self.close_connection = True
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.flush()
+                    for piece in chunks_iter:
+                        raw = piece.encode("utf-8") if isinstance(piece, str) else bytes(piece)
+                        self.wfile.write(raw)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+
+            @staticmethod
+            def _format_provider_sse_frames(provider: str, text: str) -> list[bytes]:
+                # Split response text into 3 incremental slices to exercise true streaming assembly.
+                n = len(text)
+                if n <= 3:
+                    slices = [text]
+                else:
+                    cut1 = max(1, n // 3)
+                    cut2 = max(cut1 + 1, (2 * n) // 3)
+                    slices = [text[:cut1], text[cut1:cut2], text[cut2:]]
+
+                frames: list[bytes] = []
+                if provider == "gemini":
+                    for chunk in slices:
+                        payload = json.dumps({"candidates": [{"content": {"parts": [{"text": chunk}]}}]})
+                        frames.append(f"data: {payload}\n\n".encode("utf-8"))
+                elif provider == "anthropic":
+                    frames.append(
+                        f'event: message_start\ndata: {json.dumps({"type": "message_start", "message": {"id": "msg_1"}})}\n\n'.encode("utf-8")
+                    )
+                    frames.append(
+                        f'event: content_block_start\ndata: {json.dumps({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})}\n\n'.encode("utf-8")
+                    )
+                    for chunk in slices:
+                        payload = json.dumps(
+                            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": chunk}}
+                        )
+                        frames.append(f"event: content_block_delta\ndata: {payload}\n\n".encode("utf-8"))
+                    frames.append(
+                        f'event: message_stop\ndata: {json.dumps({"type": "message_stop"})}\n\n'.encode("utf-8")
+                    )
+                else:
+                    frames.append(
+                        f'data: {json.dumps({"choices": [{"index": 0, "delta": {"role": "assistant"}}]})}\n\n'.encode("utf-8")
+                    )
+                    for chunk in slices:
+                        payload = json.dumps({"choices": [{"index": 0, "delta": {"content": chunk}}]})
+                        frames.append(f"data: {payload}\n\n".encode("utf-8"))
+                    frames.append(b"data: [DONE]\n\n")
+                return frames
+
             def do_POST(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
+                query = urllib.parse.parse_qs(parsed.query)
                 length = int(self.headers.get("Content-Length") or "0")
                 body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
                 hdrs = {k.lower(): v for k, v in self.headers.items()}
 
                 provider = ""
                 model = ""
+                is_stream = False
                 if parsed.path.startswith("/v1beta/models/") and parsed.path.endswith(":generateContent"):
                     provider = "gemini"
                     model = urllib.parse.unquote(
                         parsed.path[len("/v1beta/models/") : -len(":generateContent")]
                     )
+                    is_stream = False
+                elif parsed.path.startswith("/v1beta/models/") and parsed.path.endswith(":streamGenerateContent"):
+                    provider = "gemini"
+                    model = urllib.parse.unquote(
+                        parsed.path[len("/v1beta/models/") : -len(":streamGenerateContent")]
+                    )
+                    is_stream = True
                 elif parsed.path == "/v1/messages":
                     provider = "anthropic"
                     model = str(body.get("model") or "")
+                    is_stream = bool(body.get("stream"))
                 elif parsed.path == "/v1/chat/completions":
                     provider = "openai"
                     model = str(body.get("model") or "")
+                    is_stream = bool(body.get("stream"))
                 else:
                     self._send_json(404, {"error": f"Unknown mock LLM route: {parsed.path}"})
                     return
@@ -570,6 +638,9 @@ class MockLLMServer:
                             "provider": provider,
                             "model": model,
                             "path": parsed.path,
+                            "query": parsed.query,
+                            "query_params": query,
+                            "stream": is_stream,
                             "headers": hdrs,
                             "body": body,
                         }
@@ -595,6 +666,22 @@ class MockLLMServer:
                     self.send_header("Content-Length", str(len(raw_err)))
                     self.end_headers()
                     self.wfile.write(raw_err)
+                    return
+
+                if isinstance(outcome, dict):
+                    if "sse_chunks" in outcome:
+                        self._send_sse_chunks(outcome["sse_chunks"])
+                        return
+                    if "sse_raw" in outcome:
+                        raw = outcome["sse_raw"]
+                        self._send_sse_chunks([raw])
+                        return
+                    if "json_body" in outcome:
+                        self._send_json(int(outcome.get("status", 200)), outcome["json_body"])
+                        return
+
+                if is_stream:
+                    self._send_sse_chunks(self._format_provider_sse_frames(provider, str(outcome)))
                     return
 
                 if provider == "gemini":
@@ -712,3 +799,65 @@ class RunningGlossServer:
     def request_json(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
         status, _, raw = self.request(method, path, body=body)
         return status, json.loads(raw.decode("utf-8")) if raw else None
+
+    def open_sse(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+    ) -> tuple[int, dict[str, str], Any]:
+        """Open a raw streaming HTTP connection returning `(status, headers, response_or_bytes)`."""
+        url = f"{self.base_url}{path}"
+        headers: dict[str, str] = {"Accept": "text/event-stream, application/json"}
+        data: bytes | None = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            resp = urllib.request.urlopen(req, timeout=10.0)
+            return resp.getcode(), {k.lower(): v for k, v in resp.headers.items()}, resp
+        except urllib.error.HTTPError as exc:
+            try:
+                err_bytes = exc.read()
+                hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+                code = exc.code
+            finally:
+                exc.close()
+            return code, hdrs, err_bytes
+
+    @staticmethod
+    def iter_sse_events(resp: Any) -> Any:
+        """Read SSE `(event_name, parsed_json_or_str)` frames incrementally via `readline()`."""
+        event_name = "message"
+        data_lines: list[str] = []
+        while True:
+            raw_line = resp.readline()
+            if not raw_line:
+                if data_lines:
+                    raw_data = "\n".join(data_lines)
+                    try:
+                        yield event_name, json.loads(raw_data)
+                    except json.JSONDecodeError:
+                        yield event_name, raw_data
+                break
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if line == "":
+                if data_lines:
+                    raw_data = "\n".join(data_lines)
+                    try:
+                        yield event_name, json.loads(raw_data)
+                    except json.JSONDecodeError:
+                        yield event_name, raw_data
+                event_name = "message"
+                data_lines = []
+                continue
+            if line.startswith(":"):
+                continue
+            field, sep, value = line.partition(":")
+            if sep and value.startswith(" "):
+                value = value[1:]
+            if field == "event":
+                event_name = value.strip() or "message"
+            elif field == "data":
+                data_lines.append(value)

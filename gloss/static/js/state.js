@@ -29,6 +29,7 @@ export const state = {
   partCoachAbort: new Map(), // partId -> AbortController
   partCoachTimers: new Map(), // partId -> timeout ID (650ms debounce)
   partCoachLoading: new Set(), // partIds currently awaiting fast coach
+  partCoachStream: new Map(), // partId -> { provider, model, chars, partial, mode }
   partCoachHint: new Map(), // partId -> non-fatal inline hint (e.g. missing key)
 
   autosaveTimers: new Map(), // string key -> { timerId, fn }
@@ -83,6 +84,145 @@ export function findPartInPaper(paper, partId) {
   return null;
 }
 
+export function computeParagraphJobRollup(parts) {
+  const list = Array.isArray(parts) ? parts : [];
+  const total_parts = list.length;
+  let drafted_parts = 0;
+  let coached_parts = 0;
+  let satisfied_parts = 0;
+  let partial_parts = 0;
+  let uncoached_parts = 0;
+  let not_started_parts = 0;
+  let over_budget_parts = 0;
+  let total_sentences = 0;
+  const accuracy_counts = { green: 0, yellow: 0, red: 0, ungraded: 0 };
+  const remaining_items = [];
+  let next_part_id = null;
+
+  list.forEach((pt, idx) => {
+    const draftText = String(pt.draft_text || "");
+    const hasDraft = Boolean(draftText.trim());
+    if (hasDraft) drafted_parts += 1;
+
+    const sentCnt = Number(pt.sentence_count || 0);
+    total_sentences += sentCnt;
+    if (sentCnt > 3) over_budget_parts += 1;
+
+    const accSt = String(pt.accuracy_status || "ungraded");
+    if (Object.prototype.hasOwnProperty.call(accuracy_counts, accSt)) {
+      accuracy_counts[accSt] += 1;
+    } else {
+      accuracy_counts.ungraded += 1;
+    }
+
+    const fb = pt.coach_feedback;
+    let rawState = null;
+    if (fb && typeof fb === "object") {
+      coached_parts += 1;
+      if (typeof fb.job_state === "string") {
+        rawState = fb.job_state.trim().toLowerCase();
+      } else if (typeof fb.complete_for_job === "boolean") {
+        rawState = fb.complete_for_job ? "satisfied" : hasDraft ? "partial" : "not_started";
+      }
+    }
+
+    let bucket = "not_started";
+    if (rawState === "satisfied" && hasDraft) {
+      bucket = "satisfied";
+      satisfied_parts += 1;
+    } else if (rawState === "partial") {
+      bucket = "partial";
+      partial_parts += 1;
+    } else if (hasDraft && rawState === null) {
+      bucket = "uncoached";
+      uncoached_parts += 1;
+    } else {
+      bucket = "not_started";
+      not_started_parts += 1;
+    }
+
+    if (bucket !== "satisfied") {
+      if (next_part_id === null && pt.id != null) {
+        next_part_id = pt.id;
+      }
+      if (remaining_items.length < 4) {
+        let hint = "";
+        if (fb && typeof fb === "object") {
+          const missing = fb.what_else_to_write || fb.missing_next || [];
+          if (Array.isArray(missing)) {
+            const first = missing.find((m) => typeof m === "string" && m.trim());
+            if (first) hint = first.trim();
+          }
+        }
+        if (!hint) {
+          const jobText = String(pt.job || "").trim();
+          hint = jobText || `Part ${idx + 1} needs prose`;
+        }
+        remaining_items.push(hint);
+      }
+    }
+  });
+
+  let status = "not_started";
+  let completion_pct = 0;
+  let drafted_pct = 0;
+  let summary = "No parts yet.";
+
+  if (total_parts > 0) {
+    completion_pct = Math.round((satisfied_parts / total_parts) * 100);
+    drafted_pct = Math.round((drafted_parts / total_parts) * 100);
+    if (satisfied_parts === total_parts) {
+      status = "satisfied";
+      summary = `All ${total_parts} parts satisfy their jobs.`;
+    } else if (drafted_parts === 0 && satisfied_parts === 0 && partial_parts === 0) {
+      status = "not_started";
+      summary = `0/${total_parts} parts drafted.`;
+    } else {
+      status = "partial";
+      summary = `${satisfied_parts}/${total_parts} parts satisfied · ${drafted_parts}/${total_parts} drafted`;
+    }
+    if (over_budget_parts > 0) {
+      summary = `${summary} · ${over_budget_parts} over 3-sentence budget`;
+    }
+  }
+
+  return {
+    status,
+    total_parts,
+    drafted_parts,
+    coached_parts,
+    satisfied_parts,
+    partial_parts,
+    uncoached_parts,
+    not_started_parts,
+    over_budget_parts,
+    total_sentences,
+    completion_pct,
+    drafted_pct,
+    accuracy_counts,
+    remaining_items,
+    next_part_id,
+    summary,
+  };
+}
+
+export function updateParagraphRollupInState(paragraphId, serverRollup = null) {
+  const paper = state.currentPaper;
+  if (!paper) return null;
+  for (const sec of paper.sections || []) {
+    for (const para of sec.paragraphs || []) {
+      if (para.id === paragraphId) {
+        para.job_rollup =
+          serverRollup && typeof serverRollup === "object"
+            ? serverRollup
+            : computeParagraphJobRollup(para.parts || []);
+        return para.job_rollup;
+      }
+    }
+  }
+  return null;
+}
+
 export function replacePartInState(updatedPart) {
   if (!state.currentPaper || !updatedPart) return;
   for (const sec of state.currentPaper.sections || []) {
@@ -96,6 +236,7 @@ export function replacePartInState(updatedPart) {
             state.partCoachSeq.set(updatedPart.id, updatedPart.coach_seq);
           }
         }
+        para.job_rollup = computeParagraphJobRollup(para.parts || []);
         recomputePaperTallies();
         return;
       }
@@ -208,6 +349,7 @@ export function clearAllCoachTimers() {
     ctrl.abort();
   }
   state.partCoachAbort.clear();
+  state.partCoachStream.clear();
 }
 
 export function clearAllPartTimers() {

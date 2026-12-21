@@ -12,6 +12,7 @@ import {
 } from "./sentences.js";
 import {
   clearAllCoachTimers,
+  computeParagraphJobRollup,
   discardPendingAutosaves,
   escapeHtml,
   findPartInPaper,
@@ -22,6 +23,7 @@ import {
   scheduleAutosave,
   showToast,
   state,
+  updateParagraphRollupInState,
 } from "./state.js";
 
 const COACH_DEBOUNCE_MS = 650;
@@ -130,16 +132,90 @@ function renderAccuracyPillInner(part) {
   }</span>${staleHtml}`;
 }
 
-function renderCoachStripInner(part) {
-  const isLoading = state.partCoachLoading.has(part.id);
-  const hint = state.partCoachHint.get(part.id);
-  const fb = part.coach_feedback;
+function renderParagraphRollupInner(para) {
+  const rollup = para.job_rollup || computeParagraphJobRollup(para.parts || []);
+  const status = rollup.status || "not_started";
+  const total = rollup.total_parts || 0;
+  const satisfied = rollup.satisfied_parts || 0;
+  const partial = rollup.partial_parts || 0;
+  const uncoached = rollup.uncoached_parts || 0;
+  const drafted = rollup.drafted_parts || 0;
+  const overBudget = rollup.over_budget_parts || 0;
 
-  const loadingSpan = isLoading
-    ? `<span style="font-weight: 500; color: var(--ink-muted); font-size: 11.5px;">Analyzing sentence&hellip;</span>`
+  const satPct = total > 0 ? (satisfied / total) * 100 : 0;
+  const partPct = total > 0 ? (partial / total) * 100 : 0;
+  const uncPct = total > 0 ? (uncoached / total) * 100 : 0;
+
+  const badgeLabels = {
+    not_started: "Not Started",
+    partial: "In Progress",
+    satisfied: "Job Satisfied",
+  };
+  const nextGap =
+    status !== "satisfied" &&
+    Array.isArray(rollup.remaining_items) &&
+    rollup.remaining_items.length > 0
+      ? rollup.remaining_items[0]
+      : "";
+
+  const overHtml =
+    overBudget > 0
+      ? `<span class="rollup-over-budget">${overBudget} over 3-sent budget</span>`
+      : "";
+
+  const gapHtml = nextGap
+    ? `<div class="rollup-next-gap"><strong>Next gap:</strong> ${escapeHtml(nextGap)}</div>`
     : "";
 
-  if (!fb) {
+  return `
+    <div class="rollup-header">
+      <div class="rollup-title">
+        <span class="rollup-label">Paragraph Job Fulfillment</span>
+        <span class="rollup-badge ${escapeHtml(status)}">${
+    badgeLabels[status] || escapeHtml(status)
+  }</span>
+      </div>
+      <div class="rollup-meta">
+        <span>${satisfied}/${total} satisfied &middot; ${drafted}/${total} drafted</span>
+        ${overHtml}
+      </div>
+    </div>
+    <div class="rollup-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${
+      rollup.completion_pct || 0
+    }" title="${escapeHtml(rollup.summary || "")}">
+      <div class="rollup-seg rollup-seg-satisfied" style="width: ${satPct.toFixed(1)}%"></div>
+      <div class="rollup-seg rollup-seg-partial" style="width: ${partPct.toFixed(1)}%"></div>
+      <div class="rollup-seg rollup-seg-uncoached" style="width: ${uncPct.toFixed(1)}%"></div>
+    </div>
+    ${gapHtml}
+  `;
+}
+
+function renderCoachStripInner(part) {
+  const isLoading = state.partCoachLoading.has(part.id);
+  const streamInfo = state.partCoachStream.get(part.id) || null;
+  const hint = state.partCoachHint.get(part.id);
+  const fb = part.coach_feedback;
+  const partial = isLoading && streamInfo && streamInfo.partial ? streamInfo.partial : null;
+  const hasPartial = Boolean(partial && Object.keys(partial).length > 0);
+
+  let loadingLabel = "Streaming coach…";
+  if (streamInfo) {
+    if (streamInfo.mode === "connecting") {
+      loadingLabel = "Connecting to coach…";
+    } else if (streamInfo.chars > 0) {
+      loadingLabel = `Streaming coach… (${streamInfo.chars} chars)`;
+    }
+  }
+  const loadingSpan = isLoading
+    ? `<span class="coach-streaming-indicator"><span class="streaming-dot"></span>${escapeHtml(
+        loadingLabel
+      )}</span>`
+    : "";
+
+  const displayFb = hasPartial ? partial : fb;
+
+  if (!displayFb) {
     if (hint === "missing_api_key") {
       return `
         <div class="coach-header">
@@ -158,23 +234,23 @@ function renderCoachStripInner(part) {
     `;
   }
 
-  const jobState = fb.job_state || (fb.complete_for_job ? "satisfied" : "partial");
+  const jobState = displayFb.job_state || (displayFb.complete_for_job ? "satisfied" : "partial");
   const stateLabels = {
     not_started: "Not Started",
     partial: "Partially Met",
     satisfied: "Job Satisfied",
   };
-  const bullets = Array.isArray(fb.what_else_to_write)
-    ? fb.what_else_to_write
-    : Array.isArray(fb.missing_next)
-    ? fb.missing_next
+  const bullets = Array.isArray(displayFb.what_else_to_write)
+    ? displayFb.what_else_to_write
+    : Array.isArray(displayFb.missing_next)
+    ? displayFb.missing_next
     : [];
-  const fulfilled = Array.isArray(fb.fulfilled)
-    ? fb.fulfilled
-    : Array.isArray(fb.fulfilled_points)
-    ? fb.fulfilled_points
+  const fulfilled = Array.isArray(displayFb.fulfilled)
+    ? displayFb.fulfilled
+    : Array.isArray(displayFb.fulfilled_points)
+    ? displayFb.fulfilled_points
     : [];
-  const note = fb.sentence_note || fb.scope_note || "";
+  const note = displayFb.sentence_note || displayFb.scope_note || "";
 
   const bulletsHtml =
     bullets.length > 0
@@ -449,7 +525,9 @@ function renderPartCardHtml(part, code) {
         placeholder="Write 1 to 3 academic sentences fulfilling this Part's job..."
       >${escapeHtml(part.draft_text || "")}</textarea>
 
-      <div class="part-coach-strip" data-coach-strip="${part.id}">
+      <div class="part-coach-strip ${
+        state.partCoachLoading.has(part.id) ? "is-streaming" : ""
+      }" data-coach-strip="${part.id}">
         ${renderCoachStripInner(part)}
       </div>
 
@@ -614,6 +692,10 @@ export function renderOutlineEditor() {
               placeholder="Explicitly state what this paragraph must accomplish for its enclosing section..."
             >${escapeHtml(para.job || "")}</textarea>
           </div>
+
+          <div class="paragraph-rollup" data-paragraph-rollup="${para.id}">
+            ${renderParagraphRollupInner(para)}
+          </div>
       `);
 
       (para.parts || []).forEach((pt, ptIdx) => {
@@ -646,13 +728,23 @@ export function renderOutlineEditor() {
   renderManuscriptPreview();
 }
 
+function patchCoachStripOnly(partId) {
+  const found = findPartInPaper(state.currentPaper, partId);
+  if (!found) return;
+  const coachEl = document.querySelector(`[data-coach-strip="${partId}"]`);
+  if (coachEl) {
+    coachEl.classList.toggle("is-streaming", state.partCoachLoading.has(partId));
+    coachEl.innerHTML = renderCoachStripInner(found.part);
+  }
+}
+
 /**
  * Targeted DOM patch for a single Part card so active `<textarea>` focus & cursor never jump!
  */
 export function patchPartSubviews(partId, { updateExampleValue = false } = {}) {
   const found = findPartInPaper(state.currentPaper, partId);
   if (!found) return;
-  const { part } = found;
+  const { part, paragraph } = found;
   const st = part.accuracy_status || "ungraded";
 
   const card = document.getElementById(`part-card-${partId}`);
@@ -679,7 +771,15 @@ export function patchPartSubviews(partId, { updateExampleValue = false } = {}) {
 
   const coachEl = document.querySelector(`[data-coach-strip="${partId}"]`);
   if (coachEl) {
+    coachEl.classList.toggle("is-streaming", state.partCoachLoading.has(partId));
     coachEl.innerHTML = renderCoachStripInner(part);
+  }
+
+  if (paragraph) {
+    const rollupEl = document.querySelector(`[data-paragraph-rollup="${paragraph.id}"]`);
+    if (rollupEl) {
+      rollupEl.innerHTML = renderParagraphRollupInner(paragraph);
+    }
   }
 
   const critiqueEl = document.querySelector(`[data-critique-drawer="${partId}"]`);
@@ -745,14 +845,48 @@ export async function triggerPartCoach(partId, draftText) {
   const controller = new AbortController();
   state.partCoachAbort.set(partId, controller);
   state.partCoachLoading.add(partId);
+  state.partCoachStream.set(partId, {
+    provider: "",
+    model: "",
+    chars: 0,
+    partial: null,
+    mode: "connecting",
+  });
   state.partCoachHint.delete(partId);
   patchPartSubviews(partId);
 
   try {
-    const res = await api.coachPart(
+    const res = await api.streamCoachPart(
       partId,
       { draft_text: draftText, seq },
-      controller.signal
+      {
+        signal: controller.signal,
+        onMeta: (meta) => {
+          if ((state.partCoachSeq.get(partId) || 0) !== seq) return;
+          const prev = state.partCoachStream.get(partId) || {};
+          state.partCoachStream.set(partId, {
+            ...prev,
+            provider: meta.provider || "",
+            model: meta.model || "",
+            mode: meta.mode || "stream",
+          });
+          patchCoachStripOnly(partId);
+        },
+        onDelta: (delta) => {
+          if ((state.partCoachSeq.get(partId) || 0) !== seq) return;
+          const prev = state.partCoachStream.get(partId) || {};
+          state.partCoachStream.set(partId, {
+            ...prev,
+            chars: typeof delta.chars === "number" ? delta.chars : prev.chars || 0,
+            partial:
+              delta.partial && Object.keys(delta.partial).length > 0
+                ? delta.partial
+                : prev.partial || null,
+            mode: delta.fallback ? "fallback" : "stream",
+          });
+          patchCoachStripOnly(partId);
+        },
+      }
     );
     // Ignore stale/out-of-order responses while keeping local seq caught up with server.
     if ((state.partCoachSeq.get(partId) || 0) !== seq || res.stale) {
@@ -766,9 +900,20 @@ export async function triggerPartCoach(partId, draftText) {
     }
     if (res.part) {
       mergePartFromServer(partId, res.part);
+      const latestFound = findPartInPaper(state.currentPaper, partId);
+      if (latestFound) {
+        const draftMatchesServer = latestFound.part.draft_text === res.part.draft_text;
+        updateParagraphRollupInState(
+          latestFound.paragraph.id,
+          draftMatchesServer ? res.paragraph_rollup : null
+        );
+      }
     } else if (res.coach_feedback) {
       const latestFound = findPartInPaper(state.currentPaper, partId);
-      if (latestFound) latestFound.part.coach_feedback = res.coach_feedback;
+      if (latestFound) {
+        latestFound.part.coach_feedback = res.coach_feedback;
+        updateParagraphRollupInState(latestFound.paragraph.id, res.paragraph_rollup || null);
+      }
     }
   } catch (err) {
     if (err.name === "AbortError") return;
@@ -781,6 +926,7 @@ export async function triggerPartCoach(partId, draftText) {
   } finally {
     if ((state.partCoachSeq.get(partId) || 0) === seq) {
       state.partCoachLoading.delete(partId);
+      state.partCoachStream.delete(partId);
       state.partCoachAbort.delete(partId);
       patchPartSubviews(partId);
     }
@@ -797,6 +943,9 @@ function cancelInFlightCoach(partId) {
   if (state.partCoachLoading.has(partId)) {
     state.partCoachLoading.delete(partId);
     hadActive = true;
+  }
+  if (state.partCoachStream.has(partId)) {
+    state.partCoachStream.delete(partId);
   }
   const found = findPartInPaper(state.currentPaper, partId);
   nextCoachSeqForPart(partId, found?.part?.coach_seq || 0);
@@ -927,6 +1076,7 @@ export function attachEditorEvents() {
         if ((found.part.draft_text || "").trim() && found.part.accuracy_status !== "ungraded") {
           found.part.accuracy_stale = true;
         }
+        updateParagraphRollupInState(found.paragraph.id);
         renderNavigatorRail();
       } else {
         found.part.example_text = target.value;
@@ -963,6 +1113,7 @@ export function attachEditorEvents() {
         found.part.accuracy_stale = true;
       }
       recomputePaperTallies();
+      updateParagraphRollupInState(found.paragraph.id);
       patchPartSubviews(partId);
 
       // Schedule non-blocking draft persistence

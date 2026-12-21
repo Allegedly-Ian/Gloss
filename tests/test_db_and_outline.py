@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 import stat
 import tempfile
 import unittest
 from pathlib import Path
 
 from gloss.config import ConfigStore, resolve_data_paths
-from gloss.db import Database, NotFoundError, ValidationError
+from gloss.db import SCHEMA_VERSION, Database, NotFoundError, ValidationError, compute_paragraph_job_rollup
 from gloss.export import render_paper_latex, render_paper_markdown
 from gloss.outline_io import export_outline_json, parse_outline
 from gloss.seed import ensure_seeded
@@ -414,6 +416,339 @@ Job: Establish frame-relative simultaneity in Minkowski spacetime.
         self.assertEqual(para3["job"], "Bare H4 part heading with explicit Job metadata line.")
         self.assertEqual(len(para3["parts"]), 1)
         self.assertEqual(para3["parts"][0]["job"], "State the focal modal thesis in 1-3 sentences.")
+
+    def test_wave1_schema_upgrade_is_idempotent_lossless_and_preserves_0600_perms(self) -> None:
+        """Build an exact Wave-1 SQLite DB (user_version=0, missing Wave-2 columns) and verify lossless migration."""
+        wave1_sql = """
+        CREATE TABLE settings (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE papers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            thesis TEXT NOT NULL DEFAULT '',
+            author TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE sections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            job TEXT NOT NULL DEFAULT '',
+            position INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE paragraphs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            section_id INTEGER NOT NULL REFERENCES sections(id) ON DELETE CASCADE,
+            job TEXT NOT NULL DEFAULT '',
+            position INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE parts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paragraph_id INTEGER NOT NULL REFERENCES paragraphs(id) ON DELETE CASCADE,
+            job TEXT NOT NULL DEFAULT '',
+            example_text TEXT NOT NULL DEFAULT '',
+            draft_text TEXT NOT NULL DEFAULT '',
+            sentence_count INTEGER NOT NULL DEFAULT 0,
+            position INTEGER NOT NULL,
+            accuracy_status TEXT NOT NULL DEFAULT 'ungraded'
+                CHECK (accuracy_status IN ('ungraded', 'green', 'yellow', 'red')),
+            accuracy_summary TEXT NOT NULL DEFAULT '',
+            accuracy_rationale TEXT NOT NULL DEFAULT '',
+            accuracy_citations TEXT NOT NULL DEFAULT '[]',
+            quote_verifications TEXT NOT NULL DEFAULT '[]',
+            accuracy_checked_at TEXT,
+            last_graded_hash TEXT NOT NULL DEFAULT '',
+            coach_feedback TEXT,
+            coach_seq INTEGER NOT NULL DEFAULT 0,
+            coach_checked_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE readings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            scope_type TEXT NOT NULL CHECK (scope_type IN ('paper', 'section', 'paragraph', 'part')),
+            scope_id INTEGER NOT NULL,
+            doc_id TEXT NOT NULL,
+            doc_title TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL CHECK (kind IN ('pages', 'concordance', 'search')),
+            locator TEXT NOT NULL DEFAULT '',
+            query_params TEXT NOT NULL DEFAULT '{}',
+            content_text TEXT NOT NULL DEFAULT '',
+            fetched_at TEXT NOT NULL
+        );
+        CREATE TABLE evaluation_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            part_id INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE,
+            graded_hash TEXT NOT NULL,
+            draft_snapshot TEXT NOT NULL,
+            job_snapshot TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('green', 'yellow', 'red')),
+            summary TEXT NOT NULL,
+            rationale TEXT NOT NULL,
+            citations_json TEXT NOT NULL DEFAULT '[]',
+            quote_verifications_json TEXT NOT NULL DEFAULT '[]',
+            trigger_source TEXT NOT NULL DEFAULT 'manual',
+            created_at TEXT NOT NULL
+        );
+        """
+        with tempfile.TemporaryDirectory(prefix="gloss-wave1-mig-") as tmpdir:
+            legacy_db_path = Path(tmpdir) / "wave1.db"
+            now = "2026-01-01T00:00:00.000+00:00"
+            conn = sqlite3.connect(str(legacy_db_path))
+            try:
+                conn.executescript(wave1_sql)
+                conn.execute("INSERT INTO settings VALUES ('example_slot', '\"frontier\"', ?)", (now,))
+                conn.execute(
+                    "INSERT INTO papers (id, title, thesis, author, created_at, updated_at) VALUES (1, 'Wave 1 Paper', 'Legacy thesis', 'J. Earman', ?, ?)",
+                    (now, now),
+                )
+                conn.execute(
+                    "INSERT INTO sections (id, paper_id, title, job, position, created_at, updated_at) VALUES (10, 1, '1. Legacy Section', 'Legacy sec job', 0, ?, ?)",
+                    (now, now),
+                )
+                conn.execute(
+                    "INSERT INTO paragraphs (id, section_id, job, position, created_at, updated_at) VALUES (20, 10, 'Legacy para job', 0, ?, ?)",
+                    (now, now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO parts (
+                        id, paragraph_id, job, example_text, draft_text, sentence_count, position,
+                        accuracy_status, accuracy_summary, accuracy_rationale,
+                        coach_feedback, coach_seq, created_at, updated_at
+                    ) VALUES (
+                        30, 20, 'Legacy part job', 'Legacy ex.', 'Legacy sentence.', 1, 0,
+                        'green', 'Accurate legacy verdict', 'Detailed rationale',
+                        ?, 3, ?, ?
+                    )
+                    """,
+                    (
+                        json.dumps(
+                            {
+                                "job_state": "satisfied",
+                                "complete_for_job": True,
+                                "fulfilled": ["Legacy point"],
+                                "what_else_to_write": [],
+                                "sentence_note": "1 of 3 sentences.",
+                            }
+                        ),
+                        now,
+                        now,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO readings (
+                        id, paper_id, scope_type, scope_id, doc_id, doc_title, kind, locator, content_text, fetched_at
+                    ) VALUES (40, 1, 'part', 30, 'earman-norton-1987', 'Earman & Norton', 'pages', 'p. 518', 'Legacy extract', ?)
+                    """,
+                    (now,),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO evaluation_runs (
+                        id, paper_id, part_id, graded_hash, draft_snapshot, job_snapshot,
+                        provider, model, status, summary, rationale, trigger_source, created_at
+                    ) VALUES (50, 1, 30, 'abc123', 'Legacy sentence.', 'Legacy part job', 'openai', 'gpt-4.1', 'green', 'OK', 'Good', 'manual', ?)
+                    """,
+                    (now,),
+                )
+                conn.commit()
+                self.assertEqual(conn.execute("PRAGMA user_version;").fetchone()[0], 0)
+            finally:
+                conn.close()
+            os.chmod(legacy_db_path, 0o600)
+
+            # Open with upgraded Database -> triggers additive migration inside BEGIN IMMEDIATE
+            migrated_db = Database(legacy_db_path)
+            self.assertEqual(migrated_db.get_schema_version(), SCHEMA_VERSION)
+            self.assertEqual(stat.S_IMODE(legacy_db_path.stat().st_mode), 0o600)
+
+            with migrated_db.read_conn() as rconn:
+                paper_cols = {r["name"] for r in rconn.execute("PRAGMA table_info(papers);").fetchall()}
+                part_cols = {r["name"] for r in rconn.execute("PRAGMA table_info(parts);").fetchall()}
+                idx_names = {
+                    r["name"]
+                    for r in rconn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'index';"
+                    ).fetchall()
+                }
+            self.assertIn("template_id", paper_cols)
+            self.assertIn("quote_verified_at", part_cols)
+            self.assertIn("idx_eval_runs_paper_part", idx_names)
+            self.assertIn("idx_parts_accuracy_status", idx_names)
+            self.assertIn("idx_papers_template_id", idx_names)
+
+            # Verify zero data loss across every Wave-1 table
+            self.assertEqual(migrated_db.get_all_settings().get("example_slot"), "frontier")
+            tree = migrated_db.get_paper_tree(1)
+            self.assertEqual(tree["title"], "Wave 1 Paper")
+            self.assertEqual(tree["template_id"], "")
+            self.assertEqual(len(tree["readings"]), 1)
+            self.assertEqual(tree["readings"][0]["content_text"], "Legacy extract")
+            para = tree["sections"][0]["paragraphs"][0]
+            self.assertEqual(para["job_rollup"]["status"], "satisfied")
+            self.assertEqual(para["job_rollup"]["satisfied_parts"], 1)
+            pt = para["parts"][0]
+            self.assertEqual(pt["draft_text"], "Legacy sentence.")
+            self.assertEqual(pt["coach_seq"], 3)
+            self.assertEqual(pt["evaluation_count"], 1)
+            self.assertIsNone(pt["quote_verified_at"])
+
+            # Verify PRAGMA table_info idempotency even if user_version is reset to 0 while columns exist
+            with migrated_db.write_tx() as wconn:
+                wconn.execute("PRAGMA user_version = 0;")
+            reopened = Database(legacy_db_path)
+            self.assertEqual(reopened.get_schema_version(), SCHEMA_VERSION)
+            self.assertEqual(stat.S_IMODE(legacy_db_path.stat().st_mode), 0o600)
+            self.assertEqual(reopened.get_paper_tree(1)["sections"][0]["paragraphs"][0]["parts"][0]["draft_text"], "Legacy sentence.")
+
+    def test_paragraph_job_rollup_and_single_grouped_evaluation_count_query(self) -> None:
+        # Pure helper edge cases
+        empty_rollup = compute_paragraph_job_rollup([])
+        self.assertEqual(empty_rollup["status"], "not_started")
+        self.assertEqual(empty_rollup["total_parts"], 0)
+        self.assertEqual(empty_rollup["completion_pct"], 0)
+
+        paper = self.db.create_paper("Rollup Test Paper", init_structure=False)
+        sec = self.db.create_section(paper["id"], "1. Rollup Sec", init_children=False)
+        para = self.db.create_paragraph(sec["id"], job="Establish three premises.", init_children=False)
+        self.assertEqual(para["job_rollup"]["status"], "not_started")
+        self.assertEqual(para["job_rollup"]["total_parts"], 0)
+
+        p1 = self.db.create_part(para["id"], job="Premise 1", draft_text="First premise sentence.")
+        p2 = self.db.create_part(para["id"], job="Premise 2", draft_text="S1. S2. S3. S4.")
+        p3 = self.db.create_part(para["id"], job="Premise 3", draft_text="")
+
+        # Save coach feedback: p1 satisfied, p2 partial, p3 unstarted
+        self.db.save_coach_result(
+            p1["id"],
+            0,
+            {
+                "job_state": "satisfied",
+                "complete_for_job": True,
+                "fulfilled": ["Premise 1 established."],
+                "what_else_to_write": [],
+                "sentence_note": "1 of 3 sentences.",
+            },
+        )
+        self.db.save_coach_result(
+            p2["id"],
+            0,
+            {
+                "job_state": "partial",
+                "complete_for_job": False,
+                "fulfilled": ["Draft started."],
+                "what_else_to_write": ["Tighten to 3 sentences and cite p. 518."],
+                "sentence_note": "4 sentences exceeds budget.",
+            },
+        )
+
+        # Record multiple evaluation runs on p1 and p2 (0 on p3)
+        for i in range(3):
+            self.db.record_accuracy_evaluation(
+                paper_id=paper["id"],
+                part_id=p1["id"],
+                graded_hash=f"h1-{i}",
+                draft_snapshot="First premise sentence.",
+                job_snapshot="Premise 1",
+                provider="openai",
+                model="gpt-4.1",
+                status="green",
+                summary=f"Run {i}",
+                rationale="Solid.",
+                citations=[],
+                quote_verifications=[],
+                trigger_source="manual",
+            )
+        self.db.record_accuracy_evaluation(
+            paper_id=paper["id"],
+            part_id=p2["id"],
+            graded_hash="h2-0",
+            draft_snapshot="S1. S2. S3. S4.",
+            job_snapshot="Premise 2",
+            provider="openai",
+            model="gpt-4.1",
+            status="yellow",
+            summary="Needs citation",
+            rationale="Add page marker.",
+            citations=[],
+            quote_verifications=[],
+            trigger_source="manual",
+        )
+
+        # Verify paragraph helpers hydrate job_rollup
+        updated_para = self.db.update_paragraph(para["id"], job="Establish three concise premises.")
+        rollup = updated_para["job_rollup"]
+        self.assertEqual(rollup["status"], "partial")
+        self.assertEqual(rollup["total_parts"], 3)
+        self.assertEqual(rollup["drafted_parts"], 2)
+        self.assertEqual(rollup["satisfied_parts"], 1)
+        self.assertEqual(rollup["partial_parts"], 1)
+        self.assertEqual(rollup["not_started_parts"], 1)
+        self.assertEqual(rollup["over_budget_parts"], 1)
+        self.assertEqual(rollup["completion_pct"], 33)
+        self.assertEqual(rollup["next_part_id"], p2["id"])
+        self.assertEqual(rollup["remaining_items"][0], "Tighten to 3 sentences and cite p. 518.")
+        self.assertIn("Premise 3", rollup["remaining_items"])
+
+        moved_para = self.db.move_paragraph(para["id"], position=0)
+        self.assertEqual(moved_para["job_rollup"]["satisfied_parts"], 1)
+
+        # Verify get_paper_tree executes only ONE grouped query against evaluation_runs (no N+1)
+        eval_queries: list[str] = []
+        orig_open = self.db._open_connection
+
+        def traced_open() -> sqlite3.Connection:
+            c = orig_open()
+            c.set_trace_callback(lambda sql: eval_queries.append(sql) if "evaluation_runs" in sql else None)
+            return c
+
+        self.db._open_connection = traced_open  # type: ignore[method-assign]
+        try:
+            tree = self.db.get_paper_tree(paper["id"])
+        finally:
+            self.db._open_connection = orig_open  # type: ignore[method-assign]
+
+        self.assertEqual(len(eval_queries), 1)
+        self.assertIn("GROUP BY part_id", eval_queries[0])
+
+        parts_out = tree["sections"][0]["paragraphs"][0]["parts"]
+        self.assertEqual([pt["evaluation_count"] for pt in parts_out], [3, 1, 0])
+        self.assertEqual(tree["sections"][0]["paragraphs"][0]["job_rollup"]["satisfied_parts"], 1)
+
+        # Completing all 3 parts transitions paragraph rollup to satisfied (100%)
+        self.db.update_part(p2["id"], draft_text="Concise premise two.")
+        self.db.update_part(p3["id"], draft_text="Concise premise three.")
+        for pid in (p2["id"], p3["id"]):
+            self.db.save_coach_result(
+                pid,
+                self.db.get_part(pid)["coach_seq"],
+                {
+                    "job_state": "satisfied",
+                    "complete_for_job": True,
+                    "fulfilled": ["Done"],
+                    "what_else_to_write": [],
+                    "sentence_note": "On budget.",
+                },
+            )
+        final_rollup = self.db.get_paragraph_rollup(para["id"])
+        self.assertEqual(final_rollup["status"], "satisfied")
+        self.assertEqual(final_rollup["completion_pct"], 100)
+        self.assertEqual(final_rollup["over_budget_parts"], 0)
+        self.assertIsNone(final_rollup["next_part_id"])
 
 
 if __name__ == "__main__":
