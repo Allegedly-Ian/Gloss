@@ -11,11 +11,17 @@ from .llm import (
     LLMClient,
     LLMConfigError,
     LLMError,
+    LLMSchemaError,
     extract_json_object,
     extract_partial_coach_fields,
     validate_accuracy_payload,
     validate_coach_payload,
     validate_example_payload,
+)
+from .outline_io import (
+    parse_raw_outline_deterministic,
+    summarize_outline_tree,
+    validate_strict_outline_tree,
 )
 from .text_metrics import compute_part_grade_hash, extract_direct_quotes
 
@@ -56,6 +62,39 @@ Return ONLY a JSON object with:
   "rationale": "Detailed exegetical and philosophical explanation referencing specific pages/passages and quote checks",
   "citations": [
     {"source": "Document title or ID", "locator": "e.g. p. 518 (PDF p. 12)", "excerpt": "Brief passage reference", "note": "How it bears on the Part"}
+  ]
+}"""
+
+
+BRIDGE_SYSTEM_PROMPT = """You are an expert academic philosophy editor in Gloss inserting a transitional bridge Part (1 to 3 sentences) inside an existing paragraph.
+Given the enclosing paragraph's job and the immediately neighboring Part(s), specify a crisp, concrete argumentative JOB for the new bridge Part that makes the inferential connection explicit without duplicating adjacent Parts.
+Return ONLY a JSON object: {"job": "...", "example_text": "..."} where "job" is a concise required string and "example_text" is an optional 1-2 sentence illustration."""
+
+OUTLINE_PARSE_SYSTEM_PROMPT = """You are an academic philosophy structural editor converting messy raw outlines, bullet lists, Roman numeral plans, or rough prose notes into Gloss's 3-tier hierarchy: Sections -> Paragraphs -> Atomic 1-to-3 Sentence Parts.
+
+RULES:
+1. Every Section must have a clear "title", an explicit dialectical "job", and at least one Paragraph.
+2. Every Paragraph must have an explicit "job" and 1 to 5 ordered atomic Parts.
+3. Every Part must have a concrete, bounded 1-to-3 sentence "job" (plus optional "example_text" and "draft_text" if draft prose was supplied).
+4. Preserve the author's philosophical concepts, thinkers, arguments, and distinctions faithfully; do not invent unrelated topics.
+5. Return ONLY a valid JSON object matching this exact schema:
+{
+  "title": "Paper title",
+  "thesis": "Optional central thesis",
+  "author": "Optional author name",
+  "sections": [
+    {
+      "title": "1. Section Title",
+      "job": "Section argumentative job",
+      "paragraphs": [
+        {
+          "job": "Paragraph argumentative job",
+          "parts": [
+            {"job": "Atomic 1-3 sentence Part job", "example_text": "", "draft_text": ""}
+          ]
+        }
+      ]
+    }
   ]
 }"""
 
@@ -932,4 +971,336 @@ class AccuracyService:
             "parts": evaluated_parts,
             "errors": errors,
             "completed_at": utc_now_iso(),
+        }
+
+
+def _short_clause(text: str, max_len: int = 90) -> str:
+    clean = " ".join((text or "").split()).strip().rstrip(".")
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1].rstrip(" ,;:") + "\u2026"
+
+
+def build_deterministic_bridge_job(
+    ctx: dict[str, Any],
+    *,
+    placement: str,
+) -> str:
+    """Construct a crisp deterministic bridge Part job from adjacent sibling Part jobs."""
+    siblings = ctx.get("sibling_parts") or []
+    target_id = ctx["part"]["id"]
+    cur_idx = next((idx for idx, s in enumerate(siblings) if s["id"] == target_id), 0)
+
+    if placement == "before":
+        prev_part = siblings[cur_idx - 1] if cur_idx > 0 else None
+        next_part = siblings[cur_idx] if cur_idx < len(siblings) else None
+    else:
+        prev_part = siblings[cur_idx] if cur_idx < len(siblings) else None
+        next_part = siblings[cur_idx + 1] if cur_idx + 1 < len(siblings) else None
+
+    prev_job = _short_clause(prev_part.get("job", "")) if prev_part else ""
+    next_job = _short_clause(next_part.get("job", "")) if next_part else ""
+    para_job = _short_clause(ctx.get("paragraph", {}).get("job", ""))
+
+    if prev_job and next_job:
+        return (
+            f"Bridge from '{prev_job}' to '{next_job}' by making the inferential "
+            f"transition explicit in 1-2 sentences."
+        )
+    if next_job:
+        if para_job:
+            return (
+                f"Introduce and motivate '{next_job}' to launch this paragraph's goal "
+                f"({para_job})."
+            )
+        return f"Introduce and frame the transition into '{next_job}' in 1-2 sentences."
+    if prev_job:
+        if para_job:
+            return (
+                f"Draw the argumentative transition from '{prev_job}' to complete or extend "
+                f"this paragraph's goal ({para_job})."
+            )
+        return f"Extend '{prev_job}' and bridge cleanly toward the next move in the section."
+    if para_job:
+        return f"Provide a concise 1-2 sentence inferential bridge advancing: {para_job}."
+    return "Provide a concise 1-2 sentence inferential bridge connecting the surrounding Parts."
+
+
+class PartStructureService:
+    """Structural Part operations: Split, Merge, and Insert-Bridge (deterministic + optional AI)."""
+
+    def __init__(self, db: Database, config: "ConfigStore", llm: LLMClient) -> None:
+        self._db = db
+        self._config = config
+        self._llm = llm
+
+    def _resolve_optional_slot(self, preferred_slot: str | None = None) -> dict[str, str] | None:
+        order: list[str]
+        if preferred_slot:
+            if preferred_slot not in ("fast", "frontier"):
+                raise ValidationError("slot must be 'fast' or 'frontier'.")
+            order = [preferred_slot]
+        else:
+            order = ["fast", "frontier"]
+        for name in order:
+            slot = self._config.get_slot_config(name)
+            if slot.get("api_key"):
+                return slot
+        return None
+
+    def split_part(
+        self,
+        part_id: int,
+        *,
+        sentence_index: int | None = None,
+        split_at: int | None = None,
+        draft_text: str | None = None,
+        left_job: str | None = None,
+        right_job: str | None = None,
+    ) -> dict[str, Any]:
+        return self._db.split_part(
+            part_id,
+            sentence_index=sentence_index,
+            split_at=split_at,
+            draft_text=draft_text,
+            left_job=left_job,
+            right_job=right_job,
+        )
+
+    def merge_parts(
+        self,
+        part_id: int,
+        *,
+        direction: str | None = None,
+        target_part_id: int | None = None,
+        merged_job: str | None = None,
+    ) -> dict[str, Any]:
+        return self._db.merge_parts(
+            part_id,
+            direction=direction,
+            target_part_id=target_part_id,
+            merged_job=merged_job,
+        )
+
+    def insert_bridge(
+        self,
+        part_id: int,
+        *,
+        placement: str = "after",
+        job: str | None = None,
+        use_ai: bool = False,
+        mode: str | None = None,
+        slot_name: str | None = None,
+    ) -> dict[str, Any]:
+        norm_placement = (placement or "after").strip().lower()
+        if norm_placement not in ("before", "after"):
+            raise ValidationError(
+                f"Invalid bridge placement '{placement}'. Expected 'before' or 'after'."
+            )
+
+        norm_mode = (mode or "").strip().lower()
+        if norm_mode and norm_mode not in ("deterministic", "ai", "auto"):
+            raise ValidationError(
+                f"Invalid bridge mode '{mode}'. Expected 'deterministic', 'ai', or 'auto'."
+            )
+
+        ctx = self._db.get_part_context(part_id)
+        deterministic_job = build_deterministic_bridge_job(ctx, placement=norm_placement)
+        final_job = deterministic_job
+        final_example = ""
+        source = "deterministic"
+        warning: str | None = None
+
+        if isinstance(job, str) and job.strip():
+            final_job = job.strip()
+            source = "custom"
+        elif use_ai or norm_mode in ("ai", "auto"):
+            slot = self._resolve_optional_slot(slot_name)
+            if slot is None:
+                source = "deterministic_fallback"
+                warning = "No LLM API key configured; created deterministic bridge job."
+            else:
+                try:
+                    user_prompt = (
+                        f"PAPER TITLE: {ctx['paper']['title']}\n"
+                        f"SECTION: {ctx['section']['title']}\n"
+                        f"PARAGRAPH JOB: {ctx['paragraph']['job'] or '(not stated)'}\n"
+                        f"ALL PARTS IN THIS PARAGRAPH:\n"
+                        f"{_format_sibling_parts_block(ctx['sibling_parts'])}\n\n"
+                        f"INSERTION PLACEMENT: immediately {norm_placement.upper()} the target Part.\n"
+                        "Write a concise argumentative JOB for this new bridge Part (and an optional 1-2 sentence example_text)."
+                    )
+                    raw_json = self._llm.generate_json(
+                        provider=slot["provider"],
+                        model=slot["model"],
+                        api_key=slot["api_key"],
+                        base_url=slot["base_url"],
+                        system_prompt=BRIDGE_SYSTEM_PROMPT,
+                        user_prompt=user_prompt,
+                    )
+                    ai_job = raw_json.get("job") if isinstance(raw_json, dict) else None
+                    if not isinstance(ai_job, str) or not ai_job.strip():
+                        raise LLMSchemaError("Bridge AI response missing non-empty string 'job'.")
+                    final_job = " ".join(ai_job.split()).strip()
+                    ai_ex = raw_json.get("example_text")
+                    if isinstance(ai_ex, str) and ai_ex.strip():
+                        final_example = " ".join(ai_ex.split()).strip()
+                    source = "ai"
+                except LLMError as exc:
+                    final_job = deterministic_job
+                    final_example = ""
+                    source = "deterministic_fallback"
+                    warning = f"AI bridge suggestion unavailable ({exc}); used deterministic bridge job."
+
+        created, rollup = self._db.insert_bridge_part(
+            part_id,
+            placement=norm_placement,
+            job=final_job,
+            example_text=final_example,
+        )
+        return {
+            "part": created,
+            "placement": norm_placement,
+            "anchor_part_id": part_id,
+            "source": source,
+            "warning": warning,
+            "paragraph_id": created["paragraph_id"],
+            "paragraph_rollup": rollup,
+        }
+
+
+class OutlineParserService:
+    """AI + deterministic Raw-Outline-to-Boxes parser with safe preview and atomic append/replace apply."""
+
+    def __init__(self, db: Database, config: "ConfigStore", llm: LLMClient) -> None:
+        self._db = db
+        self._config = config
+        self._llm = llm
+
+    def _resolve_slot(self, preferred_slot: str | None = None) -> dict[str, str] | None:
+        if preferred_slot:
+            if preferred_slot not in ("fast", "frontier"):
+                raise ValidationError("slot must be 'fast' or 'frontier'.")
+            slot = self._config.get_slot_config(preferred_slot)
+            return slot if slot.get("api_key") else None
+        for name in ("fast", "frontier"):
+            slot = self._config.get_slot_config(name)
+            if slot.get("api_key"):
+                return slot
+        return None
+
+    def _parse_with_ai(
+        self,
+        paper: dict[str, Any],
+        raw_text: str,
+        *,
+        slot_name: str | None = None,
+    ) -> dict[str, Any]:
+        slot = self._resolve_slot(slot_name)
+        if slot is None:
+            fallback_slot = self._config.get_slot_config(slot_name or "fast")
+            raise LLMConfigError(
+                f"No API key configured for provider '{fallback_slot['provider']}'. Add an API key in Settings or use deterministic mode.",
+                code="missing_api_key",
+            )
+
+        user_prompt = (
+            f"TARGET PAPER TITLE: {paper['title']}\n"
+            f"CURRENT PAPER THESIS: {paper['thesis'] or '(not stated)'}\n\n"
+            f"RAW OUTLINE / NOTES TO PARSE INTO SECTIONS -> PARAGRAPHS -> ATOMIC 1-3 SENTENCE PARTS:\n"
+            f"{raw_text}"
+        )
+        raw_json = self._llm.generate_json(
+            provider=slot["provider"],
+            model=slot["model"],
+            api_key=slot["api_key"],
+            base_url=slot["base_url"],
+            system_prompt=OUTLINE_PARSE_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+        )
+        try:
+            return validate_strict_outline_tree(raw_json, fallback_title=paper["title"])
+        except ValidationError as exc:
+            raise LLMSchemaError(f"AI outline JSON failed strict schema validation: {exc}") from exc
+
+    def parse_paper_outline(
+        self,
+        paper_id: int,
+        *,
+        raw_text: str | None = None,
+        mode: str = "auto",
+        apply: bool = False,
+        strategy: str = "append",
+        parsed_tree: dict[str, Any] | None = None,
+        slot_name: str | None = None,
+    ) -> dict[str, Any]:
+        norm_mode = (mode or "auto").strip().lower()
+        if norm_mode not in ("auto", "ai", "deterministic"):
+            raise ValidationError(
+                f"Invalid parse mode '{mode}'. Expected 'auto', 'ai', or 'deterministic'."
+            )
+        norm_strategy = (strategy or "append").strip().lower()
+        if norm_strategy not in ("append", "replace"):
+            raise ValidationError(
+                f"Invalid apply strategy '{strategy}'. Expected 'append' or 'replace'."
+            )
+
+        paper = self._db.get_paper_tree(paper_id)
+        parser_used = "deterministic"
+        fallback_reason: str | None = None
+        warning: str | None = None
+
+        if parsed_tree is not None:
+            tree = validate_strict_outline_tree(parsed_tree, fallback_title=paper["title"])
+            parser_used = "parsed_tree"
+        else:
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                raise ValidationError("Provide non-empty 'raw_text' (or 'content') or a 'parsed_tree'.")
+
+            if norm_mode == "deterministic":
+                tree = parse_raw_outline_deterministic(raw_text, fallback_title=paper["title"])
+                parser_used = "deterministic"
+            elif norm_mode == "ai":
+                tree = self._parse_with_ai(paper, raw_text, slot_name=slot_name)
+                parser_used = "ai"
+            else:
+                # mode == "auto": prefer AI when configured, gracefully fall back to deterministic.
+                slot = self._resolve_slot(slot_name)
+                if slot is None:
+                    tree = parse_raw_outline_deterministic(raw_text, fallback_title=paper["title"])
+                    parser_used = "deterministic"
+                    fallback_reason = "no_api_key"
+                    warning = "No LLM API key configured; parsed deterministically."
+                else:
+                    try:
+                        tree = self._parse_with_ai(paper, raw_text, slot_name=slot_name)
+                        parser_used = "ai"
+                    except LLMError as exc:
+                        tree = parse_raw_outline_deterministic(raw_text, fallback_title=paper["title"])
+                        parser_used = "deterministic"
+                        fallback_reason = exc.code
+                        warning = f"AI outline parser unavailable ({exc}); fell back to deterministic parser."
+
+        summary = summarize_outline_tree(tree)
+        updated_paper: dict[str, Any] | None = None
+        deleted_scoped_readings = 0
+        if apply:
+            updated_paper, deleted_scoped_readings = self._db.apply_parsed_outline(
+                paper_id,
+                tree,
+                strategy=norm_strategy,
+            )
+
+        return {
+            "paper_id": paper_id,
+            "mode": norm_mode,
+            "parser_used": parser_used,
+            "fallback_reason": fallback_reason,
+            "warning": warning,
+            "applied": bool(apply),
+            "strategy": norm_strategy,
+            "parsed_tree": tree,
+            "summary": summary,
+            "paper": updated_paper,
+            "deleted_scoped_readings": deleted_scoped_readings,
         }

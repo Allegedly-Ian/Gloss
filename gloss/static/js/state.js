@@ -13,6 +13,9 @@ export const state = {
 
   viewMode: "outline", // "outline" | "split" | "manuscript"
   includePlaceholders: false,
+  exportMode: "clean", // "clean" | "annotated"
+  includeFootnotes: false,
+  templates: [],
 
   libraryDrawerOpen: false,
   libraryTab: "attached", // "attached" | "browse"

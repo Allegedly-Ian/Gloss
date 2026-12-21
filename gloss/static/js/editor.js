@@ -33,6 +33,7 @@ let callbacks = {
   onReloadPaperList: async () => {},
   onOpenLibraryForScope: () => {},
   onOpenSettings: () => {},
+  onOpenParseOutline: () => {},
 };
 
 export function configureEditorCallbacks(cbs) {
@@ -422,7 +423,7 @@ function mergePartFromServer(partId, serverPart, { overwriteExample = false } = 
   replacePartInState(merged);
 }
 
-function renderPartCardHtml(part, code) {
+function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
   const sentCount =
     typeof part.sentence_count === "number"
       ? part.sentence_count
@@ -432,6 +433,8 @@ function renderPartCardHtml(part, code) {
   const exampleExpanded = state.openExamples.has(part.id);
   const critiqueExpanded = isCritiqueOpen(part);
   const hasExample = Boolean((part.example_text || "").trim());
+  const canMergePrev = partIndex > 0;
+  const canMergeNext = partIndex < totalPartsInPara - 1;
 
   return `
     <div class="part-card status-${escapeHtml(st)}" id="part-card-${part.id}" data-part-id="${
@@ -475,6 +478,51 @@ function renderPartCardHtml(part, code) {
             part.id
           }" title="Delete Part">&times;</button>
         </div>
+      </div>
+
+      <div class="part-structure-bar" aria-label="Part structural controls">
+        <span class="structure-bar-label">Structure:</span>
+        <button
+          class="btn btn-ghost structure-btn"
+          type="button"
+          data-action="split-part"
+          data-part-id="${part.id}"
+          title="Split this Part into two adjacent boxes (sentence midpoint or cursor)"
+        >Split</button>
+        <button
+          class="btn btn-ghost structure-btn"
+          type="button"
+          data-action="merge-part"
+          data-direction="prev"
+          data-part-id="${part.id}"
+          ${canMergePrev ? "" : "disabled"}
+          title="Merge into previous Part (preserves attached readings)"
+        >Merge &uarr;</button>
+        <button
+          class="btn btn-ghost structure-btn"
+          type="button"
+          data-action="merge-part"
+          data-direction="next"
+          data-part-id="${part.id}"
+          ${canMergeNext ? "" : "disabled"}
+          title="Merge with next Part (preserves attached readings)"
+        >Merge &darr;</button>
+        <button
+          class="btn btn-ghost structure-btn"
+          type="button"
+          data-action="insert-bridge"
+          data-placement="before"
+          data-part-id="${part.id}"
+          title="Insert transitional bridge Part above"
+        >+ Bridge &uarr;</button>
+        <button
+          class="btn btn-ghost structure-btn"
+          type="button"
+          data-action="insert-bridge"
+          data-placement="after"
+          data-part-id="${part.id}"
+          title="Insert transitional bridge Part below"
+        >+ Bridge &darr;</button>
       </div>
 
       <div class="job-row">
@@ -593,6 +641,9 @@ export function renderOutlineEditor() {
       <div class="paper-actions-bar">
         <div style="display: flex; gap: 8px; flex-wrap: wrap;">
           <button class="btn btn-light" type="button" data-action="add-section">+ Add Section</button>
+          <button class="btn btn-light" type="button" data-action="open-parse-outline">
+            Parse Raw Notes
+          </button>
           <button class="btn btn-light" type="button" data-action="generate-paper-examples">
             Generate Missing Examples
           </button>
@@ -698,9 +749,10 @@ export function renderOutlineEditor() {
           </div>
       `);
 
-      (para.parts || []).forEach((pt, ptIdx) => {
+      const paraParts = para.parts || [];
+      paraParts.forEach((pt, ptIdx) => {
         const code = `${sIdx + 1}.${pIdx + 1}.${ptIdx + 1}`;
-        html.push(renderPartCardHtml(pt, code));
+        html.push(renderPartCardHtml(pt, code, ptIdx, paraParts.length));
       });
 
       html.push(`</div>`);
@@ -1143,6 +1195,85 @@ export function attachEditorEvents() {
     try {
       if (action === "open-settings") {
         callbacks.onOpenSettings();
+        return;
+      }
+
+      if (action === "open-parse-outline") {
+        callbacks.onOpenParseOutline();
+        return;
+      }
+
+      if (action === "split-part") {
+        const partId = Number(btn.dataset.partId);
+        const found = findPartInPaper(state.currentPaper, partId);
+        const draftEl = document.querySelector(
+          `[data-field="part-draft"][data-part-id="${partId}"]`
+        );
+        const payload = {};
+        if (found && draftEl) {
+          const val = draftEl.value || "";
+          const sentCount = countAcademicSentences(val);
+          const cursorPos =
+            typeof draftEl.selectionStart === "number" ? draftEl.selectionStart : 0;
+          if (
+            sentCount < 2 &&
+            cursorPos > 0 &&
+            cursorPos < val.length &&
+            val.slice(0, cursorPos).trim() &&
+            val.slice(cursorPos).trim()
+          ) {
+            payload.split_at = cursorPos;
+          }
+        }
+        btn.disabled = true;
+        try {
+          await flushPendingAutosaves();
+          await api.splitPart(partId, payload);
+          await callbacks.onReloadPaper(paperId);
+          showToast("Split Part into two adjacent boxes.", "success");
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+
+      if (action === "merge-part") {
+        const partId = Number(btn.dataset.partId);
+        const direction = btn.dataset.direction;
+        btn.disabled = true;
+        try {
+          await flushPendingAutosaves();
+          const res = await api.mergePart(partId, { direction });
+          await callbacks.onReloadPaper(paperId);
+          const reboundMsg =
+            res.rebound_readings_count > 0
+              ? ` (${res.rebound_readings_count} reading(s) preserved)`
+              : "";
+          showToast(`Merged adjacent Parts${reboundMsg}.`, "success");
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+
+      if (action === "insert-bridge") {
+        const partId = Number(btn.dataset.partId);
+        const placement = btn.dataset.placement || "after";
+        const providers = state.settings?.providers || {};
+        const hasAnyKey = Object.values(providers).some((p) => p && p.has_key);
+        btn.disabled = true;
+        try {
+          await flushPendingAutosaves();
+          const res = await api.insertBridgePart(partId, {
+            placement,
+            use_ai: hasAnyKey,
+          });
+          await callbacks.onReloadPaper(paperId);
+          const srcLabel = res.source === "ai" ? "AI bridge" : "bridge";
+          showToast(`Inserted ${srcLabel} Part ${placement} box.`, "success");
+        } finally {
+          btn.disabled = false;
+        }
         return;
       }
 

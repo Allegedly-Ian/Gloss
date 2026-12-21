@@ -10,7 +10,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from .text_metrics import compute_part_grade_hash, count_academic_sentences
+from .text_metrics import (
+    compute_part_grade_hash,
+    count_academic_sentences,
+    split_academic_sentences,
+)
 
 
 class NotFoundError(KeyError):
@@ -248,6 +252,94 @@ def compute_paragraph_job_rollup(parts: list[dict[str, Any]]) -> dict[str, Any]:
         "next_part_id": next_part_id,
         "summary": summary,
     }
+
+
+def _compute_split_draft(
+    text: str,
+    *,
+    sentence_index: int | None = None,
+    split_at: int | None = None,
+) -> tuple[str, str]:
+    """Divide `text` into two non-empty halves by `sentence_index`, `split_at`, or smart midpoint."""
+    if sentence_index is not None and split_at is not None:
+        raise ValidationError("Specify at most one of 'sentence_index' or 'split_at'.")
+
+    raw = text or ""
+
+    if sentence_index is not None:
+        if isinstance(sentence_index, bool) or not isinstance(sentence_index, int):
+            raise ValidationError("'sentence_index' must be an integer.")
+        sentences = split_academic_sentences(raw)
+        if len(sentences) < 2:
+            raise ValidationError(
+                "Part draft must contain at least 2 sentences to split by 'sentence_index'."
+            )
+        if sentence_index < 1 or sentence_index >= len(sentences):
+            raise ValidationError(
+                f"'sentence_index' ({sentence_index}) is out of range; expected 1..{len(sentences) - 1}."
+            )
+        left = " ".join(sentences[:sentence_index]).strip()
+        right = " ".join(sentences[sentence_index:]).strip()
+        if not left or not right:
+            raise ValidationError("Split must produce two non-empty halves.")
+        return left, right
+
+    if split_at is not None:
+        if isinstance(split_at, bool) or not isinstance(split_at, int):
+            raise ValidationError("'split_at' must be an integer.")
+        if split_at <= 0 or split_at >= len(raw):
+            raise ValidationError(
+                f"'split_at' ({split_at}) is out of range for draft of length {len(raw)}."
+            )
+        left = raw[:split_at].strip()
+        right = raw[split_at:].strip()
+        if not left or not right:
+            raise ValidationError("'split_at' must divide the draft into two non-empty halves.")
+        return left, right
+
+    # Smart midpoint: prefer balanced academic sentence boundary when >= 2 sentences exist.
+    sentences = split_academic_sentences(raw)
+    if len(sentences) >= 2:
+        mid = (len(sentences) + 1) // 2
+        return " ".join(sentences[:mid]).strip(), " ".join(sentences[mid:]).strip()
+
+    stripped = raw.strip()
+    if not stripped:
+        raise ValidationError("Cannot split an empty Part draft.")
+
+    # Single-sentence smart midpoint: look for a clause delimiter near the middle first.
+    n = len(stripped)
+    half = n / 2.0
+    lo = max(1, int(n * 0.2))
+    hi = min(n - 1, int(n * 0.8))
+    best_cut: int | None = None
+    best_dist = float("inf")
+    for delim in ("; ", "\u2014 ", " -- ", ": ", ", "):
+        start = lo
+        while start < hi:
+            idx = stripped.find(delim, start, hi)
+            if idx == -1:
+                break
+            cut = idx + len(delim)
+            if stripped[:cut].strip() and stripped[cut:].strip():
+                dist = abs(cut - half)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_cut = cut
+            start = idx + 1
+        if best_cut is not None:
+            return stripped[:best_cut].strip(), stripped[best_cut:].strip()
+
+    # Fallback: nearest whitespace word boundary to the midpoint.
+    ws_positions = [i for i, ch in enumerate(stripped) if ch.isspace()]
+    if not ws_positions:
+        raise ValidationError("Part draft is too short to split into two non-empty halves.")
+    ws_cut = min(ws_positions, key=lambda pos: abs(pos - half))
+    left = stripped[:ws_cut].strip()
+    right = stripped[ws_cut:].strip()
+    if not left or not right:
+        raise ValidationError("Part draft is too short to split into two non-empty halves.")
+    return left, right
 
 
 class Database:
@@ -815,6 +907,121 @@ class Database:
                             (para_id, pt_job, example_text, draft_text, sent_cnt, pt_idx, now, now),
                         )
         return self.get_paper_tree(paper_id)
+
+    def apply_parsed_outline(
+        self,
+        paper_id: int,
+        parsed_tree: dict[str, Any],
+        *,
+        strategy: str = "append",
+    ) -> tuple[dict[str, Any], int]:
+        """Atomically append or replace a paper's Sections/Paragraphs/Parts from a parsed outline tree.
+
+        When `strategy == 'replace'`, deletes section/paragraph/part-scoped readings while
+        preserving paper-scoped (`scope_type = 'paper'`) readings inside the same `BEGIN IMMEDIATE` tx.
+        """
+        norm_strategy = (strategy or "append").strip().lower()
+        if norm_strategy not in ("append", "replace"):
+            raise ValidationError(
+                f"Invalid outline apply strategy '{strategy}'. Expected 'append' or 'replace'."
+            )
+        sections_in = parsed_tree.get("sections")
+        if not isinstance(sections_in, list) or not sections_in:
+            raise ValidationError("Parsed outline must contain at least one section.")
+
+        now = utc_now_iso()
+        deleted_scoped_readings = 0
+        with self.write_tx() as conn:
+            paper_row = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+            if paper_row is None:
+                raise NotFoundError(f"Paper {paper_id} not found.")
+
+            if norm_strategy == "replace":
+                cur_del = conn.execute(
+                    """
+                    DELETE FROM readings
+                    WHERE paper_id = ? AND scope_type IN ('section', 'paragraph', 'part')
+                    """,
+                    (paper_id,),
+                )
+                deleted_scoped_readings = int(cur_del.rowcount or 0)
+                conn.execute("DELETE FROM sections WHERE paper_id = ?", (paper_id,))
+                base_sec_pos = 0
+            else:
+                cnt_row = conn.execute(
+                    "SELECT COUNT(*) AS c FROM sections WHERE paper_id = ?",
+                    (paper_id,),
+                ).fetchone()
+                base_sec_pos = int(cnt_row["c"] if cnt_row else 0)
+
+            for s_idx, sec in enumerate(sections_in):
+                if not isinstance(sec, dict):
+                    continue
+                sec_title = str(sec.get("title") or f"{base_sec_pos + s_idx + 1}. Section").strip()
+                sec_job = str(sec.get("job") or "").strip()
+                sec_cur = conn.execute(
+                    """
+                    INSERT INTO sections (paper_id, title, job, position, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (paper_id, sec_title, sec_job, base_sec_pos + s_idx, now, now),
+                )
+                sec_id = int(sec_cur.lastrowid)
+
+                paragraphs_in = sec.get("paragraphs")
+                if not isinstance(paragraphs_in, list) or not paragraphs_in:
+                    paragraphs_in = [
+                        {
+                            "job": sec_job or f"Develop {sec_title}.",
+                            "parts": [{"job": sec_job or f"Open {sec_title}.", "example_text": "", "draft_text": ""}],
+                        }
+                    ]
+
+                for p_idx, para in enumerate(paragraphs_in):
+                    if not isinstance(para, dict):
+                        continue
+                    para_job = str(para.get("job") or "").strip()
+                    para_cur = conn.execute(
+                        """
+                        INSERT INTO paragraphs (section_id, job, position, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (sec_id, para_job, p_idx, now, now),
+                    )
+                    para_id = int(para_cur.lastrowid)
+
+                    parts_in = para.get("parts")
+                    if not isinstance(parts_in, list) or not parts_in:
+                        parts_in = [{"job": para_job or "Develop this paragraph's argument.", "example_text": "", "draft_text": ""}]
+
+                    for pt_idx, pt in enumerate(parts_in):
+                        if not isinstance(pt, dict):
+                            continue
+                        pt_job = str(pt.get("job") or "").strip()
+                        example_text = str(pt.get("example_text") or "").strip()
+                        draft_text = str(pt.get("draft_text") or "").strip()
+                        sent_cnt = count_academic_sentences(draft_text)
+                        conn.execute(
+                            """
+                            INSERT INTO parts (
+                                paragraph_id, job, example_text, draft_text,
+                                sentence_count, position, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (para_id, pt_job, example_text, draft_text, sent_cnt, pt_idx, now, now),
+                        )
+
+            # Populate missing paper thesis/author only if currently blank.
+            parsed_thesis = str(parsed_tree.get("thesis") or "").strip()
+            parsed_author = str(parsed_tree.get("author") or "").strip()
+            next_thesis = paper_row["thesis"] if (paper_row["thesis"] or "").strip() else parsed_thesis
+            next_author = paper_row["author"] if (paper_row["author"] or "").strip() else parsed_author
+            conn.execute(
+                "UPDATE papers SET thesis = ?, author = ?, updated_at = ? WHERE id = ?",
+                (next_thesis, next_author, now, paper_id),
+            )
+
+        return self.get_paper_tree(paper_id), deleted_scoped_readings
 
     def get_paper_tree(self, paper_id: int) -> dict[str, Any]:
         with self.read_conn() as conn:
@@ -1616,6 +1823,319 @@ class Database:
             conn.execute("UPDATE parts SET updated_at = ? WHERE id = ?", (now, part_id))
             self._touch_paper(conn, paper["id"], now)
             return self._hydrate_part_conn(conn, part_id)
+
+    def split_part(
+        self,
+        part_id: int,
+        *,
+        sentence_index: int | None = None,
+        split_at: int | None = None,
+        draft_text: str | None = None,
+        left_job: str | None = None,
+        right_job: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically split a Part into two adjacent Parts preserving contiguous 0..N-1 positions."""
+        now = utc_now_iso()
+        with self.write_tx() as conn:
+            paper, _, paragraph, part = self._get_part_ancestry_conn(conn, part_id)
+            para_id = int(paragraph["id"])
+            paper_id = int(paper["id"])
+
+            source_draft = part["draft_text"] if draft_text is None else draft_text
+            left_draft, right_draft = _compute_split_draft(
+                source_draft,
+                sentence_index=sentence_index,
+                split_at=split_at,
+            )
+
+            orig_job = (part["job"] or "").strip()
+            next_left_job = orig_job if left_job is None else left_job.strip()
+            if right_job is not None:
+                next_right_job = right_job.strip()
+            else:
+                next_right_job = f"Continue: {orig_job}" if orig_job else ""
+
+            left_sent_cnt = count_academic_sentences(left_draft)
+            right_sent_cnt = count_academic_sentences(right_draft)
+
+            conn.execute(
+                """
+                UPDATE parts
+                SET job = ?,
+                    draft_text = ?,
+                    sentence_count = ?,
+                    coach_feedback = NULL,
+                    coach_seq = coach_seq + 1,
+                    coach_checked_at = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (next_left_job, left_draft, left_sent_cnt, now, part_id),
+            )
+
+            siblings = [
+                int(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM parts WHERE paragraph_id = ? ORDER BY position ASC, id ASC",
+                    (para_id,),
+                ).fetchall()
+            ]
+            cur_idx = siblings.index(part_id)
+            insert_pos = cur_idx + 1
+
+            cur = conn.execute(
+                """
+                INSERT INTO parts (
+                    paragraph_id, job, example_text, draft_text,
+                    sentence_count, position, created_at, updated_at
+                ) VALUES (?, ?, '', ?, ?, ?, ?, ?)
+                """,
+                (para_id, next_right_job, right_draft, right_sent_cnt, insert_pos, now, now),
+            )
+            new_part_id = int(cur.lastrowid)
+            siblings.insert(insert_pos, new_part_id)
+            self._renumber_siblings(conn, "parts", "paragraph_id", para_id, siblings)
+            self._touch_paper(conn, paper_id, now)
+
+            left_hydrated = self._hydrate_part_conn(conn, part_id)
+            right_hydrated = self._hydrate_part_conn(conn, new_part_id)
+            rollup = self._get_paragraph_rollup_conn(conn, para_id)
+
+        return {
+            "left_part": left_hydrated,
+            "right_part": right_hydrated,
+            "parts": [left_hydrated, right_hydrated],
+            "paragraph_id": para_id,
+            "paragraph_rollup": rollup,
+        }
+
+    def merge_parts(
+        self,
+        part_id: int,
+        *,
+        direction: str | None = None,
+        target_part_id: int | None = None,
+        merged_job: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically merge two adjacent Parts in the same paragraph, re-binding absorbed Part readings."""
+        if (direction is None) == (target_part_id is None):
+            raise ValidationError(
+                "Merge requires either 'direction' ('prev' or 'next') or 'target_part_id'."
+            )
+
+        norm_dir: str | None = None
+        if direction is not None:
+            if not isinstance(direction, str):
+                raise ValidationError("'direction' must be 'prev' or 'next'.")
+            norm_dir = direction.strip().lower()
+            if norm_dir not in ("prev", "next"):
+                raise ValidationError(
+                    f"Invalid merge direction '{direction}'. Expected 'prev' or 'next'."
+                )
+
+        if target_part_id is not None:
+            if isinstance(target_part_id, bool) or not isinstance(target_part_id, int):
+                raise ValidationError("'target_part_id' must be an integer.")
+            if target_part_id == part_id:
+                raise ValidationError("Cannot merge a Part with itself.")
+
+        now = utc_now_iso()
+        with self.write_tx() as conn:
+            paper, _, paragraph, _ = self._get_part_ancestry_conn(conn, part_id)
+            paper_id = int(paper["id"])
+            para_id = int(paragraph["id"])
+
+            sibling_rows = conn.execute(
+                "SELECT * FROM parts WHERE paragraph_id = ? ORDER BY position ASC, id ASC",
+                (para_id,),
+            ).fetchall()
+            sibling_ids = [int(r["id"]) for r in sibling_rows]
+            cur_idx = sibling_ids.index(part_id)
+
+            if norm_dir is not None:
+                if norm_dir == "prev":
+                    if cur_idx == 0:
+                        raise ValidationError("Cannot merge the first Part with a previous sibling.")
+                    other_idx = cur_idx - 1
+                else:
+                    if cur_idx >= len(sibling_rows) - 1:
+                        raise ValidationError("Cannot merge the last Part with a next sibling.")
+                    other_idx = cur_idx + 1
+            else:
+                assert target_part_id is not None
+                target_row = conn.execute(
+                    "SELECT id, paragraph_id FROM parts WHERE id = ?",
+                    (target_part_id,),
+                ).fetchone()
+                if target_row is None:
+                    raise NotFoundError(f"Target Part {target_part_id} not found.")
+                if int(target_row["paragraph_id"]) != para_id:
+                    raise ValidationError("Cannot merge Parts from different paragraphs.")
+                other_idx = sibling_ids.index(target_part_id)
+                if abs(cur_idx - other_idx) != 1:
+                    raise ValidationError("Can only merge adjacent Parts within the same paragraph.")
+
+            first_idx, second_idx = (
+                (cur_idx, other_idx) if cur_idx < other_idx else (other_idx, cur_idx)
+            )
+            surviving = sibling_rows[first_idx]
+            absorbed = sibling_rows[second_idx]
+            surviving_id = int(surviving["id"])
+            absorbed_id = int(absorbed["id"])
+
+            d1 = (surviving["draft_text"] or "").strip()
+            d2 = (absorbed["draft_text"] or "").strip()
+            combined_draft = " ".join(chunk for chunk in (d1, d2) if chunk)
+            sent_cnt = count_academic_sentences(combined_draft)
+
+            j1 = (surviving["job"] or "").strip()
+            j2 = (absorbed["job"] or "").strip()
+            if merged_job is not None:
+                combined_job = merged_job.strip()
+            elif j1 and j2 and j1.lower() != j2.lower():
+                combined_job = f"{j1} {j2}" if j1.endswith((".", "!", "?")) else f"{j1}; {j2}"
+            else:
+                combined_job = j1 or j2
+
+            e1 = (surviving["example_text"] or "").strip()
+            e2 = (absorbed["example_text"] or "").strip()
+            if e1 and e2 and e1 != e2:
+                combined_example = f"{e1} {e2}"
+            else:
+                combined_example = e1 or e2
+
+            next_coach_seq = max(int(surviving["coach_seq"] or 0), int(absorbed["coach_seq"] or 0)) + 1
+
+            # Re-bind absorbed part's scope_type='part' readings to surviving part BEFORE deletion.
+            cur_rebind = conn.execute(
+                """
+                UPDATE readings
+                SET scope_id = ?
+                WHERE paper_id = ? AND scope_type = 'part' AND scope_id = ?
+                """,
+                (surviving_id, paper_id, absorbed_id),
+            )
+            rebound_readings_count = int(cur_rebind.rowcount or 0)
+
+            if not combined_draft:
+                conn.execute(
+                    """
+                    UPDATE parts
+                    SET job = ?,
+                        example_text = ?,
+                        draft_text = '',
+                        sentence_count = 0,
+                        accuracy_status = 'ungraded',
+                        accuracy_summary = '',
+                        accuracy_rationale = '',
+                        accuracy_citations = '[]',
+                        quote_verifications = '[]',
+                        quote_verified_at = NULL,
+                        accuracy_checked_at = NULL,
+                        last_graded_hash = '',
+                        coach_feedback = NULL,
+                        coach_seq = ?,
+                        coach_checked_at = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (combined_job, combined_example, next_coach_seq, now, surviving_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE parts
+                    SET job = ?,
+                        example_text = ?,
+                        draft_text = ?,
+                        sentence_count = ?,
+                        coach_feedback = NULL,
+                        coach_seq = ?,
+                        coach_checked_at = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        combined_job,
+                        combined_example,
+                        combined_draft,
+                        sent_cnt,
+                        next_coach_seq,
+                        now,
+                        surviving_id,
+                    ),
+                )
+
+            conn.execute("DELETE FROM parts WHERE id = ?", (absorbed_id,))
+            remaining = [
+                int(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM parts WHERE paragraph_id = ? ORDER BY position ASC, id ASC",
+                    (para_id,),
+                ).fetchall()
+            ]
+            self._renumber_siblings(conn, "parts", "paragraph_id", para_id, remaining)
+            self._touch_paper(conn, paper_id, now)
+
+            hydrated_surviving = self._hydrate_part_conn(conn, surviving_id)
+            rollup = self._get_paragraph_rollup_conn(conn, para_id)
+
+        return {
+            "part": hydrated_surviving,
+            "surviving_part_id": surviving_id,
+            "absorbed_part_id": absorbed_id,
+            "rebound_readings_count": rebound_readings_count,
+            "paragraph_id": para_id,
+            "paragraph_rollup": rollup,
+        }
+
+    def insert_bridge_part(
+        self,
+        anchor_part_id: int,
+        *,
+        placement: str = "after",
+        job: str = "",
+        example_text: str = "",
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Atomically insert a bridge Part immediately before or after `anchor_part_id`."""
+        norm_placement = (placement or "after").strip().lower()
+        if norm_placement not in ("before", "after"):
+            raise ValidationError(
+                f"Invalid bridge placement '{placement}'. Expected 'before' or 'after'."
+            )
+        now = utc_now_iso()
+        with self.write_tx() as conn:
+            paper, _, paragraph, _ = self._get_part_ancestry_conn(conn, anchor_part_id)
+            paper_id = int(paper["id"])
+            para_id = int(paragraph["id"])
+
+            siblings = [
+                int(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM parts WHERE paragraph_id = ? ORDER BY position ASC, id ASC",
+                    (para_id,),
+                ).fetchall()
+            ]
+            cur_idx = siblings.index(anchor_part_id)
+            insert_pos = cur_idx if norm_placement == "before" else cur_idx + 1
+
+            cur = conn.execute(
+                """
+                INSERT INTO parts (
+                    paragraph_id, job, example_text, draft_text,
+                    sentence_count, position, created_at, updated_at
+                ) VALUES (?, ?, ?, '', 0, ?, ?, ?)
+                """,
+                (para_id, (job or "").strip(), (example_text or "").strip(), insert_pos, now, now),
+            )
+            new_part_id = int(cur.lastrowid)
+            siblings.insert(insert_pos, new_part_id)
+            self._renumber_siblings(conn, "parts", "paragraph_id", para_id, siblings)
+            self._touch_paper(conn, paper_id, now)
+
+            created = self._hydrate_part_conn(conn, new_part_id)
+            rollup = self._get_paragraph_rollup_conn(conn, para_id)
+        return created, rollup
 
     def delete_part(self, part_id: int) -> None:
         now = utc_now_iso()

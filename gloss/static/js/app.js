@@ -21,7 +21,9 @@ import {
   configureModalCallbacks,
   openImportOutlineModal,
   openNewPaperModal,
+  openParseOutlineModal,
   openSettingsModal,
+  openTemplatePickerModal,
 } from "./modals.js";
 import {
   clearAllCoachTimers,
@@ -158,6 +160,7 @@ async function initApp() {
     onReloadPaperList: async (selectFirst = false) => refreshPaperSelect(selectFirst),
     onOpenLibraryForScope: (scope, filterPartId) => openLibraryDrawer(scope, filterPartId),
     onOpenSettings: () => openSettingsModal(),
+    onOpenParseOutline: () => openParseOutlineModal(),
   });
 
   configureLibraryCallbacks({
@@ -171,6 +174,10 @@ async function initApp() {
 
   configureModalCallbacks({
     onPaperCreated: async (paperId) => {
+      await refreshPaperSelect(false);
+      await loadPaper(paperId);
+    },
+    onPaperUpdated: async (paperId) => {
       await refreshPaperSelect(false);
       await loadPaper(paperId);
     },
@@ -201,21 +208,32 @@ async function initApp() {
   document
     .getElementById("import-outline-btn")
     ?.addEventListener("click", () => openImportOutlineModal());
-
-  document.getElementById("load-sample-btn")?.addEventListener("click", async () => {
-    try {
-      await flushPendingAutosaves();
-      const created = await api.createSamplePaper();
-      await refreshPaperSelect(false);
-      await loadPaper(created.id);
-      showToast("Loaded sample philosophy outline.", "success");
-    } catch (err) {
-      showToast(err.message, "error");
-    }
-  });
+  document
+    .getElementById("parse-outline-btn")
+    ?.addEventListener("click", () => openParseOutlineModal());
+  document
+    .getElementById("load-sample-btn")
+    ?.addEventListener("click", () => openTemplatePickerModal());
 
   document.querySelectorAll("[data-view-mode]").forEach((btn) => {
     btn.addEventListener("click", () => setViewMode(btn.dataset.viewMode));
+  });
+
+  document.querySelectorAll("[data-export-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.exportMode = btn.dataset.exportMode === "annotated" ? "annotated" : "clean";
+      document.querySelectorAll("[data-export-mode]").forEach((el) => {
+        const active = el.dataset.exportMode === state.exportMode;
+        el.classList.toggle("active", active);
+        el.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+      renderManuscriptPreview();
+    });
+  });
+
+  document.getElementById("include-footnotes-toggle")?.addEventListener("change", (ev) => {
+    state.includeFootnotes = ev.target.checked;
+    renderManuscriptPreview();
   });
 
   document.getElementById("include-placeholders-toggle")?.addEventListener("change", (ev) => {

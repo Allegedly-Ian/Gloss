@@ -13,6 +13,7 @@ from gloss.text_metrics import (
     compute_readings_digest,
     count_academic_sentences,
     extract_direct_quotes,
+    split_academic_sentences,
 )
 
 
@@ -311,6 +312,61 @@ class TextMetricsTests(unittest.TestCase):
         self.assertNotEqual(h_base, h_draft)
         self.assertNotEqual(h_base, h_job)
         self.assertNotEqual(h_base, h_reading)
+
+    def test_split_academic_sentences_preserves_scholarly_boundaries_and_count_parity(self) -> None:
+        self.assertEqual(split_academic_sentences(""), [])
+        self.assertEqual(split_academic_sentences("   \n\t "), [])
+
+        single = (
+            "W. V. O. Quine (1948, pp. 21-23) argues that ontological commitment tracks "
+            "bound variables, e.g. in physical theory (cf. Earman et al. 1989, sec. 2.1, p. 175)."
+        )
+        self.assertEqual(split_academic_sentences(single), [single])
+
+        multi = (
+            "T. Maudlin (1988, p. 86) rejects manifold substantivalism, i.e. bare point haecceitism. "
+            "Following D. H. Mellor and J. M. E. McTaggart, cf. ch. 3, he treats geometric relations "
+            "as essential (ibid., pp. 88-90). "
+            "Consider point P. It cannot exist without metric tensor g."
+        )
+        parts = split_academic_sentences(multi)
+        self.assertEqual(
+            parts,
+            [
+                "T. Maudlin (1988, p. 86) rejects manifold substantivalism, i.e. bare point haecceitism.",
+                "Following D. H. Mellor and J. M. E. McTaggart, cf. ch. 3, he treats geometric relations as essential (ibid., pp. 88-90).",
+                "Consider point P.",
+                "It cannot exist without metric tensor g.",
+            ],
+        )
+
+        quoted_and_trailing = (
+            '"Is spacetime a bare manifold?" asks Earman (1989, p. 175). '
+            "The answer is no. "
+            "Yet metric essentialism incurs a steep modal price"
+        )
+        self.assertEqual(
+            split_academic_sentences(quoted_and_trailing),
+            [
+                '"Is spacetime a bare manifold?" asks Earman (1989, p. 175).',
+                "The answer is no.",
+                "Yet metric essentialism incurs a steep modal price",
+            ],
+        )
+
+        # Invariant across diverse scholarly inputs
+        for sample in (
+            single,
+            multi,
+            quoted_and_trailing,
+            "See sec. 2.1. Substantivalism fails.",
+            "Earman et al. (1987) argue against bare points. However, Maudlin disagrees.",
+            'He moved to the "U.S.A." Maudlin disagrees.',
+        ):
+            self.assertEqual(
+                len(split_academic_sentences(sample)),
+                count_academic_sentences(sample),
+            )
 
 
 if __name__ == "__main__":

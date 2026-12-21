@@ -660,7 +660,29 @@ class HTTPAndUIContractTests(unittest.TestCase):
         self.assertIn("await flushPendingAutosaves();", app_js)
         self.assertIn("!hasPendingAutosaves()", app_js)
         self.assertIn("await flushPendingAutosaves();", manuscript_js)
-        self.assertGreaterEqual(editor_js.count("await flushPendingAutosaves();"), 16)
+        self.assertGreaterEqual(editor_js.count("await flushPendingAutosaves();"), 19)
+
+        # Wave-2 Part Split/Merge/Bridge, Raw-Outline Parse+Preview+Apply, Templates, & Annotated/Footnote Export UI contracts
+        modals_js = (js_dir / "modals.js").read_text(encoding="utf-8")
+        index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        self.assertIn("listTemplates:", api_js)
+        self.assertIn("parseOutline:", api_js)
+        self.assertIn("splitPart:", api_js)
+        self.assertIn("mergePart:", api_js)
+        self.assertIn("insertBridgePart:", api_js)
+        self.assertIn("include_footnotes=", api_js)
+        self.assertIn('data-action="split-part"', editor_js)
+        self.assertIn('data-action="merge-part"', editor_js)
+        self.assertIn('data-action="insert-bridge"', editor_js)
+        self.assertIn("openParseOutlineModal", modals_js)
+        self.assertIn("openTemplatePickerModal", modals_js)
+        self.assertIn("await flushPendingAutosaves();", modals_js)
+        self.assertIn("data-export-mode", index_html)
+        self.assertIn("include-footnotes-toggle", index_html)
+        self.assertIn("parse-outline-btn", index_html)
+        self.assertIn("exportMode", state_js)
+        self.assertIn("includeFootnotes", state_js)
+        self.assertIn("createFootnoteCollector", manuscript_js)
 
         # Verify balanced brackets/braces/parens/quotes/template-literals across every JS file
         for p in sorted(js_dir.glob("*.js")):
@@ -775,6 +797,330 @@ class HTTPAndUIContractTests(unittest.TestCase):
             i += 1
 
         self.assertEqual(stack, [], f"Unclosed delimiters {stack} in {filename}")
+
+    def test_http_part_split_merge_bridge_parse_outline_templates_and_annotated_exports(self) -> None:
+        llm_mode = {"bridge": "ok", "outline": "ok"}
+
+        def llm_responder(
+            provider: str,
+            model: str,
+            headers: dict[str, str],
+            body: dict[str, Any],
+        ) -> Any:
+            user_msg = body["messages"][1]["content"]
+            if "INSERTION PLACEMENT:" in user_msg:
+                if llm_mode["bridge"] == "fail":
+                    return (500, json.dumps({"error": "simulated bridge outage"}))
+                return json.dumps(
+                    {
+                        "job": "AI bridge: connect Leibniz Equivalence directly to hole indeterminism.",
+                        "example_text": "Consequently, rejecting Leibniz Equivalence forces indeterminism inside H.",
+                    }
+                )
+            if "RAW OUTLINE / NOTES TO PARSE" in user_msg:
+                if llm_mode["outline"] == "bad_json":
+                    return json.dumps({"sections": []})  # violates strict non-empty sections schema
+                if llm_mode["outline"] == "fail":
+                    return (503, json.dumps({"error": "upstream busy"}))
+                return json.dumps(
+                    {
+                        "title": "AI Parsed Space-Time Paper",
+                        "thesis": "AI extracted thesis.",
+                        "sections": [
+                            {
+                                "title": "1. AI Section One",
+                                "job": "AI section job.",
+                                "paragraphs": [
+                                    {
+                                        "job": "AI paragraph job.",
+                                        "parts": [
+                                            {"job": "AI Part 1 job.", "example_text": "", "draft_text": ""},
+                                            {"job": "AI Part 2 job.", "example_text": "", "draft_text": ""},
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                )
+            return json.dumps({"status": "green", "summary": "OK", "rationale": "OK", "citations": []})
+
+        with (
+            MockLLMServer(responder=llm_responder) as llm_srv,
+            RunningGlossServer(enable_scheduler=False, seed_if_empty=False) as srv,
+        ):
+            # 1. GET /api/templates & POST /api/papers/sample (all 3 templates + 400 on unknown)
+            t_st, t_res = srv.request_json("GET", "/api/templates")
+            self.assertEqual(t_st, 200)
+            self.assertEqual(t_res["default_template"], "hole_argument")
+            self.assertEqual(
+                [tpl["id"] for tpl in t_res["templates"]],
+                ["hole_argument", "newtons_bucket", "relativity_eternalism"],
+            )
+
+            s_def_st, s_def = srv.request_json("POST", "/api/papers/sample")
+            self.assertEqual(s_def_st, 201)
+            self.assertEqual(s_def["template_id"], "hole_argument")
+            self.assertEqual(s_def["part_count"], 18)
+
+            s_bkt_st, s_bkt = srv.request_json(
+                "POST", "/api/papers/sample", {"template": "newtons_bucket"}
+            )
+            self.assertEqual(s_bkt_st, 201)
+            self.assertEqual(s_bkt["template_id"], "newtons_bucket")
+            self.assertEqual(len(s_bkt["sections"]), 3)
+            self.assertEqual(s_bkt["part_count"], 18)
+
+            s_rel_st, s_rel = srv.request_json(
+                "POST", "/api/papers/sample", {"template": "relativity_eternalism"}
+            )
+            self.assertEqual(s_rel_st, 201)
+            self.assertEqual(s_rel["template_id"], "relativity_eternalism")
+            self.assertEqual(len(s_rel["sections"]), 3)
+            self.assertEqual(s_rel["part_count"], 18)
+
+            bad_tpl_st, _ = srv.request_json(
+                "POST", "/api/papers/sample", {"template": "quantum_bogus"}
+            )
+            self.assertEqual(bad_tpl_st, 400)
+
+            # 2. Split / Merge / Insert-Bridge over HTTP
+            paper_id = s_bkt["id"]
+            sec0 = s_bkt["sections"][0]
+            para0 = sec0["paragraphs"][0]
+            pt0 = para0["parts"][0]
+            pt1 = para0["parts"][1]
+            pt2 = para0["parts"][2]
+            other_para_pt = sec0["paragraphs"][1]["parts"][0]
+
+            # Out-of-range split -> 400; missing part -> 404
+            bad_sp_st, _ = srv.request_json(
+                "POST", f"/api/parts/{pt0['id']}/split", {"sentence_index": 99}
+            )
+            self.assertEqual(bad_sp_st, 400)
+            miss_sp_st, _ = srv.request_json("POST", "/api/parts/999999/split", {})
+            self.assertEqual(miss_sp_st, 404)
+
+            # Valid split on pt0 (2 sentences -> 1 + 1)
+            sp_st, sp_res = srv.request_json(
+                "POST", f"/api/parts/{pt0['id']}/split", {"sentence_index": 1}
+            )
+            self.assertEqual(sp_st, 200)
+            split_right = sp_res["right_part"]
+            self.assertEqual(sp_res["left_part"]["sentence_count"], 1)
+            self.assertEqual(split_right["sentence_count"], 1)
+            self.assertEqual(sp_res["paragraph_rollup"]["total_parts"], 4)
+
+            # Attach reading to split_right, merge back into pt0 -> reading preserved on pt0!
+            r_st, r_part = srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/readings",
+                {
+                    "scope_type": "part",
+                    "scope_id": split_right["id"],
+                    "kind": "pages",
+                    "doc_id": "newton-1687",
+                    "doc_title": "Newton (1687) & Scholium",
+                    "locator": "p. 10",
+                    "content_text": "Scholium extract.",
+                    "pull": False,
+                },
+            )
+            self.assertEqual(r_st, 201)
+
+            # Non-adjacent & cross-paragraph merge -> 400
+            bad_m1, _ = srv.request_json(
+                "POST", f"/api/parts/{pt0['id']}/merge", {"target_part_id": pt2["id"]}
+            )
+            self.assertEqual(bad_m1, 400)
+            bad_m2, _ = srv.request_json(
+                "POST", f"/api/parts/{pt0['id']}/merge", {"target_part_id": other_para_pt["id"]}
+            )
+            self.assertEqual(bad_m2, 400)
+
+            mg_st, mg_res = srv.request_json(
+                "POST", f"/api/parts/{split_right['id']}/merge", {"direction": "prev"}
+            )
+            self.assertEqual(mg_st, 200)
+            self.assertEqual(mg_res["surviving_part_id"], pt0["id"])
+            self.assertEqual(mg_res["rebound_readings_count"], 1)
+            _, reading_after = srv.request_json("GET", f"/api/readings/{r_part['id']}")
+            self.assertEqual(reading_after["scope_id"], pt0["id"])
+
+            # Insert-bridge deterministic (no API key yet)
+            br_det_st, br_det = srv.request_json(
+                "POST", f"/api/parts/{pt0['id']}/insert-bridge", {"placement": "after"}
+            )
+            self.assertEqual(br_det_st, 201)
+            self.assertEqual(br_det["source"], "deterministic")
+            self.assertEqual(br_det["part"]["position"], 1)
+
+            # Invalid bridge placement -> 400
+            bad_br_st, _ = srv.request_json(
+                "POST", f"/api/parts/{pt0['id']}/insert-bridge", {"placement": "sideways"}
+            )
+            self.assertEqual(bad_br_st, 400)
+
+            # Configure LLM key and test AI insert-bridge + AI fallback
+            srv.request_json(
+                "PUT",
+                "/api/settings",
+                {
+                    "fast": {"provider": "openai", "model": "gpt-4.1-mini", "base_url": llm_srv.base_url},
+                    "api_keys": {"openai": "sk-bridge-parse-test"},
+                },
+            )
+            br_ai_st, br_ai = srv.request_json(
+                "POST",
+                f"/api/parts/{pt0['id']}/insert-bridge",
+                {"placement": "before", "use_ai": True},
+            )
+            self.assertEqual(br_ai_st, 201)
+            self.assertEqual(br_ai["source"], "ai")
+            self.assertIn("AI bridge:", br_ai["part"]["job"])
+            self.assertEqual(br_ai["part"]["position"], 0)
+
+            llm_mode["bridge"] = "fail"
+            br_fb_st, br_fb = srv.request_json(
+                "POST",
+                f"/api/parts/{pt0['id']}/insert-bridge",
+                {"placement": "after", "use_ai": True},
+            )
+            self.assertEqual(br_fb_st, 201)
+            self.assertEqual(br_fb["source"], "deterministic_fallback")
+            self.assertTrue(br_fb["warning"])
+
+            # 3. POST /api/papers/{id}/parse-outline: preview vs apply, AI vs deterministic vs auto fallback
+            raw_notes = (
+                "I. First Messy Section\n"
+                "  A. First argument block\n"
+                "    - First bullet step.\n"
+                "    - Second bullet step.\n"
+                "II. Second Messy Section\n"
+                "  Prose note sentence one. Prose note sentence two.\n"
+            )
+            # Safe preview (default apply=False) must NOT mutate DB
+            pre_parts_count = srv.request_json("GET", f"/api/papers/{paper_id}")[1]["part_count"]
+            pv_st, pv_res = srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/parse-outline",
+                {"raw_text": raw_notes, "mode": "deterministic"},
+            )
+            self.assertEqual(pv_st, 200)
+            self.assertFalse(pv_res["applied"])
+            self.assertIsNone(pv_res["paper"])
+            self.assertEqual(pv_res["parser_used"], "deterministic")
+            self.assertEqual(pv_res["summary"], {"section_count": 2, "paragraph_count": 2, "part_count": 4})
+            self.assertEqual(srv.request_json("GET", f"/api/papers/{paper_id}")[1]["part_count"], pre_parts_count)
+
+            # AI mode succeeds when valid JSON returned
+            ai_pv_st, ai_pv = srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/parse-outline",
+                {"content": raw_notes, "mode": "ai", "apply": False},
+            )
+            self.assertEqual(ai_pv_st, 200)
+            self.assertEqual(ai_pv["parser_used"], "ai")
+            self.assertEqual(ai_pv["summary"]["part_count"], 2)
+
+            # Explicit mode="ai" rejects malformed AI JSON with 502; mode="auto" falls back gracefully!
+            llm_mode["outline"] = "bad_json"
+            bad_ai_st, _ = srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/parse-outline",
+                {"raw_text": raw_notes, "mode": "ai", "apply": False},
+            )
+            self.assertEqual(bad_ai_st, 502)
+
+            auto_fb_st, auto_fb = srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/parse-outline",
+                {"raw_text": raw_notes, "mode": "auto", "apply": False},
+            )
+            self.assertEqual(auto_fb_st, 200)
+            self.assertEqual(auto_fb["parser_used"], "deterministic")
+            self.assertEqual(auto_fb["fallback_reason"], "llm_schema_error")
+            self.assertTrue(auto_fb["warning"])
+
+            # Attach a paper-scoped reading alongside our part-scoped reading r_part, then apply replace!
+            _, r_root = srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/readings",
+                {
+                    "scope_type": "paper",
+                    "scope_id": paper_id,
+                    "kind": "pages",
+                    "doc_id": "earman-1989",
+                    "doc_title": "Earman (1989) & Space-Time",
+                    "locator": "p. 46",
+                    "content_text": "Root reading extract.",
+                    "pull": False,
+                },
+            )
+
+            # Apply append using previewed parsed_tree
+            app_st, app_res = srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/parse-outline",
+                {
+                    "parsed_tree": ai_pv["parsed_tree"],
+                    "strategy": "append",
+                    "apply": True,
+                },
+            )
+            self.assertEqual(app_st, 200)
+            self.assertTrue(app_res["applied"])
+            self.assertEqual(app_res["parser_used"], "parsed_tree")
+            self.assertEqual(len(app_res["paper"]["sections"]), 4)
+
+            # Apply replace -> removes section/paragraph/part readings while preserving paper-scoped reading!
+            rep_st, rep_res = srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/parse-outline",
+                {
+                    "raw_text": raw_notes,
+                    "mode": "deterministic",
+                    "strategy": "replace",
+                    "apply": True,
+                },
+            )
+            self.assertEqual(rep_st, 200)
+            self.assertTrue(rep_res["applied"])
+            self.assertEqual(rep_res["deleted_scoped_readings"], 1)
+            self.assertEqual(len(rep_res["paper"]["sections"]), 2)
+            self.assertEqual([r["id"] for r in rep_res["paper"]["readings"]], [r_root["id"]])
+
+            # 4. Annotated vs Clean Markdown & LaTeX exports with PDF Library footnotes over HTTP
+            first_part_id = rep_res["paper"]["sections"][0]["paragraphs"][0]["parts"][0]["id"]
+            srv.request_json(
+                "PATCH",
+                f"/api/parts/{first_part_id}",
+                {"draft_text": "Newton's bucket shows 100% inertial & affine_structure."},
+            )
+            md_ann_st, md_ann_hdrs, md_ann_bytes = srv.request(
+                "GET",
+                f"/api/papers/{paper_id}/export?format=markdown&mode=annotated&include_footnotes=1",
+            )
+            self.assertEqual(md_ann_st, 200)
+            self.assertIn("-annotated.md", md_ann_hdrs["content-disposition"])
+            md_ann_txt = md_ann_bytes.decode("utf-8")
+            self.assertIn("> **Thesis:**", md_ann_txt)
+            self.assertIn("#### Part 1.1.1", md_ann_txt)
+            self.assertIn("[^1]: Earman (1989) & Space-Time, p. 46", md_ann_txt)
+
+            tex_ann_st, tex_ann_hdrs, tex_ann_bytes = srv.request(
+                "GET",
+                f"/api/papers/{paper_id}/export?format=latex&mode=annotated&include_footnotes=1",
+            )
+            self.assertEqual(tex_ann_st, 200)
+            self.assertIn("-annotated.tex", tex_ann_hdrs["content-disposition"])
+            tex_ann_txt = tex_ann_bytes.decode("utf-8")
+            self.assertIn(r"\textbf{Thesis:}", tex_ann_txt)
+            self.assertIn(r"100\% inertial \& affine\_structure.", tex_ann_txt)
+            self.assertIn(r"\footnote{Earman (1989) \& Space-Time, p. 46}", tex_ann_txt)
+
+            bad_exp_st, _, _ = srv.request("GET", f"/api/papers/{paper_id}/export?format=markdown&mode=bogus")
+            self.assertEqual(bad_exp_st, 400)
 
     def test_cli_python_m_gloss_subprocess_startup_and_clean_sigterm_shutdown(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent

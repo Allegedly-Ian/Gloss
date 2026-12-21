@@ -24,7 +24,8 @@
           <select id="paper-select" class="paper-select" aria-label="Select paper"></select>
           <button id="new-paper-btn" class="btn btn-subtle" type="button" title="Create a new paper">+ New</button>
           <button id="import-outline-btn" class="btn btn-subtle" type="button" title="Import Markdown or JSON outline">Import</button>
-          <button id="load-sample-btn" class="btn btn-subtle" type="button" title="Create a fresh copy of the sample philosophy outline">Sample</button>
+          <button id="parse-outline-btn" class="btn btn-subtle" type="button" title="Parse messy raw notes or outlines into boxes with preview">Parse Notes</button>
+          <button id="load-sample-btn" class="btn btn-subtle" type="button" title="Choose a physics-to-metaphysics philosophy template">Templates</button>
         </div>
       </div>
 
@@ -94,9 +95,17 @@
         <div class="manuscript-toolbar">
           <div class="manuscript-toolbar-left">
             <h2 class="pane-heading">Assembled Manuscript</h2>
+            <div class="export-mode-group" role="group" aria-label="Export mode">
+              <button class="export-mode-btn active" data-export-mode="clean" type="button" aria-pressed="true">Clean</button>
+              <button class="export-mode-btn" data-export-mode="annotated" type="button" aria-pressed="false">Annotated</button>
+            </div>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="include-footnotes-toggle" />
+              <span>Library Footnotes</span>
+            </label>
             <label class="checkbox-inline">
               <input type="checkbox" id="include-placeholders-toggle" />
-              <span>Show <code>[TODO]</code> placeholders for unwritten parts</span>
+              <span>Show <code>[TODO]</code></span>
             </label>
           </div>
           <div class="manuscript-toolbar-right">

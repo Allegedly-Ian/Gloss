@@ -1,13 +1,15 @@
 /**
  * Modals for Settings (BYOK LLM slots, masked API keys, PDF Library OAuth/MCP, Scheduler),
- * New Paper creation, and Markdown/JSON Outline Import.
+ * New Paper creation, Markdown/JSON Outline Import, Raw-Outline Parse+Preview+Apply,
+ * and Selectable Physics-to-Metaphysics Templates.
  */
 
 import { api } from "./api.js";
-import { escapeHtml, showToast, state } from "./state.js";
+import { escapeHtml, flushPendingAutosaves, showToast, state } from "./state.js";
 
 let modalCallbacks = {
   onPaperCreated: async () => {},
+  onPaperUpdated: async () => {},
   onSettingsUpdated: async () => {},
 };
 
@@ -436,6 +438,328 @@ Job: Reconstruct Newton's water-bucket argument against Descartes's local-motion
       showToast(`Imported "${imported.title}".`, "success");
     } catch (err) {
       showToast(err.message, "error");
+    }
+  });
+}
+
+function renderParsedOutlinePreviewHtml(result) {
+  const tree = result?.parsed_tree;
+  if (!tree || !Array.isArray(tree.sections)) return "";
+  const summary = result.summary || {};
+  const parserBadge =
+    result.parser_used === "ai"
+      ? `<span class="preview-badge ai">Parsed via AI</span>`
+      : `<span class="preview-badge deterministic">Parsed Deterministically</span>`;
+  const warningHtml = result.warning
+    ? `<div class="preview-warning">${escapeHtml(result.warning)}</div>`
+    : "";
+
+  const sectionsHtml = tree.sections
+    .map((sec, sIdx) => {
+      const parasHtml = (sec.paragraphs || [])
+        .map((para, pIdx) => {
+          const partsHtml = (para.parts || [])
+            .map(
+              (pt, ptIdx) =>
+                `<li class="preview-part-item">
+                  <span class="preview-code">${sIdx + 1}.${pIdx + 1}.${ptIdx + 1}</span>
+                  <span>${escapeHtml(pt.job || "(no job)")}</span>
+                </li>`
+            )
+            .join("");
+          return `
+            <div class="preview-para">
+              <div class="preview-para-head">&para; ${sIdx + 1}.${pIdx + 1}: ${escapeHtml(
+            para.job || "(Paragraph)"
+          )}</div>
+              <ul class="preview-parts-list">${partsHtml}</ul>
+            </div>
+          `;
+        })
+        .join("");
+
+      return `
+        <div class="preview-section">
+          <div class="preview-sec-head">${escapeHtml(sec.title || `Section ${sIdx + 1}`)}</div>
+          ${
+            sec.job
+              ? `<div class="preview-sec-job"><strong>Job:</strong> ${escapeHtml(sec.job)}</div>`
+              : ""
+          }
+          ${parasHtml}
+        </div>
+      `;
+    })
+    .join("");
+
+  return `
+    <div class="preview-summary-bar">
+      <span><strong>Preview:</strong> ${summary.section_count || 0} Section(s) &middot; ${
+    summary.paragraph_count || 0
+  } Paragraph(s) &middot; ${summary.part_count || 0} Part(s)</span>
+      ${parserBadge}
+    </div>
+    ${warningHtml}
+    <div class="preview-tree-scroll">${sectionsHtml}</div>
+  `;
+}
+
+export function openParseOutlineModal() {
+  const paper = state.currentPaper;
+  if (!paper) {
+    showToast("Open or create a paper before parsing raw notes.", "info");
+    return;
+  }
+
+  const rawHint = `I. General Covariance and the Hole Construction
+  A. Define manifold substantivalism and hole diffeomorphisms
+    - Identify spacetime with bare manifold M and primitive point identity.
+    - Introduce smooth hole diffeomorphism d acting inside open region H.
+  B. Derive indeterminism via Leibniz Equivalence
+    - Show denying Leibniz Equivalence breaks determinism inside H.
+
+II. Maudlin's Metric Essentialism
+  Metric essentialism holds that spacetime points bear their metric relations essentially. Hole-dragged models therefore fail to represent distinct physical possibilities.`;
+
+  showModalHtml(`
+    <div class="modal-header">
+      <h2 class="modal-title">Parse Raw Outline / Notes into Boxes</h2>
+      <button class="icon-btn" type="button" data-modal-close>&times;</button>
+    </div>
+    <p class="modal-lead">
+      Paste messy Roman numerals, indented bullets, or rough prose notes for
+      <strong>${escapeHtml(paper.title)}</strong>. Preview the resulting 3-tier boxes safely before applying.
+    </p>
+    <form id="parse-outline-form">
+      <div class="form-grid">
+        <div class="form-field">
+          <label for="parse-mode">Parser Mode</label>
+          <select id="parse-mode" class="form-select">
+            <option value="auto">Auto (AI with deterministic fallback)</option>
+            <option value="deterministic">Deterministic Only (Instant, offline)</option>
+            <option value="ai">AI Only (Strict JSON schema)</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label for="parse-strategy">Apply Strategy</label>
+          <select id="parse-strategy" class="form-select">
+            <option value="append">Append sections to paper</option>
+            <option value="replace">Replace paper sections (keeps paper-scoped readings)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="form-field">
+        <label for="parse-file-input">Load from File (.txt / .md, optional)</label>
+        <input type="file" id="parse-file-input" class="form-input" accept=".txt,.md,.markdown" />
+      </div>
+
+      <div class="form-field">
+        <label for="parse-raw-text">Raw Outline or Notes</label>
+        <textarea id="parse-raw-text" class="form-textarea" style="min-height: 170px;" placeholder="${escapeHtml(
+          rawHint
+        )}" required></textarea>
+      </div>
+
+      <div id="parse-preview-box" class="parse-preview-box hidden"></div>
+
+      <div class="modal-footer">
+        <button class="btn btn-light" type="button" data-modal-close>Cancel</button>
+        <button id="parse-preview-btn" class="btn btn-light" type="button">Preview Boxes</button>
+        <button id="parse-apply-btn" class="btn btn-primary" type="submit" disabled>Apply to Paper</button>
+      </div>
+    </form>
+  `);
+
+  let cachedPreview = null;
+
+  const rawArea = document.getElementById("parse-raw-text");
+  const modeSel = document.getElementById("parse-mode");
+  const stratSel = document.getElementById("parse-strategy");
+  const previewBox = document.getElementById("parse-preview-box");
+  const previewBtn = document.getElementById("parse-preview-btn");
+  const applyBtn = document.getElementById("parse-apply-btn");
+
+  const invalidatePreview = () => {
+    cachedPreview = null;
+    if (applyBtn) applyBtn.disabled = true;
+  };
+
+  rawArea?.addEventListener("input", invalidatePreview);
+  modeSel?.addEventListener("change", invalidatePreview);
+
+  document.getElementById("parse-file-input")?.addEventListener("change", (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (rawArea && typeof reader.result === "string") {
+        rawArea.value = reader.result;
+        invalidatePreview();
+      }
+    };
+    reader.readAsText(file);
+  });
+
+  previewBtn?.addEventListener("click", async () => {
+    const rawText = rawArea ? rawArea.value : "";
+    if (!rawText.trim()) {
+      showToast("Paste raw outline notes before previewing.", "info");
+      return;
+    }
+    previewBtn.disabled = true;
+    const orig = previewBtn.textContent;
+    previewBtn.textContent = "Parsing…";
+    try {
+      const res = await api.parseOutline(paper.id, {
+        raw_text: rawText,
+        mode: modeSel ? modeSel.value : "auto",
+        strategy: stratSel ? stratSel.value : "append",
+        apply: false,
+      });
+      cachedPreview = res;
+      if (previewBox) {
+        previewBox.innerHTML = renderParsedOutlinePreviewHtml(res);
+        previewBox.classList.remove("hidden");
+      }
+      if (applyBtn) applyBtn.disabled = false;
+    } catch (err) {
+      showToast(`Parse preview failed: ${err.message}`, "error");
+    } finally {
+      previewBtn.disabled = false;
+      previewBtn.textContent = orig;
+    }
+  });
+
+  document.getElementById("parse-outline-form")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const strategy = stratSel ? stratSel.value : "append";
+    if (
+      strategy === "replace" &&
+      !window.confirm(
+        "Replace all existing Sections, Paragraphs, and Parts in this paper? Paper-scoped readings will be preserved, while section/paragraph/part readings will be removed."
+      )
+    ) {
+      return;
+    }
+    if (applyBtn) applyBtn.disabled = true;
+    try {
+      await flushPendingAutosaves();
+      const payload = cachedPreview?.parsed_tree
+        ? {
+            parsed_tree: cachedPreview.parsed_tree,
+            mode: modeSel ? modeSel.value : "auto",
+            strategy,
+            apply: true,
+          }
+        : {
+            raw_text: rawArea ? rawArea.value : "",
+            mode: modeSel ? modeSel.value : "auto",
+            strategy,
+            apply: true,
+          };
+      const res = await api.parseOutline(paper.id, payload);
+      closeModal();
+      await modalCallbacks.onPaperUpdated(paper.id);
+      const s = res.summary || {};
+      showToast(
+        `Applied ${s.section_count || 0} section(s) / ${s.part_count || 0} part(s) (${strategy}).`,
+        "success"
+      );
+    } catch (err) {
+      showToast(`Failed to apply parsed outline: ${err.message}`, "error");
+      if (applyBtn) applyBtn.disabled = false;
+    }
+  });
+}
+
+export async function openTemplatePickerModal() {
+  let templates = state.templates || [];
+  let defaultId = "hole_argument";
+  try {
+    const res = await api.listTemplates();
+    templates = res.templates || [];
+    defaultId = res.default_template || defaultId;
+    state.templates = templates;
+  } catch (err) {
+    showToast(`Could not load templates: ${err.message}`, "error");
+    return;
+  }
+
+  let selectedId = defaultId;
+
+  const renderCards = () =>
+    templates
+      .map((tpl) => {
+        const isSel = tpl.id === selectedId;
+        return `
+          <label class="template-card ${isSel ? "selected" : ""}" data-template-card="${escapeHtml(
+          tpl.id
+        )}">
+            <div class="template-card-head">
+              <input type="radio" name="gloss-template" value="${escapeHtml(tpl.id)}" ${
+          isSel ? "checked" : ""
+        } />
+              <div>
+                <div class="template-card-title">${escapeHtml(tpl.name)}</div>
+                <div class="template-card-subtitle">${escapeHtml(tpl.subtitle)}</div>
+              </div>
+            </div>
+            <p class="template-card-desc">${escapeHtml(tpl.description)}</p>
+            <div class="template-card-meta">
+              <span>${tpl.section_count} Sections &middot; ${tpl.paragraph_count} Paragraphs &middot; ${
+          tpl.part_count
+        } Parts</span>
+              ${tpl.is_default ? `<span class="template-default-tag">Default</span>` : ""}
+            </div>
+          </label>
+        `;
+      })
+      .join("");
+
+  showModalHtml(`
+    <div class="modal-header">
+      <h2 class="modal-title">Physics-to-Metaphysics Templates</h2>
+      <button class="icon-btn" type="button" data-modal-close>&times;</button>
+    </div>
+    <p class="modal-lead">
+      Start from a complete 3-section, 18-part scholarly outline with explicit jobs, illustrative examples, and starter prose.
+    </p>
+    <form id="template-picker-form">
+      <div id="template-picker-grid" class="template-picker-grid">
+        ${renderCards()}
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-light" type="button" data-modal-close>Cancel</button>
+        <button id="create-template-btn" class="btn btn-primary" type="submit">Create from Template</button>
+      </div>
+    </form>
+  `);
+
+  const grid = document.getElementById("template-picker-grid");
+  grid?.addEventListener("change", (ev) => {
+    const input = ev.target;
+    if (input && input.name === "gloss-template") {
+      selectedId = input.value;
+      grid.querySelectorAll("[data-template-card]").forEach((el) => {
+        el.classList.toggle("selected", el.dataset.templateCard === selectedId);
+      });
+    }
+  });
+
+  document.getElementById("template-picker-form")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const btn = document.getElementById("create-template-btn");
+    if (btn) btn.disabled = true;
+    try {
+      await flushPendingAutosaves();
+      const created = await api.createSamplePaper(selectedId);
+      closeModal();
+      await modalCallbacks.onPaperCreated(created.id);
+      showToast(`Created template paper: "${created.title}".`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+      if (btn) btn.disabled = false;
     }
   });
 }

@@ -13,8 +13,18 @@ from pathlib import Path
 from gloss.config import ConfigStore, resolve_data_paths
 from gloss.db import SCHEMA_VERSION, Database, NotFoundError, ValidationError, compute_paragraph_job_rollup
 from gloss.export import render_paper_latex, render_paper_markdown
-from gloss.outline_io import export_outline_json, parse_outline
-from gloss.seed import ensure_seeded
+from gloss.outline_io import (
+    export_outline_json,
+    parse_outline,
+    parse_raw_outline_deterministic,
+    summarize_outline_tree,
+)
+from gloss.seed import (
+    SAMPLE_PAPER_TREE,
+    ensure_seeded,
+    list_templates,
+    seed_sample_paper,
+)
 
 
 class DatabaseAndOutlineTests(unittest.TestCase):
@@ -749,6 +759,463 @@ Job: Establish frame-relative simultaneity in Minkowski spacetime.
         self.assertEqual(final_rollup["completion_pct"], 100)
         self.assertEqual(final_rollup["over_budget_parts"], 0)
         self.assertIsNone(final_rollup["next_part_id"])
+
+    def test_part_split_merge_reading_preservation_and_insert_bridge(self) -> None:
+        paper = self.db.create_paper("Split Merge Paper", init_structure=False)
+        sec = self.db.create_section(paper["id"], "1. Mechanics", init_children=False)
+        p1 = self.db.create_paragraph(sec["id"], job="Para One", init_children=False)
+        p2 = self.db.create_paragraph(sec["id"], job="Para Two", init_children=False)
+
+        pt1 = self.db.create_part(
+            p1["id"],
+            job="Define bucket experiment.",
+            draft_text=(
+                "W. V. O. Quine (1948, p. 21) notes ontological costs. "
+                "Newton's bucket spins relative to flat water. "
+                "Later friction brings co-rotation. "
+                "Water climbs the walls into a concave paraboloid."
+            ),
+        )
+        self.assertEqual(pt1["sentence_count"], 4)
+        self.db.save_coach_result(
+            pt1["id"],
+            0,
+            {
+                "job_state": "partial",
+                "complete_for_job": False,
+                "fulfilled": ["Started"],
+                "what_else_to_write": ["Trim to 3 sentences"],
+                "sentence_note": "4 sentences exceeds budget.",
+            },
+        )
+        r_pt1 = self.db.create_reading(
+            paper_id=paper["id"],
+            scope_type="part",
+            scope_id=pt1["id"],
+            doc_id="newton-principia",
+            doc_title="Newton Principia",
+            kind="pages",
+            locator="p. 10",
+            content_text="Scholium text",
+        )
+        other_para_part = self.db.create_part(p2["id"], job="Other para part", draft_text="Separate.")
+
+        # Out-of-range split rejections
+        for bad_kwargs in (
+            {"sentence_index": 0},
+            {"sentence_index": 4},
+            {"sentence_index": -1},
+            {"split_at": 0},
+            {"split_at": 9999},
+            {"sentence_index": 1, "split_at": 10},
+        ):
+            with self.assertRaises(ValidationError):
+                self.db.split_part(pt1["id"], **bad_kwargs)
+
+        # Split at sentence_index=2 -> 2 sentences + 2 sentences, bumps coach_seq, clears coach_feedback
+        seq_before = self.db.get_part(pt1["id"])["coach_seq"]
+        split_res = self.db.split_part(pt1["id"], sentence_index=2)
+        left_pt = split_res["left_part"]
+        right_pt = split_res["right_part"]
+        self.assertEqual(left_pt["id"], pt1["id"])
+        self.assertEqual(left_pt["sentence_count"], 2)
+        self.assertEqual(right_pt["sentence_count"], 2)
+        self.assertEqual(left_pt["position"], 0)
+        self.assertEqual(right_pt["position"], 1)
+        self.assertGreater(left_pt["coach_seq"], seq_before)
+        self.assertIsNone(left_pt["coach_feedback"])
+        self.assertIn("Newton's bucket spins", left_pt["draft_text"])
+        self.assertIn("Later friction", right_pt["draft_text"])
+
+        # Smart midpoint split on right_pt (2 sentences -> 1 + 1)
+        split2 = self.db.split_part(right_pt["id"])
+        mid_pt = split2["left_part"]
+        tail_pt = split2["right_part"]
+        self.assertEqual(mid_pt["sentence_count"], 1)
+        self.assertEqual(tail_pt["sentence_count"], 1)
+
+        # Verify contiguous 0..2 positions
+        tree = self.db.get_paper_tree(paper["id"])
+        p1_parts = tree["sections"][0]["paragraphs"][0]["parts"]
+        self.assertEqual([pt["id"] for pt in p1_parts], [left_pt["id"], mid_pt["id"], tail_pt["id"]])
+        self.assertEqual([pt["position"] for pt in p1_parts], [0, 1, 2])
+
+        # Split by char offset on a 1-sentence part + empty-part rejection
+        char_part = self.db.create_part(p2["id"], job="Char split", draft_text="Alpha clause; beta clause.")
+        cs = self.db.split_part(char_part["id"], split_at=13)
+        self.assertEqual(cs["left_part"]["draft_text"], "Alpha clause;")
+        self.assertEqual(cs["right_part"]["draft_text"], "beta clause.")
+
+        empty_part = self.db.create_part(p2["id"], job="Empty part", draft_text="   ")
+        with self.assertRaises(ValidationError):
+            self.db.split_part(empty_part["id"])
+
+        # Attach a part-scoped reading to mid_pt and set coach_feedback on both left_pt and mid_pt
+        r_mid = self.db.create_reading(
+            paper_id=paper["id"],
+            scope_type="part",
+            scope_id=mid_pt["id"],
+            doc_id="earman-1989",
+            doc_title="Earman (1989)",
+            kind="pages",
+            locator="p. 46",
+            content_text="Symmetry principle.",
+        )
+        self.db.save_coach_result(
+            left_pt["id"],
+            left_pt["coach_seq"],
+            {
+                "job_state": "satisfied",
+                "complete_for_job": True,
+                "fulfilled": ["Done"],
+                "what_else_to_write": [],
+                "sentence_note": "Good.",
+            },
+        )
+
+        # Non-adjacent and cross-paragraph merges must raise ValidationError
+        with self.assertRaises(ValidationError):
+            self.db.merge_parts(left_pt["id"], target_part_id=tail_pt["id"])
+        with self.assertRaises(ValidationError):
+            self.db.merge_parts(left_pt["id"], target_part_id=other_para_part["id"])
+        with self.assertRaises(ValidationError):
+            self.db.merge_parts(left_pt["id"], direction="prev")
+        with self.assertRaises(ValidationError):
+            self.db.merge_parts(tail_pt["id"], direction="next")
+        with self.assertRaises(ValidationError):
+            self.db.merge_parts(left_pt["id"], target_part_id=left_pt["id"])
+
+        # Merge mid_pt UP into left_pt via direction='prev': re-binds r_mid -> left_pt before deletion!
+        seq_left_pre = self.db.get_part(left_pt["id"])["coach_seq"]
+        merge_res = self.db.merge_parts(mid_pt["id"], direction="prev")
+        self.assertEqual(merge_res["surviving_part_id"], left_pt["id"])
+        self.assertEqual(merge_res["absorbed_part_id"], mid_pt["id"])
+        self.assertEqual(merge_res["rebound_readings_count"], 1)
+        merged_pt = merge_res["part"]
+        self.assertGreater(merged_pt["coach_seq"], seq_left_pre)
+        self.assertIsNone(merged_pt["coach_feedback"])
+        self.assertEqual(merged_pt["sentence_count"], 3)
+        self.assertIn("Later friction", merged_pt["draft_text"])
+
+        # Absorbed part is deleted, BOTH part-scoped readings now belong to surviving left_pt!
+        with self.assertRaises(NotFoundError):
+            self.db.get_part(mid_pt["id"])
+        rebound_r = self.db.get_reading(r_mid["id"])
+        self.assertEqual(rebound_r["scope_type"], "part")
+        self.assertEqual(rebound_r["scope_id"], left_pt["id"])
+        orig_r = self.db.get_reading(r_pt1["id"])
+        self.assertEqual(orig_r["scope_id"], left_pt["id"])
+        cascaded_ids = [r["id"] for r in self.db.list_readings(paper["id"], part_id=left_pt["id"])]
+        self.assertEqual(cascaded_ids, [r_pt1["id"], r_mid["id"]])
+
+        # Insert bridge before and after preserves contiguous positions 0..N-1
+        br_before, _ = self.db.insert_bridge_part(left_pt["id"], placement="before", job="Intro bridge")
+        br_after, _ = self.db.insert_bridge_part(left_pt["id"], placement="after", job="Mid bridge")
+        p1_after = self.db.get_paper_tree(paper["id"])["sections"][0]["paragraphs"][0]["parts"]
+        self.assertEqual(
+            [pt["id"] for pt in p1_after],
+            [br_before["id"], left_pt["id"], br_after["id"], tail_pt["id"]],
+        )
+        self.assertEqual([pt["position"] for pt in p1_after], [0, 1, 2, 3])
+
+    def test_messy_raw_outline_deterministic_parser_and_replace_preserves_paper_readings(self) -> None:
+        # 1. Roman numerals + lettered paragraphs + numbered/bulleted parts
+        roman_raw = """Title: Spacetime Ontology Notes
+Thesis: Metric essentialism collapses into structuralism.
+
+I. The Hole Argument
+  A. Define manifold substantivalism
+    1. Identify spacetime with bare manifold M.
+    2. Define active hole diffeomorphism d on open region H.
+  B. Derive indeterminism via Leibniz Equivalence
+    - State Leibniz Equivalence.
+    - Explain why denying it yields underdetermination inside H.
+
+II. Maudlin's Metric Essentialist Reply
+  A. Essential metric relations block hole worlds
+    - Present Maudlin's (1988) metric essentialism.
+    - Show hole-dragged models are mere relabelings.
+"""
+        t_roman = parse_raw_outline_deterministic(roman_raw)
+        self.assertEqual(t_roman["title"], "Spacetime Ontology Notes")
+        self.assertEqual(t_roman["thesis"], "Metric essentialism collapses into structuralism.")
+        self.assertEqual(summarize_outline_tree(t_roman), {"section_count": 2, "paragraph_count": 3, "part_count": 6})
+        self.assertEqual(t_roman["sections"][0]["title"], "I. The Hole Argument")
+
+        # 2. 3-level indented bullets
+        bullets_raw = """- Setup and Bucket Stages
+  - Contrast Cartesian relationism with bucket spin
+    - State Descartes's local-contiguity definition.
+    - Contrast flat water at start with concave water at co-rotation.
+- Neo-Newtonian Spacetime
+  - Replace absolute velocity with affine connection
+    - Define straight inertial trajectories.
+"""
+        t_bul = parse_raw_outline_deterministic(bullets_raw)
+        self.assertEqual(summarize_outline_tree(t_bul), {"section_count": 2, "paragraph_count": 2, "part_count": 3})
+
+        # 3. Pure prose notes split via split_academic_sentences
+        prose_raw = """Thesis: Presentism struggles with Minkowski spacetime.
+
+Einstein's light-signal synchrony makes distant simultaneity frame-relative (cf. Einstein 1905, sec. 1). Events at spacelike separation reverse order under Lorentz boosts.
+
+Putnam (1967, p. 242) leverages tilted hyperplanes to deduce eternalism. Stein (1991) replies via the invariant past light cone.
+"""
+        t_prose = parse_raw_outline_deterministic(prose_raw, fallback_title="Relativity Notes")
+        self.assertEqual(t_prose["thesis"], "Presentism struggles with Minkowski spacetime.")
+        self.assertEqual(summarize_outline_tree(t_prose), {"section_count": 1, "paragraph_count": 2, "part_count": 4})
+
+        # 4. Atomic apply_parsed_outline: append vs replace reading preservation
+        paper = self.db.create_paper("Existing Paper", init_structure=True)
+        orig_sec = paper["sections"][0]
+        orig_para = orig_sec["paragraphs"][0]
+        orig_part = orig_para["parts"][0]
+
+        r_paper = self.db.create_reading(
+            paper_id=paper["id"],
+            scope_type="paper",
+            scope_id=paper["id"],
+            doc_id="paper-doc",
+            doc_title="Paper Root",
+            kind="pages",
+            locator="p. 1",
+            content_text="Keep me!",
+        )
+        r_sec = self.db.create_reading(
+            paper_id=paper["id"],
+            scope_type="section",
+            scope_id=orig_sec["id"],
+            doc_id="sec-doc",
+            doc_title="Sec Doc",
+            kind="pages",
+            locator="p. 2",
+            content_text="Delete on replace",
+        )
+        r_para = self.db.create_reading(
+            paper_id=paper["id"],
+            scope_type="paragraph",
+            scope_id=orig_para["id"],
+            doc_id="para-doc",
+            doc_title="Para Doc",
+            kind="pages",
+            locator="p. 3",
+            content_text="Delete on replace",
+        )
+        r_part = self.db.create_reading(
+            paper_id=paper["id"],
+            scope_type="part",
+            scope_id=orig_part["id"],
+            doc_id="part-doc",
+            doc_title="Part Doc",
+            kind="pages",
+            locator="p. 4",
+            content_text="Delete on replace",
+        )
+
+        # Append preserves existing sections and all 4 readings
+        appended, del_append = self.db.apply_parsed_outline(paper["id"], t_bul, strategy="append")
+        self.assertEqual(del_append, 0)
+        self.assertEqual(len(appended["sections"]), 3)
+        self.assertEqual([s["position"] for s in appended["sections"]], [0, 1, 2])
+        self.assertEqual(len(self.db.list_readings(paper["id"])), 4)
+
+        # Replace atomically deletes section/paragraph/part readings while preserving paper-scoped readings!
+        replaced, del_replace = self.db.apply_parsed_outline(paper["id"], t_roman, strategy="replace")
+        self.assertEqual(del_replace, 3)
+        self.assertEqual(len(replaced["sections"]), 2)
+        self.assertEqual([s["position"] for s in replaced["sections"]], [0, 1])
+        remaining_readings = self.db.list_readings(paper["id"])
+        self.assertEqual([r["id"] for r in remaining_readings], [r_paper["id"]])
+        for gone_id in (r_sec["id"], r_para["id"], r_part["id"]):
+            with self.assertRaises(NotFoundError):
+                self.db.get_reading(gone_id)
+
+    def test_all_three_physics_to_metaphysics_templates_and_unknown_rejection(self) -> None:
+        # SAMPLE_PAPER_TREE remains Hole Argument with 18 parts
+        self.assertIn("Hole Argument", SAMPLE_PAPER_TREE["title"])
+        templates = list_templates()
+        self.assertEqual(
+            [t["id"] for t in templates],
+            ["hole_argument", "newtons_bucket", "relativity_eternalism"],
+        )
+        for tpl in templates:
+            self.assertEqual(tpl["section_count"], 3)
+            self.assertEqual(tpl["paragraph_count"], 6)
+            self.assertEqual(tpl["part_count"], 18)
+
+            created = seed_sample_paper(self.db, template_id=tpl["id"])
+            self.assertEqual(created["template_id"], tpl["id"])
+            self.assertEqual(len(created["sections"]), 3)
+            self.assertEqual(created["part_count"], 18)
+            self.assertGreaterEqual(created["drafted_part_count"], 2)
+
+        with self.assertRaises(ValidationError):
+            seed_sample_paper(self.db, template_id="nonexistent_template")
+
+    def test_annotated_and_clean_exports_with_deduplicated_footnotes_and_latex_escaping(self) -> None:
+        paper = self.db.create_paper(
+            title="Curvature & Metric_1 (100% $g_{ab}$ #2 ~ ^ \\)",
+            thesis="Spacetime's 100% symmetry & $T_{ab}$ refute bare_points #1 ~ ^ \\.",
+            author="E. Noether & H. Weyl_Jr",
+            init_structure=False,
+        )
+        sec = self.db.create_section(
+            paper["id"],
+            "1. Gauge & Covariance_Test 50% #sec",
+            job="Isolate diffeomorphic symmetry & 100% $g_{ab}$ invariance_check.",
+            init_children=False,
+        )
+        para = self.db.create_paragraph(
+            sec["id"],
+            job="Show Leibniz_Equivalence & $d^*g$ tension #para (50% ~ ^ \\).",
+            init_children=False,
+        )
+        pt1 = self.db.create_part(
+            para["id"],
+            job="State Leibniz_Equivalence & quote Earman_Norton #pt1.",
+            draft_text='Earman & Norton argue "Diffeomorphic models represent the same physical situation" at 100% $g$ precision.',
+        )
+        pt2 = self.db.create_part(
+            para["id"],
+            job="Derive 50% indeterminism_gap #pt2.",
+            draft_text="",
+        )
+
+        # Record accuracy evaluation with citations & verified quotes containing LaTeX specials
+        # Note: both verified quote and accuracy citation reference Earman & Norton (1987), p. 518 -> must deduplicate!
+        self.db.record_accuracy_evaluation(
+            paper_id=paper["id"],
+            part_id=pt1["id"],
+            graded_hash="hash-export-1",
+            draft_snapshot=pt1["draft_text"],
+            job_snapshot=pt1["job"],
+            provider="openai",
+            model="gpt-4.1",
+            status="green",
+            summary="Verified 100% exact & accurate_match #ok $g$.",
+            rationale="Confirmed against p. 518.",
+            citations=[
+                {
+                    "source": "Earman & Norton (1987)",
+                    "locator": "p. 518",
+                    "note": "100% exact_note & #cit",
+                },
+                {
+                    "source": "Maudlin_1988",
+                    "locator": "pp. 86-88",
+                    "note": "Metric essentialism ~ ^ \\",
+                },
+            ],
+            quote_verifications=[
+                {
+                    "quote": "Diffeomorphic models represent the same physical situation",
+                    "best_match": "exact",
+                    "matched_doc_id": "earman-norton-1987",
+                    "matched_doc_title": "Earman & Norton (1987)",
+                    "page": "518",
+                }
+            ],
+            trigger_source="manual",
+        )
+        # Attach duplicate part-scoped reading (same Earman & Norton p. 518) + distinct section & paper readings
+        self.db.create_reading(
+            paper_id=paper["id"],
+            scope_type="part",
+            scope_id=pt1["id"],
+            doc_id="earman-norton-1987",
+            doc_title="Earman & Norton (1987)",
+            kind="pages",
+            locator="p. 518",
+            content_text="Exact p. 518 extract",
+        )
+        self.db.create_reading(
+            paper_id=paper["id"],
+            scope_type="section",
+            scope_id=sec["id"],
+            doc_id="norton-2019",
+            doc_title="Norton_2019 & Holes",
+            kind="pages",
+            locator="pp. 12-14",
+            content_text="Section extract",
+        )
+        self.db.create_reading(
+            paper_id=paper["id"],
+            scope_type="paper",
+            scope_id=paper["id"],
+            doc_id="earman-1989",
+            doc_title="Earman 1989 $World$",
+            kind="pages",
+            locator="p. 175",
+            content_text="Paper extract",
+        )
+
+        tree = self.db.get_paper_tree(paper["id"])
+
+        # 1. Backward-compatible clean Markdown without footnotes omits outline annotations & footnotes
+        clean_md = render_paper_markdown(tree)
+        self.assertNotIn("Section Job:", clean_md)
+        self.assertNotIn("[^1]", clean_md)
+
+        # 2. Clean Markdown WITH footnotes deduplicates Earman & Norton p. 518 into ONE footnote [^1]
+        clean_fn_md = render_paper_markdown(tree, mode="clean", include_footnotes=True)
+        self.assertIn("[^1]", clean_fn_md)
+        self.assertIn("[^1]: Earman & Norton (1987), p. 518 (verified exact quote)", clean_fn_md)
+        self.assertEqual(clean_fn_md.count("Earman & Norton (1987), p. 518"), 1)
+        self.assertIn("[^2]: Maudlin_1988, pp. 86-88", clean_fn_md)
+        self.assertIn("Norton_2019 & Holes, pp. 12-14", clean_fn_md)
+        self.assertIn("Earman 1989 $World$, p. 175", clean_fn_md)
+
+        # 3. Annotated Markdown includes Thesis, Section/Paragraph/Part jobs, accuracy verdict, and footnotes
+        ann_md = render_paper_markdown(
+            tree,
+            include_placeholders=True,
+            mode="annotated",
+            include_footnotes=True,
+        )
+        self.assertIn("> **Thesis:**", ann_md)
+        self.assertIn("> **Section Job:**", ann_md)
+        self.assertIn("> **Paragraph Job:**", ann_md)
+        self.assertIn("#### Part 1.1.1 [green, 1 sent.]", ann_md)
+        self.assertIn("- **Part Job:**", ann_md)
+        self.assertIn("- **Accuracy (GREEN):**", ann_md)
+        self.assertIn("[TODO: Derive 50% indeterminism_gap #pt2.]", ann_md)
+        self.assertEqual(ann_md.count("Earman & Norton (1987), p. 518"), 1)
+
+        # 4. Annotated LaTeX with footnotes escapes EVERY dynamic string cleanly via escape_latex()
+        ann_tex = render_paper_latex(
+            tree,
+            include_placeholders=True,
+            mode="annotated",
+            include_footnotes=True,
+        )
+        self.assertIn(r"\documentclass[12pt]{article}", ann_tex)
+        self.assertIn(r"\textbf{Thesis:}", ann_tex)
+        self.assertIn(r"\textbf{Section Job:}", ann_tex)
+        self.assertIn(r"\textbf{Paragraph Job:}", ann_tex)
+        self.assertIn(r"\textbf{Part Job:}", ann_tex)
+        self.assertIn(r"Accuracy (GREEN): Verified 100\% exact \& accurate\_match \#ok \$g\$.", ann_tex)
+        self.assertIn(r"\footnote{Earman \& Norton (1987), p. 518 (verified exact quote)}", ann_tex)
+        self.assertIn(r"\footnote{Maudlin\_1988, pp. 86-88 (Metric essentialism \textasciitilde{} \textasciicircum{} \textbackslash{})}", ann_tex)
+        self.assertIn(r"\footnote{Norton\_2019 \& Holes, pp. 12-14}", ann_tex)
+        self.assertIn(r"\footnote{Earman 1989 \$World\$, p. 175}", ann_tex)
+        # Deduplicated: only 1 LaTeX footnote for Earman & Norton p. 518
+        self.assertEqual(ann_tex.count(r"Earman \& Norton (1987), p. 518"), 1)
+        # No unescaped special characters (% & $ # _) anywhere in generated LaTeX
+        import re as _re
+
+        self.assertIsNone(
+            _re.search(r"(?<!\\)[%&$#_]", ann_tex),
+            f"Found unescaped LaTeX special character in:\n{ann_tex}",
+        )
+        self.assertIn(r"\#pt1", ann_tex)
+        self.assertIn(r"Metric\_1", ann_tex)
+        self.assertIn(r"100\%", ann_tex)
+        self.assertIn(r"\$g\_\{ab\}\$", ann_tex)
+
+        with self.assertRaises(ValidationError):
+            render_paper_markdown(tree, mode="invalid_mode")
+        with self.assertRaises(ValidationError):
+            render_paper_latex(tree, mode="invalid_mode")
 
 
 if __name__ == "__main__":

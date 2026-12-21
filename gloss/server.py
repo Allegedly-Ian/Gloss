@@ -17,11 +17,13 @@ from .library_mcp import LibraryError, LibraryMCPClient, interpret_verify_quote_
 from .llm import LLMClient, LLMError
 from .outline_io import export_outline_json, parse_outline
 from .scheduler import AccuracyScheduler
-from .seed import ensure_seeded, seed_sample_paper
+from .seed import DEFAULT_TEMPLATE_ID, ensure_seeded, list_templates, seed_sample_paper
 from .services import (
     AccuracyService,
     CoachService,
     ExampleGeneratorService,
+    OutlineParserService,
+    PartStructureService,
     ReadingService,
 )
 
@@ -68,6 +70,8 @@ class AppContext:
         self.examples = ExampleGeneratorService(self.db, self.config, self.llm)
         self.readings = ReadingService(self.db, self.library)
         self.accuracy = AccuracyService(self.db, self.config, self.llm, self.library)
+        self.part_structure = PartStructureService(self.db, self.config, self.llm)
+        self.outline_parser = OutlineParserService(self.db, self.config, self.llm)
 
         if seed_if_empty:
             ensure_seeded(self.db)
@@ -358,7 +362,20 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"summary": summary, "scheduler": app.scheduler.get_status()})
             return
 
-        # Papers root, Sample, & Import
+        # Templates & Papers root, Sample, & Import
+        if path == "/api/templates":
+            if method == "GET":
+                self._send_json(
+                    200,
+                    {
+                        "templates": list_templates(),
+                        "default_template": DEFAULT_TEMPLATE_ID,
+                    },
+                )
+                return
+            self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+            return
+
         if path == "/api/papers":
             if method == "GET":
                 self._send_json(200, {"papers": app.db.list_papers()})
@@ -377,7 +394,11 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/papers/sample" and method == "POST":
-            paper = seed_sample_paper(app.db)
+            body = self._read_json_body(allow_empty=True)
+            raw_tpl = body.get("template") if "template" in body else body.get("template_id")
+            if raw_tpl is not None and not isinstance(raw_tpl, str):
+                raise ValidationError("'template' must be a string.")
+            paper = seed_sample_paper(app.db, template_id=raw_tpl)
             self._send_json(201, paper)
             return
 
@@ -424,30 +445,40 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 (query.get("include_placeholders") or [None])[0],
                 default=False,
             )
+            mode = (query.get("mode") or ["clean"])[0].strip().lower()
+            include_footnotes = _parse_bool_param(
+                (query.get("include_footnotes") or [None])[0],
+                default=False,
+            )
             paper_tree = app.db.get_paper_tree(paper_id)
             slug = slugify_filename(paper_tree.get("title", "paper"))
+            suffix = "-annotated" if mode == "annotated" else ""
             if fmt in ("markdown", "md"):
                 content_str = render_paper_markdown(
                     paper_tree,
                     include_placeholders=include_placeholders,
+                    mode=mode,
+                    include_footnotes=include_footnotes,
                 )
                 self._send_bytes(
                     200,
                     content_str.encode("utf-8"),
                     "text/markdown; charset=utf-8",
-                    {"Content-Disposition": f'attachment; filename="{slug}.md"'},
+                    {"Content-Disposition": f'attachment; filename="{slug}{suffix}.md"'},
                 )
                 return
             if fmt in ("latex", "tex"):
                 content_str = render_paper_latex(
                     paper_tree,
                     include_placeholders=include_placeholders,
+                    mode=mode,
+                    include_footnotes=include_footnotes,
                 )
                 self._send_bytes(
                     200,
                     content_str.encode("utf-8"),
                     "application/x-tex; charset=utf-8",
-                    {"Content-Disposition": f'attachment; filename="{slug}.tex"'},
+                    {"Content-Disposition": f'attachment; filename="{slug}{suffix}.tex"'},
                 )
                 return
             if fmt == "json":
@@ -460,6 +491,35 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             raise ValidationError(f"Unsupported export format '{fmt}'. Expected markdown, latex, or json.")
+
+        m = re.fullmatch(r"/api/papers/(\d+)/parse-outline", path)
+        if m:
+            if method != "POST":
+                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+                return
+            paper_id = int(m.group(1))
+            body = self._read_json_body(allow_empty=False)
+            raw_text = body["raw_text"] if "raw_text" in body else body.get("content")
+            if raw_text is not None and not isinstance(raw_text, str):
+                raise ValidationError("'raw_text'/'content' must be a string.")
+            parsed_tree = body.get("parsed_tree")
+            if parsed_tree is not None and not isinstance(parsed_tree, dict):
+                raise ValidationError("'parsed_tree' must be a JSON object.")
+            mode = str(body.get("mode") or "auto")
+            apply_flag = bool(body.get("apply", False))
+            strategy = str(body.get("strategy") or "append")
+            slot_name = str(body["slot"]) if body.get("slot") else None
+            res = app.outline_parser.parse_paper_outline(
+                paper_id,
+                raw_text=raw_text,
+                mode=mode,
+                apply=apply_flag,
+                strategy=strategy,
+                parsed_tree=parsed_tree,
+                slot_name=slot_name,
+            )
+            self._send_json(200, res)
+            return
 
         m = re.fullmatch(r"/api/papers/(\d+)/sections", path)
         if m and method == "POST":
@@ -657,6 +717,71 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 direction=str(body["direction"]) if body.get("direction") is not None else None,
             )
             self._send_json(200, part)
+            return
+
+        m = re.fullmatch(r"/api/parts/(\d+)/split", path)
+        if m:
+            if method != "POST":
+                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+                return
+            part_id = int(m.group(1))
+            body = self._read_json_body(allow_empty=True)
+            raw_sent_idx = body.get("sentence_index")
+            raw_split_at = body.get("split_at")
+            if raw_sent_idx is not None and (isinstance(raw_sent_idx, bool) or not isinstance(raw_sent_idx, int)):
+                raise ValidationError("'sentence_index' must be an integer.")
+            if raw_split_at is not None and (isinstance(raw_split_at, bool) or not isinstance(raw_split_at, int)):
+                raise ValidationError("'split_at' must be an integer.")
+            res = app.part_structure.split_part(
+                part_id,
+                sentence_index=raw_sent_idx,
+                split_at=raw_split_at,
+                draft_text=_opt_str(body, "draft_text"),
+                left_job=_opt_str(body, "left_job"),
+                right_job=_opt_str(body, "right_job") if "right_job" in body else _opt_str(body, "new_job"),
+            )
+            self._send_json(200, res)
+            return
+
+        m = re.fullmatch(r"/api/parts/(\d+)/merge", path)
+        if m:
+            if method != "POST":
+                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+                return
+            part_id = int(m.group(1))
+            body = self._read_json_body(allow_empty=False)
+            raw_target = body.get("target_part_id")
+            if raw_target is not None and (isinstance(raw_target, bool) or not isinstance(raw_target, int)):
+                raise ValidationError("'target_part_id' must be an integer.")
+            res = app.part_structure.merge_parts(
+                part_id,
+                direction=_opt_str(body, "direction"),
+                target_part_id=raw_target,
+                merged_job=_opt_str(body, "merged_job") if "merged_job" in body else _opt_str(body, "job"),
+            )
+            self._send_json(200, res)
+            return
+
+        m = re.fullmatch(r"/api/parts/(\d+)/insert-bridge", path)
+        if m:
+            if method != "POST":
+                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+                return
+            part_id = int(m.group(1))
+            body = self._read_json_body(allow_empty=True)
+            placement = str(body.get("placement") or "after")
+            use_ai = bool(body.get("use_ai", False))
+            mode = _opt_str(body, "mode")
+            slot_name = str(body["slot"]) if body.get("slot") else None
+            res = app.part_structure.insert_bridge(
+                part_id,
+                placement=placement,
+                job=_opt_str(body, "job"),
+                use_ai=use_ai,
+                mode=mode,
+                slot_name=slot_name,
+            )
+            self._send_json(201, res)
             return
 
         m = re.fullmatch(r"/api/parts/(\d+)/coach", path)

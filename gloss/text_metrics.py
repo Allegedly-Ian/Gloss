@@ -312,21 +312,18 @@ def _previous_word_before(text: str, pos: int) -> str:
     return text[j + 1 : end]
 
 
-def count_academic_sentences(text: str) -> int:
-    """Count sentences in academic philosophical prose accurately.
+def split_academic_sentences(text: str) -> list[str]:
+    """Split academic philosophical prose into sentences using exact scholarly boundary rules.
 
-    Handles scholarly abbreviations (e.g., i.e., cf., p., pp., sec., no., art., et al., ibid.),
-    chained and single author initials (W. V. O. Quine, T. Maudlin), decimals/section
-    numbers (2.1, 3.14), parenthetical citations (including after et al. / ibid. / etc.),
-    embedded quoted questions/exclamations followed by lowercase attribution
-    ("Is spacetime substantival?" asks Earman.), and trailing unpunctuated clauses.
+    Reuses the exact abbreviation, initial, decimal/section-number, parenthetical,
+    and embedded-quote boundary rules of `count_academic_sentences`.
     """
     if not text or not text.strip():
-        return 0
+        return []
 
     src = text.strip()
     n = len(src)
-    sentences = 0
+    sentences: list[str] = []
     seg_start = 0
     paren_depth = 0
     i = 0
@@ -570,8 +567,9 @@ def count_academic_sentences(text: str) -> int:
                     continue
 
             # Ensure the segment being closed actually contains alphanumeric text.
-            if _ALNUM_RE.search(src[seg_start:end_idx]):
-                sentences += 1
+            segment = src[seg_start:end_idx].strip()
+            if segment and _ALNUM_RE.search(segment):
+                sentences.append(segment)
             paren_depth = temp_depth
             seg_start = look
             i = look
@@ -579,11 +577,25 @@ def count_academic_sentences(text: str) -> int:
 
         i += 1
 
-    # Count any trailing unpunctuated sentence currently being written.
-    if seg_start < n and _ALNUM_RE.search(src[seg_start:]):
-        sentences += 1
+    # Capture any trailing unpunctuated sentence currently being written.
+    if seg_start < n:
+        trailing = src[seg_start:].strip()
+        if trailing and _ALNUM_RE.search(trailing):
+            sentences.append(trailing)
 
     return sentences
+
+
+def count_academic_sentences(text: str) -> int:
+    """Count sentences in academic philosophical prose accurately.
+
+    Handles scholarly abbreviations (e.g., i.e., cf., p., pp., sec., no., art., et al., ibid.),
+    chained and single author initials (W. V. O. Quine, T. Maudlin), decimals/section
+    numbers (2.1, 3.14), parenthetical citations (including after et al. / ibid. / etc.),
+    embedded quoted questions/exclamations followed by lowercase attribution
+    ("Is spacetime substantival?" asks Earman.), and trailing unpunctuated clauses.
+    """
+    return len(split_academic_sentences(text))
 
 
 def extract_direct_quotes(text: str, min_length: int = 20) -> list[str]:

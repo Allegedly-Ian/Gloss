@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from .db import ValidationError
+from .text_metrics import split_academic_sentences
 
 _THESIS_LINE_RE = re.compile(r"^\s*(?:[-*>]+\s*)?\*{0,2}Thesis\*{0,2}\s*:\*{0,2}\s*(.+)$", re.IGNORECASE)
 _AUTHOR_LINE_RE = re.compile(r"^\s*(?:[-*>]+\s*)?\*{0,2}Author\*{0,2}\s*:\*{0,2}\s*(.+)$", re.IGNORECASE)
@@ -302,6 +303,656 @@ def _parse_markdown_outline(raw: str) -> dict[str, Any]:
             "thesis": thesis,
             "author": author,
             "sections": sections,
+        }
+    )
+
+
+_RAW_TITLE_LINE_RE = re.compile(r"^\s*(?:[-*>]+\s*)?\*{0,2}Title\*{0,2}\s*:\*{0,2}\s*(.+)$", re.IGNORECASE)
+_RAW_SECTION_LABEL_RE = re.compile(
+    r"^(?:Section|Sec\.?)\s+(?:[IVXLCDM]+|\d+(?:\.\d+)*)\s*(?:[:.)\-\u2013\u2014]\s*|\s+)(.*)$",
+    re.IGNORECASE,
+)
+_RAW_ROMAN_UPPER_RE = re.compile(
+    r"^((?:M{0,3})(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))\s*([.):]|[\-\u2013\u2014]\s)\s*(.+)$"
+)
+_RAW_DECIMAL_SUB_RE = re.compile(r"^(\d+\.\d+(?:\.\d+)*)\s*[.):\-\u2013\u2014]?\s+(.+)$")
+_RAW_NUMBER_RE = re.compile(r"^(\d+)\s*[.):]\s+(.+)$")
+_RAW_ALPHA_UPPER_RE = re.compile(r"^([A-Z])\s*[.):]\s+(.+)$")
+_RAW_ROMAN_LOWER_RE = re.compile(r"^((?:x{0,2})(?:ix|iv|v?i{1,3}))\s*[.):]\s+(.+)$")
+_RAW_ALPHA_LOWER_RE = re.compile(r"^([a-z])\s*[.):]\s+(.+)$")
+_RAW_BULLET_RE = re.compile(r"^(?:[-*+\u2022\u2013\u2014])\s+(.+)$")
+_RAW_PARA_LABEL_RE = re.compile(
+    r"^(?:Paragraph|Para\.?|P\d+)\s*(?:\d+(?:\.\d+)*)?\s*[:.)\-\u2013\u2014]\s*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def summarize_outline_tree(tree: dict[str, Any]) -> dict[str, int]:
+    """Return section, paragraph, and part counts for a normalized outline tree."""
+    sections = tree.get("sections") or []
+    para_count = 0
+    part_count = 0
+    for sec in sections:
+        paras = sec.get("paragraphs") or []
+        para_count += len(paras)
+        for para in paras:
+            part_count += len(para.get("parts") or [])
+    return {
+        "section_count": len(sections),
+        "paragraph_count": para_count,
+        "part_count": part_count,
+    }
+
+
+def validate_strict_outline_tree(
+    data: Any,
+    *,
+    fallback_title: str = "Parsed Philosophy Outline",
+) -> dict[str, Any]:
+    """Strictly validate an AI-generated or preview-edited outline tree before normalizing."""
+    if not isinstance(data, dict):
+        raise ValidationError("Parsed outline tree must be a JSON object.")
+
+    raw_sections = data.get("sections")
+    if not isinstance(raw_sections, list) or not raw_sections:
+        raise ValidationError("Parsed outline must contain a non-empty 'sections' array.")
+
+    for s_idx, sec in enumerate(raw_sections):
+        if not isinstance(sec, dict):
+            raise ValidationError(f"Section {s_idx} must be an object.")
+        if not isinstance(sec.get("title"), str) or not sec["title"].strip():
+            raise ValidationError(f"Section {s_idx} is missing a non-empty 'title'.")
+        raw_paras = sec.get("paragraphs")
+        if not isinstance(raw_paras, list) or not raw_paras:
+            raise ValidationError(f"Section '{sec['title']}' must contain a non-empty 'paragraphs' array.")
+        for p_idx, para in enumerate(raw_paras):
+            if not isinstance(para, dict):
+                raise ValidationError(f"Paragraph {p_idx} in '{sec['title']}' must be an object.")
+            raw_parts = para.get("parts")
+            if not isinstance(raw_parts, list) or not raw_parts:
+                raise ValidationError(
+                    f"Paragraph {p_idx} in '{sec['title']}' must contain a non-empty 'parts' array."
+                )
+            for pt_idx, pt in enumerate(raw_parts):
+                if isinstance(pt, str):
+                    if not pt.strip():
+                        raise ValidationError(f"Part {pt_idx} in paragraph {p_idx} cannot be empty.")
+                elif isinstance(pt, dict):
+                    job_val = pt.get("job")
+                    if not isinstance(job_val, str) or not job_val.strip():
+                        raise ValidationError(
+                            f"Part {pt_idx} in paragraph {p_idx} is missing a non-empty 'job'."
+                        )
+                else:
+                    raise ValidationError(
+                        f"Part {pt_idx} in paragraph {p_idx} must be an object or non-empty string."
+                    )
+
+    payload = dict(data)
+    if not str(payload.get("title") or "").strip():
+        payload["title"] = (fallback_title or "").strip() or "Parsed Philosophy Outline"
+    return _normalize_json_tree(payload)
+
+
+def _prose_block_to_parts(block: str) -> list[dict[str, str]]:
+    """Convert an unstructured prose note block into atomic 1–2 sentence Part jobs."""
+    clean = " ".join(block.split()).strip()
+    if not clean:
+        return []
+    sentences = split_academic_sentences(clean)
+    if not sentences:
+        return [{"job": clean, "example_text": "", "draft_text": ""}]
+
+    # Keep each Part crisp (1 sentence each, or pair sentences when a prose note is long).
+    if len(sentences) <= 5:
+        return [{"job": s, "example_text": "", "draft_text": ""} for s in sentences]
+
+    parts: list[dict[str, str]] = []
+    for idx in range(0, len(sentences), 2):
+        chunk = " ".join(sentences[idx : idx + 2]).strip()
+        if chunk:
+            parts.append({"job": chunk, "example_text": "", "draft_text": ""})
+    return parts
+
+
+def _summarize_paragraph_job(parts: list[dict[str, Any]], fallback: str = "") -> str:
+    if fallback.strip():
+        return fallback.strip()
+    if not parts:
+        return "Develop this paragraph's argument."
+    first_job = str(parts[0].get("job") or "").strip()
+    if len(parts) == 1:
+        return first_job
+    snippet = first_job[:110].rstrip(" ,;:")
+    return snippet if snippet else "Develop this paragraph's argument."
+
+
+def _classify_messy_line(raw_line: str) -> tuple[int, str, str, str]:
+    """Return `(indent, marker_kind, raw_label, text)` for a non-empty line."""
+    expanded = raw_line.expandtabs(4)
+    stripped = expanded.lstrip(" ")
+    indent = len(expanded) - len(stripped)
+    text = stripped.strip()
+
+    m_h2 = _H2_RE.match(stripped)
+    if m_h2:
+        return indent, "h2", "", m_h2.group(1).strip()
+    m_h3 = _H3_RE.match(stripped)
+    if m_h3:
+        h3_txt = m_h3.group(1).strip()
+        m_pjob = _PARA_HEADING_PREFIX_RE.match(h3_txt)
+        if m_pjob:
+            h3_txt = m_pjob.group(1).strip()
+        elif _BARE_PARA_HEADING_RE.match(h3_txt):
+            h3_txt = ""
+        return indent, "h3", "", h3_txt
+    m_h4 = _H4_RE.match(stripped)
+    if m_h4:
+        h4_txt = m_h4.group(1).strip()
+        m_pt = _PART_HEADING_PREFIX_RE.match(h4_txt)
+        if m_pt:
+            h4_txt = m_pt.group(1).strip()
+        elif _BARE_PART_HEADING_RE.match(h4_txt):
+            h4_txt = ""
+        return indent, "h4", "", h4_txt
+
+    m_sec = _RAW_SECTION_LABEL_RE.match(text)
+    if m_sec and indent <= 2:
+        return indent, "section_label", "", text
+
+    m_para = _RAW_PARA_LABEL_RE.match(text)
+    if m_para:
+        return indent, "para_label", "", (m_para.group(1).strip() or text)
+
+    m_rom_u = _RAW_ROMAN_UPPER_RE.match(text)
+    if m_rom_u and m_rom_u.group(1):
+        roman = m_rom_u.group(1)
+        body = m_rom_u.group(3).strip()
+        # Distinguish "I." as Roman numeral section header at indent 0-2 from indented "I." or pronoun.
+        if body and (len(roman) > 1 or indent <= 2):
+            return indent, "roman_upper", f"{roman}.", f"{roman}. {body}"
+
+    m_dec = _RAW_DECIMAL_SUB_RE.match(text)
+    if m_dec:
+        return indent, "decimal_sub", m_dec.group(1), m_dec.group(2).strip()
+
+    m_alpha_u = _RAW_ALPHA_UPPER_RE.match(text)
+    if m_alpha_u:
+        return indent, "alpha_upper", f"{m_alpha_u.group(1)}.", m_alpha_u.group(2).strip()
+
+    m_num = _RAW_NUMBER_RE.match(text)
+    if m_num:
+        return indent, "number", f"{m_num.group(1)}.", m_num.group(2).strip()
+
+    m_rom_l = _RAW_ROMAN_LOWER_RE.match(text)
+    if m_rom_l and m_rom_l.group(1):
+        return indent, "roman_lower", f"{m_rom_l.group(1)}.", m_rom_l.group(2).strip()
+
+    m_alpha_l = _RAW_ALPHA_LOWER_RE.match(text)
+    if m_alpha_l:
+        return indent, "alpha_lower", f"{m_alpha_l.group(1)}.", m_alpha_l.group(2).strip()
+
+    m_bul = _RAW_BULLET_RE.match(text)
+    if m_bul:
+        b_txt = m_bul.group(1).strip()
+        m_pt = _PART_HEADING_PREFIX_RE.match(b_txt)
+        if m_pt:
+            b_txt = m_pt.group(1).strip()
+        return indent, "bullet", "-", b_txt
+
+    # Short colon-terminated heading at top level (e.g., "Introduction:" or "OBJECTIONS:")
+    if indent == 0 and text.endswith(":") and 3 <= len(text) <= 84 and ". " not in text[:-1]:
+        return indent, "heading_colon", "", text[:-1].strip()
+
+    return indent, "prose", "", text
+
+
+def _collect_leaf_parts(node: dict[str, Any]) -> list[dict[str, str]]:
+    """Flatten a node (and any deeper descendants/prose) into Part dicts."""
+    parts: list[dict[str, str]] = []
+    children = node.get("children") or []
+    prose_blocks = node.get("prose_blocks") or []
+
+    if children:
+        for ch in children:
+            parts.extend(_collect_leaf_parts(ch))
+        if not parts and node.get("text"):
+            parts.append(
+                {
+                    "job": node["job"] or node["text"],
+                    "example_text": node.get("example_text", ""),
+                    "draft_text": node.get("draft_text", ""),
+                }
+            )
+        return parts
+
+    if prose_blocks:
+        if node.get("text"):
+            parts.append(
+                {
+                    "job": node["job"] or node["text"],
+                    "example_text": node.get("example_text", ""),
+                    "draft_text": node.get("draft_text", ""),
+                }
+            )
+        for blk in prose_blocks:
+            parts.extend(_prose_block_to_parts(blk))
+        return parts
+
+    job_text = (node.get("job") or node.get("text") or "").strip()
+    if job_text or node.get("draft_text"):
+        parts.append(
+            {
+                "job": job_text or "Develop this step.",
+                "example_text": node.get("example_text", ""),
+                "draft_text": node.get("draft_text", ""),
+            }
+        )
+    return parts
+
+
+def parse_raw_outline_deterministic(
+    raw_text: str | dict[str, Any],
+    *,
+    fallback_title: str = "Parsed Philosophy Outline",
+) -> dict[str, Any]:
+    """Deterministically parse messy raw outlines (Roman numerals, numbered/indented bullets, prose notes)."""
+    if isinstance(raw_text, dict):
+        return validate_strict_outline_tree(raw_text, fallback_title=fallback_title)
+
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise ValidationError("Raw outline text cannot be empty.")
+
+    stripped_all = raw_text.strip()
+    if stripped_all.startswith("{"):
+        try:
+            parsed_json = json.loads(stripped_all)
+        except json.JSONDecodeError:
+            parsed_json = None
+        if isinstance(parsed_json, dict) and isinstance(parsed_json.get("sections"), list):
+            return _normalize_json_tree(parsed_json)
+
+    # Delegate cleanly to the strict Markdown parser when standard `##` + `###`/`-` structure is present.
+    has_h2 = bool(re.search(r"^\s*##\s+", stripped_all, re.MULTILINE))
+    has_h3_or_bullet = bool(
+        re.search(r"^\s*(?:###\s+|####\s+|[-*+]\s+|\d+[.)]\s+)", stripped_all, re.MULTILINE)
+    )
+    if has_h2 and has_h3_or_bullet:
+        try:
+            md_parsed = _parse_markdown_outline(stripped_all)
+            if md_parsed["title"] == "Imported Philosophy Outline" and fallback_title.strip():
+                md_parsed["title"] = fallback_title.strip()
+            return md_parsed
+        except ValidationError:
+            pass
+
+    title = ""
+    thesis = ""
+    author = ""
+    tokens: list[dict[str, Any]] = []
+    blank_before = False
+    started_body = False
+
+    for raw_line in raw_text.splitlines():
+        if not raw_line.strip():
+            blank_before = True
+            continue
+
+        line = raw_line.rstrip()
+        if not started_body:
+            m_h1 = _H1_RE.match(line)
+            if m_h1 and not title:
+                title = m_h1.group(1).strip()
+                blank_before = False
+                continue
+            m_title = _RAW_TITLE_LINE_RE.match(line)
+            if m_title and not title:
+                title = m_title.group(1).strip()
+                blank_before = False
+                continue
+            m_thesis = _THESIS_LINE_RE.match(line)
+            if m_thesis and not thesis:
+                thesis = m_thesis.group(1).strip()
+                blank_before = False
+                continue
+            m_author = _AUTHOR_LINE_RE.match(line)
+            if m_author and not author:
+                author = m_author.group(1).strip()
+                blank_before = False
+                continue
+
+        # Inline metadata lines attached to the most recent node (Job / Example / Draft)
+        m_job = _JOB_LINE_RE.match(line)
+        if m_job and not _RAW_BULLET_RE.match(line.strip()):
+            tokens.append({"kind": "meta_job", "text": m_job.group(1).strip(), "blank_before": blank_before})
+            blank_before = False
+            continue
+        m_ex = _EXAMPLE_LINE_RE.match(line)
+        if m_ex:
+            tokens.append({"kind": "meta_example", "text": m_ex.group(1).strip(), "blank_before": blank_before})
+            blank_before = False
+            continue
+        m_dr = _DRAFT_LINE_RE.match(line)
+        if m_dr:
+            tokens.append({"kind": "meta_draft", "text": m_dr.group(1).strip(), "blank_before": blank_before})
+            blank_before = False
+            continue
+
+        indent, kind, label, text = _classify_messy_line(line)
+        started_body = True
+        tokens.append(
+            {
+                "indent": indent,
+                "kind": kind,
+                "label": label,
+                "text": text,
+                "blank_before": blank_before,
+            }
+        )
+        blank_before = False
+
+    resolved_title = title or (fallback_title or "").strip() or "Parsed Philosophy Outline"
+
+    # Pure prose notes (no structural markers at all)
+    structural_tokens = [t for t in tokens if t["kind"] not in ("prose", "meta_job", "meta_example", "meta_draft")]
+    if not structural_tokens:
+        prose_blocks: list[str] = []
+        for t in tokens:
+            if t["kind"] == "prose":
+                if not prose_blocks or t["blank_before"]:
+                    prose_blocks.append(t["text"])
+                else:
+                    prose_blocks[-1] = f"{prose_blocks[-1]} {t['text']}"
+        if not prose_blocks:
+            raise ValidationError("Raw outline did not contain parseable text.")
+
+        sections_prose: list[dict[str, Any]] = []
+        cur_sec: dict[str, Any] | None = None
+        for idx, blk in enumerate(prose_blocks):
+            sents = split_academic_sentences(blk)
+            is_heading_candidate = (
+                len(prose_blocks) > 1
+                and len(sents) == 1
+                and len(blk) <= 85
+                and not blk.endswith((".", "?", "!"))
+                and idx + 1 < len(prose_blocks)
+            )
+            if is_heading_candidate:
+                cur_sec = {"title": blk.strip(), "job": "", "paragraphs": []}
+                sections_prose.append(cur_sec)
+                continue
+            if cur_sec is None:
+                cur_sec = {"title": f"1. {resolved_title}", "job": "", "paragraphs": []}
+                sections_prose.append(cur_sec)
+            parts = _prose_block_to_parts(blk)
+            cur_sec["paragraphs"].append(
+                {
+                    "job": _summarize_paragraph_job(parts),
+                    "parts": parts,
+                }
+            )
+        return _normalize_json_tree(
+            {
+                "title": resolved_title,
+                "thesis": thesis,
+                "author": author,
+                "sections": sections_prose,
+            }
+        )
+
+    # Build hierarchical forest from structural tokens + attached prose/metadata
+    explicit_sec_kinds = {"h2", "section_label", "roman_upper", "heading_colon"}
+    explicit_para_kinds = {"h3", "para_label", "decimal_sub", "alpha_upper"}
+    has_explicit_sections = any(t["kind"] in explicit_sec_kinds for t in structural_tokens)
+
+    # Tier rank for non-indent structural hierarchy (lower = higher in tree)
+    def marker_tier(kind: str) -> int:
+        if kind in explicit_sec_kinds:
+            return 0
+        if kind in explicit_para_kinds:
+            return 1
+        if kind in ("h4", "roman_lower", "alpha_lower"):
+            return 2
+        return 3  # bullet / number -> guided by indentation and enclosing explicit tiers
+
+    roots: list[dict[str, Any]] = []
+    # Stack holds tuples of (node, tier, indent)
+    stack: list[tuple[dict[str, Any], int, int]] = []
+    last_node: dict[str, Any] | None = None
+    leading_prose: list[str] = []
+
+    for tok in tokens:
+        kind = tok["kind"]
+        if kind == "meta_job":
+            if last_node is not None and not last_node["job"]:
+                last_node["job"] = tok["text"]
+            continue
+        if kind == "meta_example":
+            if last_node is not None:
+                last_node["example_text"] = tok["text"]
+            continue
+        if kind == "meta_draft":
+            if last_node is not None:
+                last_node["draft_text"] = tok["text"]
+            continue
+        if kind == "prose":
+            if last_node is None:
+                if not leading_prose or tok["blank_before"]:
+                    leading_prose.append(tok["text"])
+                else:
+                    leading_prose[-1] = f"{leading_prose[-1]} {tok['text']}"
+            else:
+                blocks = last_node["prose_blocks"]
+                if not blocks or tok["blank_before"]:
+                    blocks.append(tok["text"])
+                else:
+                    blocks[-1] = f"{blocks[-1]} {tok['text']}"
+            continue
+
+        indent = int(tok["indent"])
+        tier = marker_tier(kind)
+        node = {
+            "kind": kind,
+            "label": tok["label"],
+            "text": tok["text"],
+            "job": "",
+            "example_text": "",
+            "draft_text": "",
+            "blank_before": bool(tok["blank_before"]),
+            "children": [],
+            "prose_blocks": [],
+        }
+
+        if tier == 0:
+            stack.clear()
+            roots.append(node)
+            stack.append((node, 0, indent))
+            last_node = node
+            continue
+
+        if tier == 1:
+            while stack and stack[-1][1] >= 1:
+                stack.pop()
+            if stack:
+                stack[-1][0]["children"].append(node)
+            else:
+                roots.append(node)
+            stack.append((node, 1, indent))
+            last_node = node
+            continue
+
+        if tier == 2:
+            while stack and (stack[-1][1] >= 2 and stack[-1][2] >= indent):
+                stack.pop()
+            if stack:
+                stack[-1][0]["children"].append(node)
+            else:
+                roots.append(node)
+            stack.append((node, 2, indent))
+            last_node = node
+            continue
+
+        # Indentation-driven markers (`bullet`, `number`)
+        while stack:
+            _, top_tier, top_indent = stack[-1]
+            # Never pop an explicit higher section/paragraph header when item is below it,
+            # unless this is an indent-0 numbered header in a document without explicit Roman/H2 sections.
+            if top_tier in (0, 1):
+                if kind == "number" and indent == 0 and not has_explicit_sections and top_tier == 1:
+                    stack.pop()
+                    continue
+                break
+            if top_indent >= indent:
+                stack.pop()
+            else:
+                break
+
+        if stack:
+            stack[-1][0]["children"].append(node)
+        else:
+            roots.append(node)
+        stack.append((node, 3, indent))
+        last_node = node
+
+    # Convert forest into normalized Sections -> Paragraphs -> Parts
+    sections_out: list[dict[str, Any]] = []
+
+    if leading_prose:
+        lead_paras = [
+            {"job": _summarize_paragraph_job(_prose_block_to_parts(blk)), "parts": _prose_block_to_parts(blk)}
+            for blk in leading_prose
+            if blk.strip()
+        ]
+        if lead_paras:
+            sections_out.append({"title": "1. Introduction", "job": "", "paragraphs": lead_paras})
+
+    all_flat_items = (
+        not has_explicit_sections
+        and roots
+        and all(not r["children"] and not r["prose_blocks"] for r in roots)
+    )
+
+    if all_flat_items:
+        # Group flat bullet/number items by blank lines into Paragraphs under a single Section.
+        para_groups: list[list[dict[str, Any]]] = []
+        for r in roots:
+            if not para_groups or r["blank_before"]:
+                para_groups.append([r])
+            else:
+                para_groups[-1].append(r)
+        paras_flat: list[dict[str, Any]] = []
+        for grp in para_groups:
+            parts = [
+                {
+                    "job": (item["job"] or item["text"]).strip(),
+                    "example_text": item["example_text"],
+                    "draft_text": item["draft_text"],
+                }
+                for item in grp
+            ]
+            paras_flat.append({"job": _summarize_paragraph_job(parts), "parts": parts})
+        sections_out.append(
+            {
+                "title": f"{len(sections_out) + 1}. {resolved_title}",
+                "job": "",
+                "paragraphs": paras_flat,
+            }
+        )
+    else:
+        for r_idx, root in enumerate(roots):
+            sec_title = root["text"].strip() or f"{len(sections_out) + 1}. Section {r_idx + 1}"
+            if root["kind"] == "number" and root["label"] and not sec_title.startswith(root["label"]):
+                sec_title = f"{root['label']} {sec_title}"
+            sec_job = root["job"].strip()
+            paras_out: list[dict[str, Any]] = []
+
+            if root["prose_blocks"]:
+                for blk in root["prose_blocks"]:
+                    parts = _prose_block_to_parts(blk)
+                    if parts:
+                        paras_out.append(
+                            {
+                                "job": _summarize_paragraph_job(parts, fallback=sec_job if not paras_out else ""),
+                                "parts": parts,
+                            }
+                        )
+
+            children = root["children"]
+            if children:
+                has_grandchildren = any(
+                    ch["children"] or ch["prose_blocks"] or ch["kind"] in explicit_para_kinds
+                    for ch in children
+                )
+                if has_grandchildren:
+                    for ch in children:
+                        ch_parts: list[dict[str, Any]] = []
+                        for gc in ch["children"]:
+                            ch_parts.extend(_collect_leaf_parts(gc))
+                        for blk in ch["prose_blocks"]:
+                            ch_parts.extend(_prose_block_to_parts(blk))
+                        if not ch_parts:
+                            ch_parts.append(
+                                {
+                                    "job": (ch["job"] or ch["text"]).strip() or "Develop this paragraph.",
+                                    "example_text": ch["example_text"],
+                                    "draft_text": ch["draft_text"],
+                                }
+                            )
+                        para_job = (ch["job"] or ch["text"]).strip()
+                        paras_out.append({"job": para_job, "parts": ch_parts})
+                else:
+                    # Depth-2 subtree: group children by blank lines into Paragraphs.
+                    ch_groups: list[list[dict[str, Any]]] = []
+                    for ch in children:
+                        if not ch_groups or ch["blank_before"]:
+                            ch_groups.append([ch])
+                        else:
+                            ch_groups[-1].append(ch)
+                    for g_idx, grp in enumerate(ch_groups):
+                        grp_parts = [
+                            {
+                                "job": (item["job"] or item["text"]).strip(),
+                                "example_text": item["example_text"],
+                                "draft_text": item["draft_text"],
+                            }
+                            for item in grp
+                        ]
+                        fallback_pjob = sec_job if (g_idx == 0 and sec_job) else ""
+                        paras_out.append(
+                            {
+                                "job": _summarize_paragraph_job(grp_parts, fallback=fallback_pjob),
+                                "parts": grp_parts,
+                            }
+                        )
+
+            if not paras_out:
+                paras_out.append(
+                    {
+                        "job": sec_job or sec_title,
+                        "parts": [
+                            {
+                                "job": sec_job or sec_title,
+                                "example_text": root["example_text"],
+                                "draft_text": root["draft_text"],
+                            }
+                        ],
+                    }
+                )
+
+            sections_out.append(
+                {
+                    "title": sec_title,
+                    "job": sec_job,
+                    "paragraphs": paras_out,
+                }
+            )
+
+    return _normalize_json_tree(
+        {
+            "title": resolved_title,
+            "thesis": thesis,
+            "author": author,
+            "sections": sections_out,
         }
     )
 

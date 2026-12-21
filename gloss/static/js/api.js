@@ -70,10 +70,16 @@ export const api = {
   runSchedulerNow: (force = false) =>
     requestJson("POST", "/api/scheduler/run-now", { body: { force } }),
 
+  listTemplates: () => requestJson("GET", "/api/templates"),
   listPapers: () => requestJson("GET", "/api/papers"),
   createPaper: (payload) => requestJson("POST", "/api/papers", { body: payload }),
-  createSamplePaper: () => requestJson("POST", "/api/papers/sample"),
+  createSamplePaper: (template = null) =>
+    requestJson("POST", "/api/papers/sample", {
+      body: template ? { template } : {},
+    }),
   importOutline: (payload) => requestJson("POST", "/api/papers/import", { body: payload }),
+  parseOutline: (paperId, payload) =>
+    requestJson("POST", `/api/papers/${paperId}/parse-outline`, { body: payload }),
   getPaper: (paperId) => requestJson("GET", `/api/papers/${paperId}`),
   updatePaper: (paperId, patch) => requestJson("PATCH", `/api/papers/${paperId}`, { body: patch }),
   deletePaper: (paperId) => requestJson("DELETE", `/api/papers/${paperId}`),
@@ -100,6 +106,12 @@ export const api = {
     requestJson("PATCH", `/api/parts/${partId}`, { body: patch }),
   movePart: (partId, direction) =>
     requestJson("POST", `/api/parts/${partId}/move`, { body: { direction } }),
+  splitPart: (partId, payload = {}) =>
+    requestJson("POST", `/api/parts/${partId}/split`, { body: payload }),
+  mergePart: (partId, payload) =>
+    requestJson("POST", `/api/parts/${partId}/merge`, { body: payload }),
+  insertBridgePart: (partId, payload = {}) =>
+    requestJson("POST", `/api/parts/${partId}/insert-bridge`, { body: payload }),
   deletePart: (partId) => requestJson("DELETE", `/api/parts/${partId}`),
 
   coachPart: (partId, { draft_text, seq }, signal) =>
@@ -293,8 +305,19 @@ export const api = {
     requestJson("POST", `/api/readings/${readingId}/refresh`),
   deleteReading: (readingId) => requestJson("DELETE", `/api/readings/${readingId}`),
 
-  downloadExportUrl: (paperId, format, includePlaceholders = false) =>
-    `/api/papers/${paperId}/export?format=${encodeURIComponent(format)}&include_placeholders=${
-      includePlaceholders ? "1" : "0"
-    }`,
+  downloadExportUrl: (paperId, format, options = false) => {
+    const opts =
+      typeof options === "object" && options !== null
+        ? options
+        : { includePlaceholders: Boolean(options) };
+    const mode = opts.mode || "clean";
+    const placeholders = opts.includePlaceholders ? "1" : "0";
+    const footnotes = opts.includeFootnotes ? "1" : "0";
+    return (
+      `/api/papers/${paperId}/export?format=${encodeURIComponent(format)}` +
+      `&mode=${encodeURIComponent(mode)}` +
+      `&include_placeholders=${placeholders}` +
+      `&include_footnotes=${footnotes}`
+    );
+  },
 };
