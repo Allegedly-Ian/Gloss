@@ -54,6 +54,7 @@ let callbacks = {
   onOpenLibrarySuggestions: () => {},
   onOpenLibraryVerifyQuote: () => {},
   onOpenSettings: () => {},
+  onOpenApiKeyPrompt: () => {},
   onOpenParseOutline: () => {},
   onOpenDiagnostics: () => {},
   onFocusModeChanged: () => {},
@@ -765,9 +766,9 @@ function renderCoachStripInner(part) {
       return `
         <div class="coach-header">
           <span class="coach-title">What Else to Write</span>
-          <button class="btn btn-ghost" type="button" data-action="open-settings">Configure Fast Coach Key</button>
+          <button class="btn btn-ghost" type="button" data-action="open-api-key-prompt" data-slot="fast">Set Fast Coach Key</button>
         </div>
-        <div class="coach-note">Add an API key for your Fast Real-Time Coach slot in Settings to get live sentence-by-sentence job guidance.</div>
+        <div class="coach-note">Add an API key for your Fast Real-Time Coach slot to get live sentence-by-sentence job guidance.</div>
       `;
     }
     return `
@@ -2597,7 +2598,7 @@ export function insertQuoteIntoActivePart(
   return true;
 }
 
-export async function triggerPartCoach(partId, draftText) {
+export async function triggerPartCoach(partId, draftText, { explicit = false } = {}) {
   // Cancel any pending debounce timer for this Part.
   if (state.partCoachTimers.has(partId)) {
     window.clearTimeout(state.partCoachTimers.get(partId));
@@ -2718,6 +2719,13 @@ export async function triggerPartCoach(partId, draftText) {
     if ((state.partCoachSeq.get(partId) || 0) !== seq) return;
     if (err.code === "missing_api_key") {
       state.partCoachHint.set(partId, "missing_api_key");
+      if (explicit) {
+        callbacks.onOpenApiKeyPrompt({
+          reason: "missing_api_key",
+          slot: "fast",
+          message: err.message || "",
+        });
+      }
     } else {
       showToast(`Coach error: ${err.message}`, "error");
     }
@@ -2830,7 +2838,16 @@ async function runParagraphRollupEvaluation(paragraphId, triggerBtn = null) {
   } catch (err) {
     if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
     const targetPara = findParaIn(state.currentPaper) || initialPara;
-    showToast(`Paragraph rollup failed: ${err.message}`, "error");
+    if (err.code === "missing_api_key") {
+      showToast("Configure an API key for AI paragraph rollup synthesis.", "error");
+      callbacks.onOpenApiKeyPrompt({
+        reason: "missing_api_key",
+        slot: "fast",
+        message: err.message || "",
+      });
+    } else {
+      showToast(`Paragraph rollup failed: ${err.message}`, "error");
+    }
     const rollupEl = document.querySelector(`[data-paragraph-rollup="${paragraphId}"]`);
     if (rollupEl) rollupEl.innerHTML = renderParagraphRollupInner(targetPara);
     const focusRollupEl = document.querySelector(`[data-focus-rollup="${paragraphId}"]`);
@@ -3144,6 +3161,14 @@ export function attachEditorEvents() {
     try {
       if (action === "open-settings") {
         callbacks.onOpenSettings();
+        return;
+      }
+
+      if (action === "open-api-key-prompt") {
+        callbacks.onOpenApiKeyPrompt({
+          reason: "missing_api_key",
+          slot: btn.dataset.slot || null,
+        });
         return;
       }
 
@@ -3577,7 +3602,7 @@ export function attachEditorEvents() {
         const partId = Number(btn.dataset.partId);
         await flushPendingAutosaves();
         const found = findPartInPaper(state.currentPaper, partId);
-        if (found) await triggerPartCoach(partId, found.part.draft_text || "");
+        if (found) await triggerPartCoach(partId, found.part.draft_text || "", { explicit: true });
         return;
       }
 
@@ -3890,7 +3915,22 @@ export function attachEditorEvents() {
         return;
       }
     } catch (err) {
-      showToast(err.message, "error");
+      if (err.code === "missing_api_key") {
+        const slot =
+          action === "check-part-accuracy"
+            ? "frontier"
+            : action.includes("example")
+            ? state.settings?.example_slot || "fast"
+            : null;
+        showToast(err.message || "Configure an API key to use this AI feature.", "error");
+        callbacks.onOpenApiKeyPrompt({
+          reason: "missing_api_key",
+          slot,
+          message: err.message || "",
+        });
+      } else {
+        showToast(err.message, "error");
+      }
     }
   });
 }

@@ -6,6 +6,10 @@
 
 import { api } from "./api.js";
 import { escapeHtml, flushPendingAutosaves, showToast, state } from "./state.js";
+import {
+  buildApiKeySetupPatch,
+  resolveApiKeyPromptContext,
+} from "./workbench_helpers.js";
 
 let modalCallbacks = {
   onPaperCreated: async () => {},
@@ -89,6 +93,251 @@ function renderProviderOptions(selected) {
     .join("");
 }
 
+function getProviderLabel(provider) {
+  const labels = {
+    gemini: "Google Gemini",
+    anthropic: "Anthropic Claude",
+    openai: "OpenAI / Compatible",
+  };
+  return Object.hasOwn(labels, provider) ? labels[provider] : String(provider || "");
+}
+
+export async function openApiKeyPromptModal({
+  reason = "startup",
+  slot = null,
+  message = "",
+} = {}) {
+  const openToken = ++modalGeneration;
+  let settings;
+  try {
+    settings = await api.getSettings();
+  } catch (err) {
+    showToast(`Could not load settings: ${err.message}`, "error");
+    return;
+  }
+  if (openToken !== modalGeneration) return;
+  state.settings = settings;
+
+  const ctx = resolveApiKeyPromptContext(settings, { slot });
+  const providers = settings.providers || {};
+
+  const renderSlotStatusPill = (label, configured, slotObj) => {
+    const provLabel = getProviderLabel(slotObj?.provider || "gemini");
+    const modelName = slotObj?.model || "";
+    const stateText = configured ? "Configured" : "Key needed";
+    const cls = configured ? "is-configured" : "is-missing";
+    return `
+      <div class="key-slot-pill ${cls}">
+        <span class="key-slot-name">${escapeHtml(label)}</span>
+        <span class="key-slot-meta">${escapeHtml(provLabel)} &middot; ${escapeHtml(modelName)}</span>
+        <span class="key-slot-state">${escapeHtml(stateText)}</span>
+      </div>
+    `;
+  };
+
+  const describeProviderAssignment = (chosenProv) => {
+    const info = providers[chosenProv] || { has_key: false, masked_key: "", ephemeral: false };
+    const patchPreview = buildApiKeySetupPatch(settings, {
+      provider: chosenProv,
+      apiKey: "placeholder",
+      persist: ctx.defaultPersist,
+      slot,
+    });
+    const parts = [];
+    const frontierTargetProv = patchPreview.frontier?.provider || settings.frontier?.provider;
+    const fastTargetProv = patchPreview.fast?.provider || settings.fast?.provider;
+    if (frontierTargetProv === chosenProv && !ctx.frontierConfigured) {
+      parts.push(
+        `Frontier Accuracy (${patchPreview.frontier?.model || settings.frontier?.model || ""})`
+      );
+    }
+    if (fastTargetProv === chosenProv && !ctx.fastConfigured) {
+      parts.push(`Fast Coach (${patchPreview.fast?.model || settings.fast?.model || ""})`);
+    }
+    const existingStatus = info.has_key
+      ? info.ephemeral
+        ? `Currently loaded for this session (${info.masked_key}).`
+        : `Currently saved locally (${info.masked_key}).`
+      : "No API key set for this provider yet.";
+    const targetNote =
+      parts.length > 0
+        ? `Will configure ${parts.join(" and ")}.`
+        : `Updates the ${getProviderLabel(chosenProv)} API key.`;
+    return `${targetNote} ${existingStatus}`;
+  };
+
+  let leadMessage =
+    "Enter an API key to enable real-time coaching, example generation, and frontier accuracy checks. You can also skip and use the outline editor offline.";
+  if (message) {
+    leadMessage = message;
+  } else if (reason === "missing_api_key") {
+    leadMessage =
+      slot === "frontier"
+        ? "Frontier Accuracy grading requires an API key for the active frontier model slot."
+        : slot === "fast"
+        ? "Real-time coaching requires an API key for the active fast model slot."
+        : "This AI action requires an API key for the active model slot.";
+  }
+
+  const localChecked = ctx.defaultPersist ? "checked" : "";
+  const sessionChecked = ctx.defaultPersist ? "" : "checked";
+  const localDisabled = ctx.ephemeralOnly ? "disabled" : "";
+
+  showModalHtml(`
+    <div class="modal-header">
+      <h2 class="modal-title">API Key Setup</h2>
+      <button class="icon-btn" type="button" data-modal-close aria-label="Close API Key Setup">&times;</button>
+    </div>
+
+    <p class="modal-lead">${escapeHtml(leadMessage)}</p>
+
+    <div class="key-prompt-slot-grid" aria-label="Active model slot status">
+      ${renderSlotStatusPill("Frontier Accuracy", ctx.frontierConfigured, settings.frontier)}
+      ${renderSlotStatusPill("Fast Real-Time Coach", ctx.fastConfigured, settings.fast)}
+    </div>
+
+    <form id="api-key-prompt-form">
+      <div class="form-section" style="margin-bottom: 12px;">
+        <div class="form-field">
+          <label for="key-prompt-provider">Provider</label>
+          <select id="key-prompt-provider" class="form-select">
+            ${renderProviderOptions(ctx.defaultProvider)}
+          </select>
+          <div id="key-prompt-slot-note" class="key-prompt-slot-note">${escapeHtml(
+            describeProviderAssignment(ctx.defaultProvider)
+          )}</div>
+        </div>
+
+        <div class="form-field" style="margin-bottom: 12px;">
+          <label for="key-prompt-input">API Key</label>
+          <input
+            type="password"
+            id="key-prompt-input"
+            class="form-input"
+            autocomplete="off"
+            placeholder="Paste your provider API key..."
+            required
+          />
+        </div>
+
+        <fieldset class="key-persist-fieldset">
+          <legend class="key-persist-legend">Storage Mode</legend>
+          <label class="key-persist-option ${ctx.ephemeralOnly ? "is-disabled" : ""}" for="key-persist-local">
+            <input
+              type="radio"
+              id="key-persist-local"
+              name="key-persist-mode"
+              value="local"
+              ${localChecked}
+              ${localDisabled}
+            />
+            <span>
+              <strong>Remember locally on this machine (0600)</strong>
+              <span class="key-persist-desc">Saved to <code>secrets.json</code> with owner-only <code>0600</code> permissions.</span>
+            </span>
+          </label>
+          <label class="key-persist-option" for="key-persist-session">
+            <input
+              type="radio"
+              id="key-persist-session"
+              name="key-persist-mode"
+              value="session"
+              ${sessionChecked}
+            />
+            <span>
+              <strong>Session only (in memory)</strong>
+              <span class="key-persist-desc">Kept in memory until Gloss exits; never written to disk.${
+                ctx.ephemeralOnly ? " Active via --ephemeral-keys." : ""
+              }</span>
+            </span>
+          </label>
+        </fieldset>
+      </div>
+
+      <div class="modal-footer key-prompt-footer">
+        <button id="key-prompt-skip-btn" class="btn btn-light" type="button">
+          Skip for now (outline only)
+        </button>
+        <div class="key-prompt-footer-right">
+          <button id="key-prompt-full-settings-btn" class="btn btn-ghost" type="button">
+            Full Settings&hellip;
+          </button>
+          <button id="key-prompt-save-btn" class="btn btn-primary" type="submit">
+            Save API Key
+          </button>
+        </div>
+      </div>
+    </form>
+  `);
+
+  const modalGenAtOpen = modalGeneration;
+  const provSel = document.getElementById("key-prompt-provider");
+  const keyInput = document.getElementById("key-prompt-input");
+  const slotNote = document.getElementById("key-prompt-slot-note");
+  const form = document.getElementById("api-key-prompt-form");
+
+  // Focus the masked password input directly so users can paste immediately.
+  if (keyInput && typeof keyInput.focus === "function") {
+    keyInput.focus();
+  }
+
+  provSel?.addEventListener("change", () => {
+    if (slotNote) {
+      slotNote.textContent = describeProviderAssignment(provSel.value);
+    }
+  });
+
+  document.getElementById("key-prompt-skip-btn")?.addEventListener("click", () => {
+    state.apiKeyPromptDismissed = true;
+    closeModal();
+    showToast(
+      "Continuing in outline-only mode. Click 'Set API Key' in the top bar anytime.",
+      "info"
+    );
+  });
+
+  document.getElementById("key-prompt-full-settings-btn")?.addEventListener("click", () => {
+    openSettingsModal();
+  });
+
+  form?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const chosenProvider = provSel ? provSel.value : ctx.defaultProvider;
+    const rawKey = keyInput ? keyInput.value.trim() : "";
+    if (!rawKey) {
+      showToast("Paste an API key or choose 'Skip for now (outline only)'.", "info");
+      if (keyInput && typeof keyInput.focus === "function") keyInput.focus();
+      return;
+    }
+    const modeInput = form.querySelector('input[name="key-persist-mode"]:checked');
+    const persist = !ctx.ephemeralOnly && (!modeInput || modeInput.value === "local");
+    const submitBtn = document.getElementById("key-prompt-save-btn");
+    if (submitBtn) submitBtn.disabled = true;
+
+    try {
+      const patch = buildApiKeySetupPatch(settings, {
+        provider: chosenProvider,
+        apiKey: rawKey,
+        persist,
+        slot,
+      });
+      const updated = await api.updateSettings(patch);
+      state.settings = updated;
+      await modalCallbacks.onSettingsUpdated();
+      if (modalGenAtOpen === modalGeneration) closeModal();
+      const label = getProviderLabel(chosenProvider);
+      if (persist) {
+        showToast(`Saved ${label} API key locally (0600).`, "success");
+      } else {
+        showToast(`Set ${label} API key for this session only (in memory).`, "success");
+      }
+    } catch (err) {
+      showToast(err.message, "error");
+      if (submitBtn && document.contains(submitBtn)) submitBtn.disabled = false;
+    }
+  });
+}
+
 export async function openSettingsModal() {
   const openToken = ++modalGeneration;
   let settings;
@@ -103,9 +352,11 @@ export async function openSettingsModal() {
   const providers = settings.providers || {};
 
   const renderKeyField = (prov, label) => {
-    const info = providers[prov] || { has_key: false, masked_key: "" };
+    const info = providers[prov] || { has_key: false, masked_key: "", ephemeral: false };
     const statusLabel = info.has_key
-      ? `Stored (${escapeHtml(info.masked_key)})`
+      ? info.ephemeral
+        ? `Session only (${escapeHtml(info.masked_key)})`
+        : `Stored (${escapeHtml(info.masked_key)})`
       : "Not configured";
     return `
       <div class="form-field">
@@ -117,7 +368,7 @@ export async function openSettingsModal() {
             class="form-input"
             style="flex: 1;"
             autocomplete="off"
-            placeholder="${info.has_key ? "Leave blank to keep stored key" : "Paste API key..."}"
+            placeholder="${info.has_key ? "Leave blank to keep current key" : "Paste API key..."}"
           />
           ${
             info.has_key
@@ -192,10 +443,25 @@ export async function openSettingsModal() {
       </div>
 
       <div class="form-section">
-        <h3 class="form-section-title">3. Provider API Keys (Stored Locally with 0600 Permissions)</h3>
+        <h3 class="form-section-title">3. Provider API Keys (Stored Locally with 0600 Permissions or Session Only)</h3>
         ${renderKeyField("gemini", "Google Gemini")}
         ${renderKeyField("anthropic", "Anthropic")}
         ${renderKeyField("openai", "OpenAI / Compatible")}
+        <div class="form-field" style="margin-bottom: 0;">
+          <label class="checkbox-inline">
+            <input
+              type="checkbox"
+              id="set-keys-persist"
+              ${settings.ephemeral_only ? "" : "checked"}
+              ${settings.ephemeral_only ? "disabled" : ""}
+            />
+            <span>${
+              settings.ephemeral_only
+                ? "Session only (in memory) — locked by --ephemeral-keys"
+                : "Remember newly entered API keys locally on this machine (0600)"
+            }</span>
+          </label>
+        </div>
       </div>
 
       <div class="form-section">
@@ -301,6 +567,9 @@ export async function openSettingsModal() {
       },
       example_slot: document.getElementById("set-example-slot").value,
       api_keys,
+      persist: settings.ephemeral_only
+        ? false
+        : Boolean(document.getElementById("set-keys-persist")?.checked ?? true),
       library_url: document.getElementById("set-lib-url").value.trim(),
       scheduler_enabled: document.getElementById("set-sched-enabled").checked,
       scheduler_interval_seconds: Number(document.getElementById("set-sched-interval").value || 3600),

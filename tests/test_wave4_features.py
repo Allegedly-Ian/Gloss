@@ -152,7 +152,7 @@ def _configure_mock_llm_and_library(
     mock_llm: MockLLMServer,
     mock_lib: MockLibraryServer | None = None,
     *,
-    openai_key: str = "sk-wave4-openai-secret-9876",
+    openai_key: str = "mock-oai-cred-wave4-9876",
 ) -> None:
     payload: dict[str, Any] = {
         "frontier": {
@@ -1649,9 +1649,9 @@ class AccuracySweepPreviewTests(unittest.TestCase):
     def test_accuracy_preview_sensitivity_to_draft_job_reading_move_clear_and_zero_secret_leakage(
         self,
     ) -> None:
-        openai_secret = "sk-openai-super-secret-dont-leak-1111"
-        gemini_secret = "AIza-gemini-super-secret-dont-leak-2222"
-        anthropic_secret = "sk-ant-super-secret-dont-leak-3333"
+        openai_secret = "mock-oai-cred-dont-leak-1111"
+        gemini_secret = "mock-gem-cred-dont-leak-2222"
+        anthropic_secret = "mock-ant-cred-dont-leak-3333"
         bearer_secret = "direct-override-token-xyz"
 
         with MockLibraryServer() as mock_lib, MockLLMServer() as mock_llm, RunningGlossServer(

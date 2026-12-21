@@ -10,6 +10,7 @@ export const state = {
   settings: null,
   schedulerStatus: null,
   pendingSweepReload: false,
+  apiKeyPromptDismissed: false,
 
   viewMode: "outline", // "outline" | "split" | "manuscript"
   companionMode: "manuscript", // "manuscript" | "reading"

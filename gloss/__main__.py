@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import signal
 import sys
 import threading
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
+from .config import ConfigStore
 from .server import AppContext, GlossHTTPServer, _is_loopback_host
 
 
@@ -50,9 +52,144 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--quiet",
         action="store_true",
-        help="Suppress per-request HTTP access logs.",
+        help="Suppress startup prompts, startup banner, and per-request HTTP access logs.",
+    )
+    parser.add_argument(
+        "--no-prompt",
+        action="store_true",
+        help="Skip interactive startup prompt for missing LLM API keys.",
+    )
+    parser.add_argument(
+        "--ephemeral-keys",
+        action="store_true",
+        help="Keep entered API keys in memory for this session only (never write API keys to secrets.json).",
     )
     return parser
+
+
+def _is_interactive_tty(in_stream: Any = None, out_stream: Any = None) -> bool:
+    try:
+        if in_stream is None and out_stream is None:
+            return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
+        stdin = sys.stdin if in_stream is None else in_stream
+        stdout = sys.stdout if out_stream is None else out_stream
+        return bool(
+            stdin is not None
+            and stdout is not None
+            and callable(getattr(stdin, "isatty", None))
+            and callable(getattr(stdout, "isatty", None))
+            and stdin.isatty()
+            and stdout.isatty()
+        )
+    except Exception:
+        return False
+
+
+def prompt_for_missing_api_keys(
+    config: ConfigStore,
+    *,
+    no_prompt: bool = False,
+    quiet: bool = False,
+    ephemeral_keys: bool = False,
+    in_stream: Any = None,
+    out_stream: Any = None,
+    getpass_fn: Callable[[str], str] | None = None,
+    input_fn: Callable[[str], str] | None = None,
+) -> dict[str, bool]:
+    """Prompt interactively via `getpass.getpass` for missing active provider API keys on TTY startup.
+
+    Returns `{provider: persisted}` for any provider configured during the prompt.
+    Never blocks non-TTY sessions or runs with `--no-prompt` / `--quiet`.
+    """
+    if no_prompt or quiet:
+        return {}
+    if not _is_interactive_tty(in_stream=in_stream, out_stream=out_stream):
+        return {}
+
+    missing = config.get_missing_active_providers()
+    if not missing:
+        return {}
+
+    out = sys.stdout if out_stream is None else out_stream
+    prompt_secret = getpass.getpass if getpass_fn is None else getpass_fn
+    prompt_line = input if input_fn is None else input_fn
+    force_ephemeral = bool(ephemeral_keys or config.ephemeral_only)
+
+    print(
+        "\nAPI key setup — active model slot(s) need an API key "
+        "(press Enter to skip and use outline-only mode or configure later in the browser).",
+        file=out,
+        flush=True,
+    )
+    if force_ephemeral:
+        print(
+            "Session-only mode (--ephemeral-keys): entered keys stay in memory only and are never written to disk.",
+            file=out,
+            flush=True,
+        )
+
+    configured: dict[str, bool] = {}
+    for item in missing:
+        provider = item["provider"]
+        label = item["label"]
+        slots = item["slots"]
+        slot_names = " & ".join(
+            "Frontier Accuracy" if s == "frontier" else "Fast Coach" for s in slots
+        )
+        try:
+            raw_key = prompt_secret(
+                f"Enter {label} API key for {slot_names} (input hidden, Enter to skip): "
+            )
+        except EOFError:
+            print(f"Skipped {label} API key setup.", file=out, flush=True)
+            break
+
+        cleaned_key = (raw_key or "").strip()
+        if not cleaned_key:
+            print(
+                f"Skipped {label} — continuing without it (click 'Set API Key' in the browser anytime).",
+                file=out,
+                flush=True,
+            )
+            continue
+
+        if force_ephemeral:
+            persist = False
+        else:
+            try:
+                choice = prompt_line(
+                    "Remember this key locally in secrets.json (0600)? [Y/n] (n = session only in memory): "
+                )
+            except EOFError:
+                choice = "n"
+            persist = (choice or "").strip().lower() not in ("n", "no")
+
+        try:
+            updated = config.update_settings({"api_keys": {provider: cleaned_key}}, persist=persist)
+        except ValueError as exc:
+            print(
+                f"Could not accept {label} API key: {config.redact_all_secrets(str(exc))}",
+                file=out,
+                flush=True,
+            )
+            continue
+
+        masked = updated["providers"][provider]["masked_key"]
+        configured[provider] = persist
+        if persist:
+            print(
+                f"Saved {label} API key locally ({masked}, 0600 secrets.json).",
+                file=out,
+                flush=True,
+            )
+        else:
+            print(
+                f"Loaded {label} API key for this session only ({masked}, in memory).",
+                file=out,
+                flush=True,
+            )
+
+    return configured
 
 
 def _format_bind_url(host: str, port: int) -> str:
@@ -73,6 +210,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         db_path=args.db,
         enable_scheduler=False,
         seed_if_empty=not args.no_seed,
+        ephemeral_only=args.ephemeral_keys,
     )
     httpd: GlossHTTPServer | None = None
     in_shutdown = False
@@ -93,15 +231,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         httpd = GlossHTTPServer((args.host, args.port), app, quiet=args.quiet)
         bound_host, bound_port = httpd.server_address[:2]
 
-        if not args.no_scheduler:
-            app.scheduler.start()
-
         if is_main_thread:
             prev_sigint = signal.getsignal(signal.SIGINT)
             prev_sigterm = signal.getsignal(signal.SIGTERM)
             signal.signal(signal.SIGINT, _handle_signal)
             signal.signal(signal.SIGTERM, _handle_signal)
             signals_installed = True
+
+        prompt_for_missing_api_keys(
+            app.config,
+            no_prompt=args.no_prompt,
+            quiet=args.quiet,
+            ephemeral_keys=args.ephemeral_keys,
+        )
+
+        if not args.no_scheduler:
+            app.scheduler.start()
 
         if not _is_loopback_host(bound_host):
             print(

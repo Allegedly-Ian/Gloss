@@ -3697,3 +3697,143 @@ summary:focus-visible,
     align-items: stretch;
   }
 }
+
+/* API Key Status Button & API Key Setup Modal */
+.topbar .btn-key-warning {
+  background: #463210;
+  color: #fce7b2;
+  border-color: #b78529;
+}
+
+.topbar .btn-key-warning:hover:not(:disabled) {
+  background: #5b4114;
+  border-color: #d6a442;
+}
+
+.api-key-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f5b942;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.key-prompt-slot-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.key-slot-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-light);
+  background: var(--bg-subtle);
+}
+
+.key-slot-pill.is-missing {
+  border-color: var(--grade-yellow-border);
+  background: var(--grade-yellow-bg);
+}
+
+.key-slot-pill.is-configured {
+  border-color: var(--grade-green-border);
+  background: var(--grade-green-bg);
+}
+
+.key-slot-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.key-slot-meta {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.key-slot-state {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.key-slot-pill.is-missing .key-slot-state {
+  color: var(--grade-yellow);
+}
+
+.key-slot-pill.is-configured .key-slot-state {
+  color: var(--grade-green);
+}
+
+.key-prompt-slot-note {
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.key-persist-fieldset {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.key-persist-legend {
+  padding: 0 4px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--ink-secondary);
+}
+
+.key-persist-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--ink-primary);
+}
+
+.key-persist-option input[type="radio"] {
+  margin-top: 3px;
+}
+
+.key-persist-option.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.key-persist-desc {
+  display: block;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  margin-top: 1px;
+}
+
+.key-prompt-footer {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.key-prompt-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 600px) {
+  .key-prompt-slot-grid {
+    grid-template-columns: 1fr;
+  }
+}

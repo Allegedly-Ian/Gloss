@@ -67,7 +67,7 @@ class HTTPAndUIContractTests(unittest.TestCase):
 
     def test_settings_secret_masking_and_non_destructive_updates(self) -> None:
         with RunningGlossServer(enable_scheduler=False, seed_if_empty=False) as srv:
-            raw_gem_key = "AIzaSySecretGeminiKey9876"
+            raw_gem_key = "mock-gem-cred-9876"
             raw_pw = "ultra-secret-lib-pw"
             raw_bearer = "bearer-secret-tok-4321"
 
@@ -77,7 +77,7 @@ class HTTPAndUIContractTests(unittest.TestCase):
                 {
                     "frontier": {"provider": "gemini", "model": "gemini-2.5-pro"},
                     "fast": {"provider": "anthropic", "model": "claude-3-5-haiku-latest"},
-                    "api_keys": {"gemini": raw_gem_key, "anthropic": "sk-ant-5555"},
+                    "api_keys": {"gemini": raw_gem_key, "anthropic": "mock-ant-cred-5555"},
                     "library_url": "https://lib.example.org/mcp/",
                     "library_password": raw_pw,
                     "library_bearer_token": raw_bearer,
@@ -168,7 +168,7 @@ class HTTPAndUIContractTests(unittest.TestCase):
                 {
                     "frontier": {"provider": "openai", "model": "gpt-4.1", "base_url": llm_srv.base_url},
                     "fast": {"provider": "openai", "model": "gpt-4.1-mini", "base_url": llm_srv.base_url},
-                    "api_keys": {"openai": "sk-http-test-key"},
+                    "api_keys": {"openai": "mock-oai-cred-http-test"},
                     "library_url": lib_srv.base_url,
                     "library_password": "http-lib-pw",
                     "scheduler_enabled": True,
@@ -337,8 +337,8 @@ class HTTPAndUIContractTests(unittest.TestCase):
                     },
                     "example_slot": "frontier",
                     "api_keys": {
-                        "anthropic": "sk-ant-route-test",
-                        "openai": "sk-oai-route-test",
+                        "anthropic": "mock-ant-cred-route-test",
+                        "openai": "mock-oai-cred-route-test",
                     },
                     "library_url": lib_srv.base_url,
                     "library_password": "proxy-pw",
@@ -1049,7 +1049,7 @@ class HTTPAndUIContractTests(unittest.TestCase):
                 "/api/settings",
                 {
                     "fast": {"provider": "openai", "model": "gpt-4.1-mini", "base_url": llm_srv.base_url},
-                    "api_keys": {"openai": "sk-bridge-parse-test"},
+                    "api_keys": {"openai": "mock-oai-cred-bridge-parse"},
                 },
             )
             br_ai_st, br_ai = srv.request_json(
@@ -1386,7 +1386,7 @@ class HTTPAndUIContractTests(unittest.TestCase):
             self.assertTrue(sr2["suggestions"])
 
     def test_strict_boolean_validation_and_http_degraded_redaction_and_merge_evals(self) -> None:
-        secret_oai = "sk-http-degraded-oai-9001"
+        secret_oai = "mock-oai-cred-http-degraded-9001"
         secret_pw = "pw-http-degraded-lib-9002"
 
         def failing_llm(provider: str, model: str, headers: dict[str, Any], body: dict[str, Any]) -> Any:
@@ -1864,7 +1864,7 @@ class HTTPAndUIContractTests(unittest.TestCase):
     def test_adversarial_http_strict_booleans_oauth_degraded_redaction_outline_and_footnotes(
         self,
     ) -> None:
-        oai_secret = "sk-adv-http-oai-8101"
+        oai_secret = "mock-oai-cred-adv-http-8101"
         lib_pw = "pw-adv-http-lib-8102"
 
         with (

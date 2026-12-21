@@ -219,7 +219,7 @@ class PartRevisionSnapshotsTests(unittest.TestCase):
                         "model": "gpt-4.1",
                         "base_url": mock_llm.base_url,
                     },
-                    "api_keys": {"openai": "sk-wave3-revs-12345"},
+                    "api_keys": {"openai": "mock-oai-cred-wave3-revs-12345"},
                 },
             )
             self.assertEqual(st, 200)
@@ -360,7 +360,7 @@ class CoherentBatchExampleGenerationTests(unittest.TestCase):
                         "base_url": mock_llm.base_url,
                     },
                     "example_slot": "fast",
-                    "api_keys": {"openai": "sk-wave3-ex-12345"},
+                    "api_keys": {"openai": "mock-oai-cred-wave3-ex-12345"},
                 },
             )
             self.assertEqual(st, 200)
@@ -448,7 +448,7 @@ class PaperArgumentChainDiagnosticsTests(unittest.TestCase):
                         "model": "gpt-4.1-mini",
                         "base_url": mock_llm.base_url,
                     },
-                    "api_keys": {"openai": "sk-wave3-diag-12345"},
+                    "api_keys": {"openai": "mock-oai-cred-wave3-diag-12345"},
                     "library_url": mock_lib.base_url,
                     "library_password": mock_lib.password,
                 },
