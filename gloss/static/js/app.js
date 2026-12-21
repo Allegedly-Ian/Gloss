@@ -6,7 +6,9 @@ import { api } from "./api.js";
 import {
   attachEditorEvents,
   configureEditorCallbacks,
+  focusPartById,
   loadPartEvaluationHistory,
+  loadPartRevisions,
   renderOutlineEditor,
   resolveActivePartId,
   setFocusMode,
@@ -24,11 +26,13 @@ import {
   openLibrarySuggestionsForPart,
   openLibraryVerifyQuote,
   renderLibraryDrawer,
+  resetLibraryPaperState,
 } from "./library.js";
 import { renderManuscriptPreview, triggerDownloadExport } from "./manuscript.js";
 import {
   attachModalEvents,
   configureModalCallbacks,
+  openDiagnosticsModal,
   openImportOutlineModal,
   openNewPaperModal,
   openParseOutlineModal,
@@ -44,6 +48,9 @@ import {
   showToast,
   state,
 } from "./state.js";
+
+let loadPaperToken = 0;
+let pollInFlight = false;
 
 async function refreshPaperSelect(selectFirstIfMissing = false) {
   const res = await api.listPapers();
@@ -69,8 +76,10 @@ async function refreshPaperSelect(selectFirstIfMissing = false) {
 }
 
 async function loadPaper(paperId, { resetDismissedRed = false, skipFlush = false } = {}) {
+  const reqToken = ++loadPaperToken;
   if (!skipFlush) {
     await flushPendingAutosaves();
+    if (reqToken !== loadPaperToken) return;
   }
   const switchingPaper = !state.currentPaper || state.currentPaper.id !== Number(paperId);
   clearAllCoachTimers();
@@ -84,6 +93,8 @@ async function loadPaper(paperId, { resetDismissedRed = false, skipFlush = false
     state.dismissedRedCritiques.clear();
     state.openHistory.clear();
     state.partEvaluations.clear();
+    state.openRevisions.clear();
+    state.partRevisions.clear();
     state.partQuoteChecking.clear();
     state.partQuoteDetailOpen.clear();
     state.partSuggestedReadings.clear();
@@ -92,14 +103,18 @@ async function loadPaper(paperId, { resetDismissedRed = false, skipFlush = false
     state.readinessJumpIndex = 0;
     state.focusedPartId = null;
     state.filterPartId = null;
+    resetLibraryPaperState();
   } else {
     state.partEvaluations.clear();
+    state.partRevisions.clear();
     if (resetDismissedRed) {
       state.dismissedRedCritiques.clear();
     }
   }
 
   const tree = await api.getPaper(paperId);
+  if (reqToken !== loadPaperToken) return;
+
   state.currentPaper = tree;
   if (switchingPaper || !state.activeScope) {
     state.activeScope = { scope_type: "paper", scope_id: tree.id };
@@ -118,9 +133,45 @@ async function loadPaper(paperId, { resetDismissedRed = false, skipFlush = false
       }
     }
   }
+  if (state.openRevisions.size > 0) {
+    for (const openPartId of Array.from(state.openRevisions)) {
+      if (findPartInPaper(tree, openPartId)) {
+        loadPartRevisions(openPartId, true);
+      } else {
+        state.openRevisions.delete(openPartId);
+      }
+    }
+  }
   if (state.libraryDrawerOpen) {
     await renderLibraryDrawer();
   }
+}
+
+function isUserActivelyEditing() {
+  const active = document.activeElement;
+  if (!active) return false;
+  const tag = active.tagName;
+  if (tag !== "TEXTAREA" && tag !== "INPUT") return false;
+  const editorRoot = document.getElementById("outline-editor-root");
+  return Boolean(editorRoot && editorRoot.contains(active));
+}
+
+function isModalOpen() {
+  const backdrop = document.getElementById("modal-backdrop");
+  return Boolean(backdrop && !backdrop.classList.contains("hidden"));
+}
+
+async function runPaperAccuracySweep(targetPaperId) {
+  await flushPendingAutosaves();
+  const res = await api.sweepPaperAccuracy(targetPaperId, false);
+  if (state.currentPaper && state.currentPaper.id === targetPaperId) {
+    await loadPaper(targetPaperId, { resetDismissedRed: true });
+  }
+  showToast(
+    `Sweep complete: ${res.evaluated_count} graded, ${res.skipped_unchanged_count} unchanged skipped.`,
+    "success"
+  );
+  return res;
 }
 
 function setViewMode(mode) {
@@ -140,7 +191,8 @@ function setViewMode(mode) {
 
 async function pollSchedulerStatus() {
   const pill = document.getElementById("scheduler-status-pill");
-  if (!pill) return;
+  if (!pill || pollInFlight) return;
+  pollInFlight = true;
   try {
     const hadBaseline = state.schedulerStatus !== null;
     const prevLastRun = state.schedulerStatus?.last_run_at ?? null;
@@ -176,13 +228,19 @@ async function pollSchedulerStatus() {
     if (
       state.pendingSweepReload &&
       state.currentPaper &&
-      !hasPendingAutosaves()
+      !hasPendingAutosaves() &&
+      state.partCoachLoading.size === 0 &&
+      state.partQuoteChecking.size === 0 &&
+      !isUserActivelyEditing() &&
+      !isModalOpen()
     ) {
       state.pendingSweepReload = false;
       await loadPaper(state.currentPaper.id, { resetDismissedRed: true });
     }
   } catch {
     pill.textContent = "Hourly Accuracy: offline";
+  } finally {
+    pollInFlight = false;
   }
 }
 
@@ -196,6 +254,7 @@ async function initApp() {
     onOpenLibraryVerifyQuote: (docId, quote) => openLibraryVerifyQuote(docId, quote),
     onOpenSettings: () => openSettingsModal(),
     onOpenParseOutline: () => openParseOutlineModal(),
+    onOpenDiagnostics: () => openDiagnosticsModal(),
     onFocusModeChanged: (enabled) => {
       if (enabled && state.viewMode === "manuscript") {
         setViewMode("outline");
@@ -228,11 +287,46 @@ async function initApp() {
         await renderLibraryDrawer();
       }
     },
+    onJumpToPart: (partId) => {
+      if (!partId || !state.currentPaper) return;
+      if (state.viewMode === "manuscript") {
+        setViewMode("outline");
+      }
+      if (state.readinessFilter !== "all") {
+        setReadinessFilter("all", { jump: false });
+      }
+      focusPartById(partId, { focusDraft: true, scroll: true });
+    },
+    onRunSweep: async (paperId) => {
+      try {
+        await runPaperAccuracySweep(paperId);
+      } catch (err) {
+        if (err.code === "missing_api_key") {
+          showToast("Configure a Frontier Accuracy API key in Settings first.", "error");
+          openSettingsModal();
+        } else {
+          showToast(err.message, "error");
+        }
+      }
+    },
   });
 
   attachEditorEvents();
   attachLibraryEvents();
   attachModalEvents();
+
+  // Warn before page unload when unsaved debounced/in-flight autosaves exist
+  window.addEventListener("beforeunload", (ev) => {
+    if (hasPendingAutosaves()) {
+      ev.preventDefault();
+      ev.returnValue = "";
+    }
+  });
+
+  // Start navigator rail collapsed on narrow viewports so toggle button opens it as a slide-over drawer
+  if (typeof window.innerWidth === "number" && window.innerWidth <= 960) {
+    document.getElementById("navigator-rail")?.classList.add("collapsed");
+  }
 
   // Topbar bindings
   document.getElementById("toggle-nav-btn")?.addEventListener("click", () => {
@@ -301,20 +395,35 @@ async function initApp() {
     toggleFocusMode();
   });
 
+  document.getElementById("open-diagnostics-btn")?.addEventListener("click", () => {
+    openDiagnosticsModal();
+  });
+
   document.getElementById("paper-stats-strip")?.addEventListener("click", (ev) => {
     const chip = ev.target.closest("[data-readiness-filter]");
     if (!chip || !state.currentPaper) return;
     setReadinessFilter(chip.dataset.readinessFilter, { jump: true, cycleIfSame: true });
   });
 
-  // Keyboard-first Box Navigation & Focus Mode shortcuts
+  // Keyboard-first Box Navigation, Diagnostics & Focus Mode shortcuts
   window.addEventListener("keydown", async (ev) => {
-    const backdrop = document.getElementById("modal-backdrop");
-    const modalOpen = Boolean(backdrop && !backdrop.classList.contains("hidden"));
-    if (modalOpen) return;
+    if (isModalOpen()) return;
 
-    // Escape exits Focus Mode when no modal is open
+    const drawerEl = document.getElementById("library-drawer");
+    const focusInLibrary = Boolean(
+      state.libraryDrawerOpen &&
+        drawerEl &&
+        document.activeElement &&
+        drawerEl.contains(document.activeElement)
+    );
+
+    // Escape closes focused Library drawer first, otherwise exits Focus Mode
     if (ev.key === "Escape") {
+      if (focusInLibrary) {
+        ev.preventDefault();
+        closeLibraryDrawer();
+        return;
+      }
       if (state.focusMode) {
         ev.preventDefault();
         setFocusMode(false);
@@ -323,16 +432,39 @@ async function initApp() {
     }
 
     if (!state.currentPaper) return;
+    if (focusInLibrary) return;
+
+    const isAltOnly = ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey;
+
+    // Alt+F: toggle Focus Mode (works even from Manuscript view; switches to Outline automatically)
+    if (isAltOnly && (ev.code === "KeyF" || ev.key.toLowerCase() === "f")) {
+      if (ev.repeat) return;
+      ev.preventDefault();
+      toggleFocusMode();
+      return;
+    }
+
+    // Alt+D: open Paper Argument-Chain Diagnostics modal
+    if (isAltOnly && (ev.code === "KeyD" || ev.key.toLowerCase() === "d")) {
+      if (ev.repeat) return;
+      ev.preventDefault();
+      openDiagnosticsModal();
+      return;
+    }
+
+    // Outline box shortcuts only apply when the outline editor pane is visible
+    if (state.viewMode === "manuscript") return;
 
     // Alt+ArrowUp / Alt+ArrowDown: jump between Part draft textareas across paragraphs/sections
-    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
+    if (isAltOnly && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
       ev.preventDefault();
       stepFocusedPart(ev.key === "ArrowUp" ? -1 : 1);
       return;
     }
 
     // Ctrl+Enter / Cmd+Enter: trigger immediate SSE coach on focused Part
-    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key === "Enter") {
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && ev.key === "Enter") {
+      if (ev.repeat) return;
       const partId = resolveActivePartId();
       if (!partId) return;
       ev.preventDefault();
@@ -349,19 +481,13 @@ async function initApp() {
       return;
     }
 
-    // Alt+E: toggle Example drawer on focused Part
-    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === "e") {
+    // Alt+E: toggle Example drawer on focused Part (uses ev.code for macOS Option+E compatibility)
+    if (isAltOnly && (ev.code === "KeyE" || ev.key.toLowerCase() === "e")) {
+      if (ev.repeat) return;
       const partId = resolveActivePartId();
       if (!partId) return;
       ev.preventDefault();
       togglePartExample(partId);
-      return;
-    }
-
-    // Alt+F: toggle Focus Mode
-    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === "f") {
-      ev.preventDefault();
-      toggleFocusMode();
     }
   });
 
@@ -376,18 +502,13 @@ async function initApp() {
 
   document.getElementById("run-sweep-btn")?.addEventListener("click", async (ev) => {
     if (!state.currentPaper) return;
+    const targetPaperId = state.currentPaper.id;
     const btn = ev.currentTarget;
     btn.disabled = true;
     const orig = btn.textContent;
     btn.textContent = "Grading…";
     try {
-      await flushPendingAutosaves();
-      const res = await api.sweepPaperAccuracy(state.currentPaper.id, false);
-      await loadPaper(state.currentPaper.id, { resetDismissedRed: true });
-      showToast(
-        `Sweep complete: ${res.evaluated_count} graded, ${res.skipped_unchanged_count} unchanged skipped.`,
-        "success"
-      );
+      await runPaperAccuracySweep(targetPaperId);
     } catch (err) {
       if (err.code === "missing_api_key") {
         showToast("Configure a Frontier Accuracy API key in Settings first.", "error");

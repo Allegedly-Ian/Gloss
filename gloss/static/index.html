@@ -54,6 +54,10 @@
           Focus Mode
         </button>
 
+        <button id="open-diagnostics-btn" class="btn btn-outline" type="button" title="Paper Argument-Chain Diagnostics (Alt+D)">
+          Diagnostics
+        </button>
+
         <button id="toggle-library-btn" class="btn btn-outline" type="button" title="Open PDF Library &amp; Reading Extracts">
           <span>Readings</span>
           <span id="readings-count-badge" class="pill-count">0</span>
@@ -144,8 +148,8 @@
   </div>
 
   <!-- Modal Backdrop & Dynamic Modal Container -->
-  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div id="modal-card" class="modal-card"></div>
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-dialog-title">
+    <div id="modal-card" class="modal-card" tabindex="-1"></div>
   </div>
 
   <!-- Non-intrusive Toast Stack -->

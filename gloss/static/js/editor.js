@@ -11,6 +11,7 @@ import {
   isBoundaryTrigger,
 } from "./sentences.js";
 import {
+  cancelAutosaveTimer,
   clearAllCoachTimers,
   computeParagraphJobRollup,
   computeReadinessCounts,
@@ -18,6 +19,7 @@ import {
   escapeHtml,
   extractDirectQuotes,
   findPartInPaper,
+  flushAutosaveKeys,
   flushPendingAutosaves,
   getOrderedPartRefs,
   matchesReadinessFilter,
@@ -25,6 +27,7 @@ import {
   recomputePaperTallies,
   replacePartInState,
   scheduleAutosave,
+  setAutosaveStatus,
   showToast,
   state,
   updateParagraphRollupInState,
@@ -40,6 +43,7 @@ let callbacks = {
   onOpenLibraryVerifyQuote: () => {},
   onOpenSettings: () => {},
   onOpenParseOutline: () => {},
+  onOpenDiagnostics: () => {},
   onFocusModeChanged: () => {},
 };
 
@@ -486,7 +490,11 @@ export function applyFocusModeDom() {
   const shell = document.getElementById("app-shell");
   const pane = document.getElementById("outline-pane");
   const btn = document.getElementById("toggle-focus-btn");
-  const active = Boolean(state.focusMode && state.currentPaper);
+  const hasParts = Boolean(state.currentPaper && getOrderedPartRefs(state.currentPaper).length > 0);
+  if (state.focusMode && !hasParts) {
+    state.focusMode = false;
+  }
+  const active = Boolean(state.focusMode && hasParts);
 
   if (shell) shell.classList.toggle("focus-mode-active", active);
   if (pane) pane.classList.toggle("focus-mode-active", active);
@@ -530,6 +538,10 @@ export function setFocusMode(enabled) {
     showToast("Open a paper before entering Focus Mode.", "info");
     return;
   }
+  if (next && getOrderedPartRefs(state.currentPaper).length === 0) {
+    showToast("Add at least one Part before entering Focus Mode.", "info");
+    return;
+  }
   state.focusMode = next;
   if (next) {
     callbacks.onFocusModeChanged(true);
@@ -559,13 +571,12 @@ function renderAccuracyPillInner(part) {
     yellow: "Yellow · Caution",
     red: "Red · Issue",
   };
+  const labelText = Object.hasOwn(labels, st) ? labels[st] : "Ungraded";
   const staleHtml =
     part.accuracy_stale && st !== "ungraded"
       ? `<span class="stale-tag">(edited)</span>`
       : "";
-  return `<span class="grade-dot ${escapeHtml(st)}"></span><span>${
-    labels[st] || "Ungraded"
-  }</span>${staleHtml}`;
+  return `<span class="grade-dot ${escapeHtml(st)}"></span><span>${labelText}</span>${staleHtml}`;
 }
 
 function renderParagraphRollupInner(para) {
@@ -587,6 +598,7 @@ function renderParagraphRollupInner(para) {
     partial: "In Progress",
     satisfied: "Job Satisfied",
   };
+  const badgeText = Object.hasOwn(badgeLabels, status) ? badgeLabels[status] : escapeHtml(status);
   const nextGap =
     status !== "satisfied" &&
     Array.isArray(rollup.remaining_items) &&
@@ -622,9 +634,7 @@ function renderParagraphRollupInner(para) {
     <div class="rollup-header">
       <div class="rollup-title">
         <span class="rollup-label">Paragraph Job Fulfillment</span>
-        <span class="rollup-badge ${escapeHtml(status)}">${
-    badgeLabels[status] || escapeHtml(status)
-  }</span>
+        <span class="rollup-badge ${escapeHtml(status)}">${badgeText}</span>
       </div>
       <div class="rollup-meta">
         <span>${satisfied}/${total} satisfied &middot; ${drafted}/${total} drafted</span>
@@ -699,6 +709,9 @@ function renderCoachStripInner(part) {
     partial: "Partially Met",
     satisfied: "Job Satisfied",
   };
+  const stateBadgeText = Object.hasOwn(stateLabels, jobState)
+    ? stateLabels[jobState]
+    : escapeHtml(jobState);
   const bullets = Array.isArray(displayFb.what_else_to_write)
     ? displayFb.what_else_to_write
     : Array.isArray(displayFb.missing_next)
@@ -733,9 +746,7 @@ function renderCoachStripInner(part) {
     <div class="coach-header">
       <span class="coach-title">
         <span>What Else to Write</span>
-        <span class="coach-state-badge ${escapeHtml(jobState)}">${
-    stateLabels[jobState] || escapeHtml(jobState)
-  }</span>
+        <span class="coach-state-badge ${escapeHtml(jobState)}">${stateBadgeText}</span>
         ${loadingSpan}
       </span>
       <button class="btn btn-ghost" type="button" data-action="coach-now" data-part-id="${
@@ -766,12 +777,13 @@ function renderCritiqueDrawerInner(part) {
           <strong>PDF Library Direct-Quote Verifications:</strong>
           ${quotes
             .map((qv) => {
-              const match = qv.best_match || qv.match_type || "not_found";
+              const rawMatch = qv.best_match || qv.match_type || "not_found";
+              const match = typeof rawMatch === "string" && rawMatch.trim() ? rawMatch.trim() : "not_found";
               const docLabel = qv.matched_doc_title || qv.doc_title || qv.matched_doc_id || "";
               const pageStr = qv.page ? ` (p. ${qv.page})` : "";
               return `<div class="quote-check-item">
                 <span class="quote-badge ${escapeHtml(match)}">${escapeHtml(
-                match.replace("_", " ")
+                match.replace(/_/g, " ")
               )}</span>
                 <span>&ldquo;${escapeHtml(qv.quote)}&rdquo;</span>
                 ${
@@ -892,8 +904,8 @@ function renderQuoteBadgesStripInner(part) {
 
   const pillsHtml = items
     .map((item, idx) => {
-      const st = item.status || "unverified";
-      const label = statusLabels[st] || st;
+      const st = typeof item.status === "string" && item.status.trim() ? item.status.trim() : "unverified";
+      const label = Object.hasOwn(statusLabels, st) ? statusLabels[st] : st;
       const shortQuote =
         item.quote.length > 44 ? `${item.quote.slice(0, 43)}…` : item.quote;
       const pageTag = item.page ? ` · p. ${item.page}` : "";
@@ -926,21 +938,27 @@ function renderQuoteBadgesStripInner(part) {
       sel.checks.length > 0
         ? `<ul class="quote-detail-checks">${sel.checks
             .map((chk) => {
-              const cType = chk.match_type || "not_found";
+              const cType =
+                typeof chk.match_type === "string" && chk.match_type.trim()
+                  ? chk.match_type.trim()
+                  : "not_found";
               return `<li><span class="quote-badge ${escapeHtml(cType)}">${escapeHtml(
-                cType.replace("_", " ")
+                cType.replace(/_/g, " ")
               )}</span><strong>${escapeHtml(chk.doc_title || chk.doc_id || "Doc")}</strong>${
                 chk.page ? ` (p. ${escapeHtml(chk.page)})` : ""
               }: ${escapeHtml(chk.detail || "")}</li>`;
             })
             .join("")}</ul>`
         : "";
+    const selStatusLabel = Object.hasOwn(statusLabels, sel.status)
+      ? statusLabels[sel.status]
+      : String(sel.status || "unverified");
     detailHtml = `
       <div class="quote-detail-panel" data-quote-detail="${part.id}">
         <div class="quote-detail-head">
           <span>
             <span class="quote-badge ${escapeHtml(sel.status)}">${escapeHtml(
-      (statusLabels[sel.status] || sel.status).toUpperCase()
+      selStatusLabel.toUpperCase()
     )}</span>
             <strong>${escapeHtml(sel.matched_doc_title || sel.matched_doc_id || "No matched doc")}</strong>
             ${sel.page ? `<span>(p. ${escapeHtml(sel.page)})</span>` : ""}
@@ -1163,12 +1181,13 @@ function renderHistoryDrawerInner(part) {
               <strong>Quote Checks:</strong>
               ${quotes
                 .map((qv) => {
-                  const mt = qv.best_match || qv.match_type || "unverified";
+                  const rawMt = qv.best_match || qv.match_type || "unverified";
+                  const mt = typeof rawMt === "string" && rawMt.trim() ? rawMt.trim() : "unverified";
                   const docLabel = qv.matched_doc_title || qv.doc_title || qv.matched_doc_id || "";
                   const pageStr = qv.page ? ` (p. ${qv.page})` : "";
                   return `<div class="quote-check-item">
                     <span class="quote-badge ${escapeHtml(mt)}">${escapeHtml(
-                    mt.replace("_", " ")
+                    mt.replace(/_/g, " ")
                   )}</span>
                     <span>&ldquo;${escapeHtml(qv.quote || "")}&rdquo;</span>
                     ${docLabel ? `<span> &mdash; ${escapeHtml(docLabel + pageStr)}</span>` : ""}
@@ -1263,6 +1282,144 @@ async function togglePartHistory(partId) {
     await loadPartEvaluationHistory(partId, false);
   } else {
     state.openHistory.delete(partId);
+    patchPartSubviews(partId);
+  }
+}
+
+function renderRevisionsDrawerInner(part) {
+  if (!state.openRevisions.has(part.id)) return "";
+  const entry = state.partRevisions.get(part.id);
+  const revCount = Number(part.revision_count || 0);
+
+  const headerHtml = `
+    <div class="revisions-drawer-header">
+      <div class="history-drawer-title">
+        <span>Revision Snapshots</span>
+        <span class="eval-count-badge">${revCount}</span>
+      </div>
+      <div style="display: flex; gap: 4px; flex-wrap: wrap;">
+        <button class="btn btn-light" type="button" data-action="save-part-revision" data-part-id="${
+          part.id
+        }" style="font-size: 11px;">+ Save Snapshot</button>
+        <button class="btn btn-ghost" type="button" data-action="refresh-part-revisions" data-part-id="${
+          part.id
+        }" style="font-size: 11px;">Refresh</button>
+        <button class="btn btn-ghost" type="button" data-action="toggle-revisions" data-part-id="${
+          part.id
+        }" style="font-size: 11px;">&times;</button>
+      </div>
+    </div>
+  `;
+
+  if (!entry || entry.loading) {
+    return `${headerHtml}<div class="history-empty-note">Loading Part revision snapshots&hellip;</div>`;
+  }
+  if (entry.error) {
+    return `${headerHtml}<div class="history-error-note">${escapeHtml(entry.error)}</div>`;
+  }
+  const revisions = Array.isArray(entry.revisions) ? entry.revisions : [];
+  if (revisions.length === 0) {
+    return `${headerHtml}<div class="history-empty-note">No revision snapshots yet. Snapshots are created automatically before Split, Merge, Example Adoption, and Accuracy Sweeps, or anytime via <strong>+ Save Snapshot</strong>.</div>`;
+  }
+
+  const reasonLabels = {
+    split: "Before Split",
+    merge: "Before Merge",
+    example_adoption: "Before Example Adopt",
+    accuracy_sweep: "Before Accuracy Sweep",
+    accuracy_check: "Before Accuracy Check",
+    pre_restore: "Before Restore",
+    manual: "Manual Snapshot",
+  };
+
+  const itemsHtml = revisions
+    .map((rev, idx) => {
+      const rKey = typeof rev.reason === "string" ? rev.reason.trim().toLowerCase() : "manual";
+      const rLabel = Object.hasOwn(reasonLabels, rKey) ? reasonLabels[rKey] : rev.reason || "Snapshot";
+      const ts = rev.created_at ? new Date(rev.created_at).toLocaleString() : "";
+      const sentCnt = Number(rev.sentence_count || 0);
+      return `
+        <article class="revision-item-card" data-revision-id="${rev.id}">
+          <div class="revision-item-meta">
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              <span class="revision-reason-badge reason-${escapeHtml(rKey)}">${escapeHtml(rLabel)}</span>
+              <span class="history-meta-pill">#${revisions.length - idx} &middot; ${sentCnt} sent.</span>
+              ${ts ? `<span class="history-run-ts">${escapeHtml(ts)}</span>` : ""}
+            </div>
+            <button
+              class="btn btn-light revision-restore-btn"
+              type="button"
+              data-action="restore-part-revision"
+              data-part-id="${part.id}"
+              data-revision-id="${rev.id}"
+              title="Non-destructively restore this draft (current draft is auto-backed up first)"
+            >Restore Draft</button>
+          </div>
+          ${
+            rev.job_snapshot
+              ? `<div class="history-job-snapshot"><strong>Part Job:</strong> ${escapeHtml(
+                  rev.job_snapshot
+                )}</div>`
+              : ""
+          }
+          <blockquote class="history-draft-snapshot">${escapeHtml(
+            rev.draft_text || "(empty draft)"
+          )}</blockquote>
+        </article>
+      `;
+    })
+    .join("");
+
+  return `${headerHtml}<div class="history-runs-list">${itemsHtml}</div>`;
+}
+
+export async function loadPartRevisions(partId, force = false) {
+  const ownerPaperId = state.currentPaper?.id;
+  const existing = state.partRevisions.get(partId);
+  if (!force && existing && existing.loaded && !existing.loading) {
+    return;
+  }
+  state.partRevisions.set(partId, {
+    loading: true,
+    loaded: false,
+    error: null,
+    revisions: existing?.revisions || [],
+  });
+  patchPartSubviews(partId);
+  try {
+    const res = await api.listPartRevisions(partId);
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
+    const revs = Array.isArray(res.revisions) ? res.revisions : [];
+    state.partRevisions.set(partId, {
+      loading: false,
+      loaded: true,
+      error: null,
+      revisions: revs,
+    });
+    const found = findPartInPaper(state.currentPaper, partId);
+    if (found) {
+      found.part.revision_count = revs.length;
+    }
+  } catch (err) {
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
+    state.partRevisions.set(partId, {
+      loading: false,
+      loaded: false,
+      error: err.message,
+      revisions: existing?.revisions || [],
+    });
+  }
+  patchPartSubviews(partId);
+}
+
+async function togglePartRevisions(partId) {
+  const willOpen = !state.openRevisions.has(partId);
+  if (willOpen) {
+    state.openRevisions.add(partId);
+    patchPartSubviews(partId);
+    await loadPartRevisions(partId, false);
+  } else {
+    state.openRevisions.delete(partId);
     patchPartSubviews(partId);
   }
 }
@@ -1369,7 +1526,11 @@ function isCritiqueOpen(part) {
   return state.openCritiques.has(part.id);
 }
 
-function mergePartFromServer(partId, serverPart, { overwriteExample = false } = {}) {
+function mergePartFromServer(
+  partId,
+  serverPart,
+  { overwriteExample = false, overwriteDraft = false } = {}
+) {
   if (!serverPart) return;
   const liveFound = findPartInPaper(state.currentPaper, partId);
   if (!liveFound) {
@@ -1379,7 +1540,7 @@ function mergePartFromServer(partId, serverPart, { overwriteExample = false } = 
   const live = liveFound.part;
   const latestJob = live.job;
   const latestExample = overwriteExample ? serverPart.example_text : live.example_text;
-  const latestDraft = live.draft_text;
+  const latestDraft = overwriteDraft ? serverPart.draft_text : live.draft_text;
   const latestSentCount = countAcademicSentences(latestDraft);
 
   const merged = {
@@ -1388,6 +1549,7 @@ function mergePartFromServer(partId, serverPart, { overwriteExample = false } = 
     example_text: latestExample,
     draft_text: latestDraft,
     sentence_count: latestSentCount,
+    revision_count: Math.max(Number(live.revision_count || 0), Number(serverPart.revision_count || 0)),
   };
 
   if (!latestDraft.trim()) {
@@ -1397,13 +1559,37 @@ function mergePartFromServer(partId, serverPart, { overwriteExample = false } = 
       merged.coach_feedback = null;
     }
   } else {
-    if (
-      (latestDraft !== serverPart.draft_text || latestJob !== serverPart.job) &&
-      merged.accuracy_status !== "ungraded"
-    ) {
+    // Preserve newer accuracy grade / evaluation count against late PATCH responses.
+    const liveAccTs = String(live.accuracy_checked_at || "");
+    const srvAccTs = String(serverPart.accuracy_checked_at || "");
+    const liveHasNewerAccuracy =
+      (liveAccTs && (!srvAccTs || liveAccTs > srvAccTs)) ||
+      Number(live.evaluation_count || 0) > Number(serverPart.evaluation_count || 0);
+    if (liveHasNewerAccuracy) {
+      merged.accuracy_status = live.accuracy_status;
+      merged.accuracy_summary = live.accuracy_summary;
+      merged.accuracy_rationale = live.accuracy_rationale;
+      merged.accuracy_citations = live.accuracy_citations;
+      merged.accuracy_checked_at = live.accuracy_checked_at;
+      merged.last_graded_hash = live.last_graded_hash;
+      merged.accuracy_stale = live.accuracy_stale;
+      merged.evaluation_count = live.evaluation_count;
+    }
+
+    // Preserve newer quote verification results against late PATCH responses.
+    const liveQuoteTs = String(live.quote_verified_at || "");
+    const srvQuoteTs = String(serverPart.quote_verified_at || "");
+    if (liveQuoteTs && (!srvQuoteTs || liveQuoteTs > srvQuoteTs) && !overwriteDraft) {
+      merged.quote_verifications = live.quote_verifications;
+      merged.quote_verified_at = live.quote_verified_at;
+    }
+
+    const jobDiffers = String(latestJob || "").trim() !== String(serverPart.job || "").trim();
+    const draftDiffers = !overwriteDraft && latestDraft !== serverPart.draft_text;
+    if ((draftDiffers || jobDiffers) && merged.accuracy_status !== "ungraded") {
       merged.accuracy_stale = true;
     }
-    if ((live.coach_seq || 0) > (serverPart.coach_seq || 0)) {
+    if ((live.coach_seq || 0) > (serverPart.coach_seq || 0) && !overwriteDraft) {
       merged.coach_seq = live.coach_seq;
       merged.coach_feedback = live.coach_feedback;
     }
@@ -1422,7 +1608,9 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
   const exampleExpanded = state.openExamples.has(part.id);
   const critiqueExpanded = isCritiqueOpen(part);
   const historyExpanded = state.openHistory.has(part.id);
+  const revisionsExpanded = state.openRevisions.has(part.id);
   const evalCount = Number(part.evaluation_count || 0);
+  const revCount = Number(part.revision_count || 0);
   const hasExample = Boolean((part.example_text || "").trim());
   const canMergePrev = partIndex > 0;
   const canMergeNext = partIndex < totalPartsInPara - 1;
@@ -1458,6 +1646,15 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
             aria-expanded="${historyExpanded ? "true" : "false"}"
             title="Toggle persistent Red/Yellow/Green evaluation history drawer"
           >History <span class="eval-count-badge" data-eval-count="${part.id}">${evalCount}</span></button>
+          <button
+            class="btn btn-ghost revisions-toggle-btn ${revisionsExpanded ? "active" : ""}"
+            type="button"
+            data-action="toggle-revisions"
+            data-part-id="${part.id}"
+            data-part-revisions-btn="${part.id}"
+            aria-expanded="${revisionsExpanded ? "true" : "false"}"
+            title="Toggle non-destructive Part revision snapshots &amp; restore drawer"
+          >Revisions <span class="eval-count-badge" data-rev-count="${part.id}">${revCount}</span></button>
         </div>
 
         <div class="part-top-right">
@@ -1556,11 +1753,22 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
               hasExample ? "" : " (none yet)"
             }</span>
           </button>
-          <button class="btn btn-ghost" type="button" data-action="generate-part-example" data-part-id="${
-            part.id
-          }" data-example-gen-btn="${part.id}">
-            ${hasExample ? "Regenerate Example" : "Generate Example"}
-          </button>
+          <div style="display: flex; gap: 4px; align-items: center;">
+            <button
+              class="btn btn-ghost"
+              type="button"
+              data-action="adopt-part-example"
+              data-part-id="${part.id}"
+              data-example-adopt-btn="${part.id}"
+              ${hasExample ? "" : "disabled"}
+              title="Snapshot current draft and adopt this example as the Part draft"
+            >Adopt Example</button>
+            <button class="btn btn-ghost" type="button" data-action="generate-part-example" data-part-id="${
+              part.id
+            }" data-example-gen-btn="${part.id}">
+              ${hasExample ? "Regenerate Example" : "Generate Example"}
+            </button>
+          </div>
         </div>
         <div class="example-drawer ${exampleExpanded ? "" : "hidden"}" data-example-drawer="${
     part.id
@@ -1614,6 +1822,13 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
       >
         ${renderHistoryDrawerInner(part)}
       </div>
+
+      <div
+        class="part-revisions-drawer ${revisionsExpanded ? "" : "hidden"}"
+        data-revisions-drawer="${part.id}"
+      >
+        ${renderRevisionsDrawerInner(part)}
+      </div>
     </div>
   `;
 }
@@ -1623,10 +1838,13 @@ export function renderOutlineEditor() {
   if (!root) return;
   const paper = state.currentPaper;
   if (!paper) {
+    state.focusMode = false;
+    state.focusedPartId = null;
     root.innerHTML = `<div class="paper-header-card"><p>Create or import a paper to begin.</p></div>`;
     renderStatusStrip();
     renderNavigatorRail();
     renderManuscriptPreview();
+    applyFocusModeDom();
     return;
   }
 
@@ -1673,8 +1891,14 @@ export function renderOutlineEditor() {
           <button class="btn btn-light" type="button" data-action="open-parse-outline">
             Parse Raw Notes
           </button>
-          <button class="btn btn-light" type="button" data-action="generate-paper-examples">
+          <button class="btn btn-light" type="button" data-action="generate-paper-examples" title="Generate coherent 1-3 sentence examples for all Parts missing an example (only_missing=true)">
             Generate Missing Examples
+          </button>
+          <button class="btn btn-light" type="button" data-action="regenerate-paper-examples" title="Regenerate coherent 1-3 sentence examples across every Part in this paper">
+            Regen All Examples
+          </button>
+          <button class="btn btn-light" type="button" data-action="open-diagnostics" title="Run Paper Argument-Chain Diagnostics">
+            Diagnostics
           </button>
           <button class="btn btn-light" type="button" data-action="attach-paper-reading">
             Attach Paper Reading
@@ -1707,7 +1931,10 @@ export function renderOutlineEditor() {
             }">Readings</button>
             <button class="btn btn-ghost" type="button" data-action="generate-section-examples" data-section-id="${
               sec.id
-            }" title="Generate missing Part examples in this Section">Gen Examples</button>
+            }" title="Generate coherent 1-3 sentence examples for missing Parts in this Section (passes sibling jobs &amp; examples)">Gen Examples</button>
+            <button class="btn btn-ghost" type="button" data-action="regenerate-section-examples" data-section-id="${
+              sec.id
+            }" title="Regenerate coherent examples for all Parts in this Section">Regen</button>
             <button class="btn btn-ghost" type="button" data-action="move-section" data-direction="up" data-section-id="${
               sec.id
             }" title="Move Section up">&uarr;</button>
@@ -1887,6 +2114,39 @@ export function patchPartSubviews(partId, { updateExampleValue = false } = {}) {
     }
   }
 
+  const revisionsOpen = state.openRevisions.has(partId);
+  const revBtn = document.querySelector(`[data-part-revisions-btn="${partId}"]`);
+  if (revBtn) {
+    revBtn.classList.toggle("active", revisionsOpen);
+    revBtn.setAttribute("aria-expanded", revisionsOpen ? "true" : "false");
+  }
+  const revCountEl = document.querySelector(`[data-rev-count="${partId}"]`);
+  if (revCountEl) {
+    revCountEl.textContent = String(Number(part.revision_count || 0));
+  }
+  const revDrawer = document.querySelector(`[data-revisions-drawer="${partId}"]`);
+  if (revDrawer) {
+    revDrawer.classList.toggle("hidden", !revisionsOpen);
+    const revEntry = state.partRevisions.get(partId);
+    const latestRevId =
+      revEntry && Array.isArray(revEntry.revisions) && revEntry.revisions.length > 0
+        ? revEntry.revisions[0].id
+        : "";
+    const revSig = [
+      revisionsOpen ? "1" : "0",
+      Number(part.revision_count || 0),
+      revEntry?.loading ? "L" : "I",
+      revEntry?.loaded ? "D" : "N",
+      revEntry?.revisions?.length ?? 0,
+      latestRevId,
+      revEntry?.error || "",
+    ].join("|");
+    if (revDrawer.dataset.revisionsSig !== revSig) {
+      revDrawer.dataset.revisionsSig = revSig;
+      revDrawer.innerHTML = renderRevisionsDrawerInner(part);
+    }
+  }
+
   const quoteStripEl = document.querySelector(`[data-quote-badges="${partId}"]`);
   if (quoteStripEl) {
     const qHtml = renderQuoteBadgesStripInner(part);
@@ -1955,10 +2215,35 @@ export function patchPartSubviews(partId, { updateExampleValue = false } = {}) {
   if (exGenBtn && !exGenBtn.disabled) {
     exGenBtn.textContent = hasExample ? "Regenerate Example" : "Generate Example";
   }
+  const exAdoptBtn = document.querySelector(`[data-example-adopt-btn="${partId}"]`);
+  if (exAdoptBtn) {
+    exAdoptBtn.disabled = !hasExample;
+  }
 
   const navDot = document.querySelector(`[data-nav-dot="${partId}"]`);
   if (navDot) {
     navDot.className = `grade-dot ${st}`;
+  }
+  const navPartBtn = document.querySelector(`[data-scroll-part="${partId}"]`);
+  if (navPartBtn) {
+    const sentCount =
+      typeof part.sentence_count === "number"
+        ? part.sentence_count
+        : countAcademicSentences(part.draft_text || "");
+    const existingBadge = navPartBtn.querySelector(".nav-over-badge");
+    if (sentCount > 3) {
+      if (existingBadge) {
+        existingBadge.title = `${sentCount} sentences`;
+      } else {
+        const badge = document.createElement("span");
+        badge.className = "nav-over-badge";
+        badge.title = `${sentCount} sentences`;
+        badge.textContent = ">3";
+        navPartBtn.appendChild(badge);
+      }
+    } else if (existingBadge) {
+      existingBadge.remove();
+    }
   }
 
   renderStatusStrip();
@@ -1967,7 +2252,9 @@ export function patchPartSubviews(partId, { updateExampleValue = false } = {}) {
   } else {
     renderReadinessFilterPanel();
   }
-  renderManuscriptPreview();
+  if (state.viewMode !== "outline") {
+    renderManuscriptPreview();
+  }
 }
 
 export async function triggerPartCoach(partId, draftText) {
@@ -1985,7 +2272,8 @@ export async function triggerPartCoach(partId, draftText) {
 
   const found = findPartInPaper(state.currentPaper, partId);
   if (!found) return;
-  const seq = nextCoachSeqForPart(partId, found.part.coach_seq || 0);
+  const ownerPaperId = state.currentPaper.id;
+  let seq = nextCoachSeqForPart(partId, found.part.coach_seq || 0);
   const controller = new AbortController();
   state.partCoachAbort.set(partId, controller);
   state.partCoachLoading.add(partId);
@@ -1999,12 +2287,38 @@ export async function triggerPartCoach(partId, draftText) {
   state.partCoachHint.delete(partId);
   patchPartSubviews(partId);
 
+  // Flush pending job/context autosaves AND serialize past any in-flight draft PATCH
+  // so coaching grades the latest Part/Paragraph/Section job and an older PATCH cannot clobber SQLite.
+  cancelAutosaveTimer(`part-draft-${partId}`);
+  await flushAutosaveKeys([
+    `part-meta-${partId}`,
+    `paragraph-${found.paragraph.id}`,
+    `section-${found.section.id}`,
+    `part-draft-${partId}`,
+  ]);
+
+  if (
+    controller.signal.aborted ||
+    !state.currentPaper ||
+    state.currentPaper.id !== ownerPaperId ||
+    (state.partCoachSeq.get(partId) || 0) !== seq
+  ) {
+    return;
+  }
+
   try {
     const res = await api.streamCoachPart(
       partId,
       { draft_text: draftText, seq },
       {
         signal: controller.signal,
+        getFallbackSeq: () => {
+          if (controller.signal.aborted || (state.partCoachSeq.get(partId) || 0) !== seq) {
+            return null;
+          }
+          seq = nextCoachSeqForPart(partId, seq);
+          return seq;
+        },
         onMeta: (meta) => {
           if ((state.partCoachSeq.get(partId) || 0) !== seq) return;
           const prev = state.partCoachStream.get(partId) || {};
@@ -2229,7 +2543,13 @@ export function attachEditorEvents() {
         const secId = Number(secBtn.dataset.scrollSection);
         if (state.focusMode && state.currentPaper) {
           const sec = (state.currentPaper.sections || []).find((s) => s.id === secId);
-          const firstPt = sec?.paragraphs?.[0]?.parts?.[0];
+          let firstPt = null;
+          for (const p of sec?.paragraphs || []) {
+            if (p.parts && p.parts.length > 0) {
+              firstPt = p.parts[0];
+              break;
+            }
+          }
           if (firstPt) {
             focusPartById(firstPt.id, { focusDraft: true, scroll: true });
             return;
@@ -2251,7 +2571,16 @@ export function attachEditorEvents() {
   root.addEventListener("focusin", (ev) => {
     const card = ev.target.closest?.("[data-part-id]");
     if (card && card.dataset.partId) {
-      setFocusedPart(Number(card.dataset.partId), { updateFocusDom: true });
+      const pid = Number(card.dataset.partId);
+      // Avoid layout-shifting expansion during mousedown/focusin on buttons inside dimmed sibling cards.
+      if (
+        state.focusMode &&
+        pid !== state.focusedPartId &&
+        ev.target.tagName === "BUTTON"
+      ) {
+        return;
+      }
+      setFocusedPart(pid, { updateFocusDom: true });
     }
   });
 
@@ -2264,9 +2593,17 @@ export function attachEditorEvents() {
 
     if (field === "paper-title") {
       paper.title = target.value;
-      renderManuscriptPreview();
+      if (state.viewMode !== "outline") renderManuscriptPreview();
+      if (!paper.title.trim()) {
+        cancelAutosaveTimer(`paper-meta-${paper.id}`);
+        setAutosaveStatus("Title required");
+        return;
+      }
       scheduleAutosave(`paper-meta-${paper.id}`, async () => {
-        if (!paper.title.trim()) return;
+        if (!paper.title.trim()) {
+          setAutosaveStatus("Title required");
+          return;
+        }
         await api.updatePaper(paper.id, { title: paper.title });
         await callbacks.onReloadPaperList();
       });
@@ -2275,7 +2612,7 @@ export function attachEditorEvents() {
 
     if (field === "paper-author") {
       paper.author = target.value;
-      renderManuscriptPreview();
+      if (state.viewMode !== "outline") renderManuscriptPreview();
       scheduleAutosave(`paper-author-${paper.id}`, async () => {
         await api.updatePaper(paper.id, { author: paper.author });
       });
@@ -2284,7 +2621,7 @@ export function attachEditorEvents() {
 
     if (field === "paper-thesis") {
       paper.thesis = target.value;
-      renderManuscriptPreview();
+      if (state.viewMode !== "outline") renderManuscriptPreview();
       scheduleAutosave(`paper-thesis-${paper.id}`, async () => {
         await api.updatePaper(paper.id, { thesis: paper.thesis });
       });
@@ -2298,10 +2635,14 @@ export function attachEditorEvents() {
       if (field === "section-title") sec.title = target.value;
       else sec.job = target.value;
       renderNavigatorRail();
-      renderManuscriptPreview();
+      if (state.viewMode !== "outline") renderManuscriptPreview();
       if (state.focusMode) renderFocusContextHeader();
       scheduleAutosave(`section-${sectionId}`, async () => {
-        if (!sec.title.trim()) return;
+        if (!sec.title.trim()) {
+          await api.updateSection(sectionId, { job: sec.job });
+          setAutosaveStatus("Section title required");
+          return;
+        }
         await api.updateSection(sectionId, { title: sec.title, job: sec.job });
       });
       return;
@@ -2317,7 +2658,7 @@ export function attachEditorEvents() {
           const rollupEl = document.querySelector(`[data-paragraph-rollup="${paragraphId}"]`);
           if (rollupEl) rollupEl.innerHTML = renderParagraphRollupInner(para);
           renderNavigatorRail();
-          renderManuscriptPreview();
+          if (state.viewMode !== "outline") renderManuscriptPreview();
           if (state.focusMode) renderFocusContextHeader();
           scheduleAutosave(`paragraph-${paragraphId}`, async () => {
             await api.updateParagraph(paragraphId, { job: para.job });
@@ -2393,7 +2734,7 @@ export function attachEditorEvents() {
       });
 
       // Real-time fast coach: immediate on sentence/clause boundary punctuation, 650ms debounce otherwise
-      const immediate = isBoundaryTrigger(ev.data, val, target.selectionStart);
+      const immediate = isBoundaryTrigger(ev.data, val, target.selectionStart, ev.inputType || "");
       scheduleDebouncedCoach(partId, val, immediate);
     }
   });
@@ -2413,6 +2754,99 @@ export function attachEditorEvents() {
 
       if (action === "open-parse-outline") {
         callbacks.onOpenParseOutline();
+        return;
+      }
+
+      if (action === "open-diagnostics") {
+        callbacks.onOpenDiagnostics();
+        return;
+      }
+
+      if (action === "toggle-revisions") {
+        const partId = Number(btn.dataset.partId);
+        await togglePartRevisions(partId);
+        return;
+      }
+
+      if (action === "refresh-part-revisions") {
+        const partId = Number(btn.dataset.partId);
+        state.openRevisions.add(partId);
+        await loadPartRevisions(partId, true);
+        return;
+      }
+
+      if (action === "save-part-revision") {
+        const partId = Number(btn.dataset.partId);
+        btn.disabled = true;
+        try {
+          await flushPendingAutosaves();
+          await api.createPartRevision(partId, "manual");
+          if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+          state.openRevisions.add(partId);
+          await loadPartRevisions(partId, true);
+          showToast("Saved Part revision snapshot.", "success");
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+
+      if (action === "restore-part-revision") {
+        const partId = Number(btn.dataset.partId);
+        const revId = Number(btn.dataset.revisionId);
+        btn.disabled = true;
+        try {
+          await flushPendingAutosaves();
+          const res = await api.restorePartRevision(partId, revId, false);
+          if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+          if (res.part) {
+            cancelInFlightCoach(partId);
+            mergePartFromServer(partId, res.part, { overwriteDraft: true });
+            const draftEl = document.querySelector(
+              `[data-field="part-draft"][data-part-id="${partId}"]`
+            );
+            if (draftEl) draftEl.value = res.part.draft_text || "";
+            if (res.paragraph_rollup) {
+              updateParagraphRollupInState(res.part.paragraph_id, res.paragraph_rollup);
+            }
+            patchPartSubviews(partId);
+          }
+          await loadPartRevisions(partId, true);
+          showToast("Restored revision snapshot (prior draft backed up).", "success");
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+
+      if (action === "adopt-part-example") {
+        const partId = Number(btn.dataset.partId);
+        btn.disabled = true;
+        try {
+          await flushPendingAutosaves();
+          const res = await api.adoptPartExample(partId);
+          if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+          if (res.part) {
+            cancelInFlightCoach(partId);
+            mergePartFromServer(partId, res.part, { overwriteDraft: true });
+            const draftEl = document.querySelector(
+              `[data-field="part-draft"][data-part-id="${partId}"]`
+            );
+            if (draftEl) draftEl.value = res.part.draft_text || "";
+            if (res.paragraph_rollup) {
+              updateParagraphRollupInState(res.part.paragraph_id, res.paragraph_rollup);
+            }
+            state.partRevisions.delete(partId);
+            patchPartSubviews(partId);
+            if (state.openRevisions.has(partId)) {
+              await loadPartRevisions(partId, true);
+            }
+          }
+          const snapNote = res.snapshot_revision ? " (prior draft snapshotted)" : "";
+          showToast(`Adopted example into Part draft${snapNote}.`, "success");
+        } finally {
+          btn.disabled = false;
+        }
         return;
       }
 
@@ -2446,8 +2880,10 @@ export function attachEditorEvents() {
         try {
           await flushPendingAutosaves();
           await api.splitPart(partId, payload);
-          await callbacks.onReloadPaper(paperId);
-          showToast("Split Part into two adjacent boxes.", "success");
+          if (state.currentPaper?.id === paperId) {
+            await callbacks.onReloadPaper(paperId);
+            showToast("Split Part into two adjacent boxes (prior draft snapshotted).", "success");
+          }
         } finally {
           btn.disabled = false;
         }
@@ -2461,17 +2897,22 @@ export function attachEditorEvents() {
         try {
           await flushPendingAutosaves();
           const res = await api.mergePart(partId, { direction });
-          await callbacks.onReloadPaper(paperId);
-          const preservedBits = [];
-          if (res.rebound_readings_count > 0) {
-            preservedBits.push(`${res.rebound_readings_count} reading(s)`);
+          if (state.currentPaper?.id === paperId) {
+            if (res.merged_part?.id) {
+              state.focusedPartId = res.merged_part.id;
+            }
+            await callbacks.onReloadPaper(paperId);
+            const preservedBits = [];
+            if (res.rebound_readings_count > 0) {
+              preservedBits.push(`${res.rebound_readings_count} reading(s)`);
+            }
+            if (res.rebound_evaluations_count > 0) {
+              preservedBits.push(`${res.rebound_evaluations_count} evaluation(s)`);
+            }
+            const reboundMsg =
+              preservedBits.length > 0 ? ` (${preservedBits.join(" & ")} preserved)` : "";
+            showToast(`Merged adjacent Parts${reboundMsg}.`, "success");
           }
-          if (res.rebound_evaluations_count > 0) {
-            preservedBits.push(`${res.rebound_evaluations_count} evaluation(s)`);
-          }
-          const reboundMsg =
-            preservedBits.length > 0 ? ` (${preservedBits.join(" & ")} preserved)` : "";
-          showToast(`Merged adjacent Parts${reboundMsg}.`, "success");
         } finally {
           btn.disabled = false;
         }
@@ -2490,9 +2931,12 @@ export function attachEditorEvents() {
             placement,
             use_ai: hasAnyKey,
           });
-          await callbacks.onReloadPaper(paperId);
-          const srcLabel = res.source === "ai" ? "AI bridge" : "bridge";
-          showToast(`Inserted ${srcLabel} Part ${placement} box.`, "success");
+          if (state.currentPaper?.id === paperId) {
+            if (res.part?.id) state.focusedPartId = res.part.id;
+            await callbacks.onReloadPaper(paperId);
+            const srcLabel = res.source === "ai" ? "AI bridge" : "bridge";
+            showToast(`Inserted ${srcLabel} Part ${placement} box.`, "success");
+          }
         } finally {
           btn.disabled = false;
         }
@@ -2669,29 +3113,59 @@ export function attachEditorEvents() {
         return;
       }
 
-      if (action === "generate-section-examples") {
+      if (action === "generate-section-examples" || action === "regenerate-section-examples") {
         const sectionId = Number(btn.dataset.sectionId);
+        const onlyMissing = action === "generate-section-examples";
+        if (
+          !onlyMissing &&
+          !window.confirm(
+            "Regenerate coherent 1-3 sentence examples for ALL Parts in this section (overwriting existing examples)?"
+          )
+        ) {
+          return;
+        }
         btn.disabled = true;
+        const origText = btn.textContent;
+        btn.textContent = "Generating…";
         try {
           await flushPendingAutosaves();
-          const res = await api.generateSectionExamples(sectionId, true);
-          await callbacks.onReloadPaper(paperId);
-          showToast(`Generated ${res.generated_count} example(s) in section.`, "success");
+          const res = await api.generateSectionExamples(sectionId, onlyMissing);
+          if (state.currentPaper?.id === paperId) {
+            await callbacks.onReloadPaper(paperId);
+            const skipBit = res.skipped_count > 0 ? `, ${res.skipped_count} existing kept` : "";
+            showToast(`Generated ${res.generated_count} coherent example(s) in section${skipBit}.`, "success");
+          }
         } finally {
           btn.disabled = false;
+          btn.textContent = origText;
         }
         return;
       }
 
-      if (action === "generate-paper-examples") {
+      if (action === "generate-paper-examples" || action === "regenerate-paper-examples") {
+        const onlyMissing = action === "generate-paper-examples";
+        if (
+          !onlyMissing &&
+          !window.confirm(
+            "Regenerate coherent 1-3 sentence examples for ALL Parts across this paper (overwriting existing examples)?"
+          )
+        ) {
+          return;
+        }
         btn.disabled = true;
+        const origText = btn.textContent;
+        btn.textContent = "Generating…";
         try {
           await flushPendingAutosaves();
-          const res = await api.generatePaperExamples(paperId, true);
-          await callbacks.onReloadPaper(paperId);
-          showToast(`Generated ${res.generated_count} missing example(s).`, "success");
+          const res = await api.generatePaperExamples(paperId, onlyMissing);
+          if (state.currentPaper?.id === paperId) {
+            await callbacks.onReloadPaper(paperId);
+            const skipBit = res.skipped_count > 0 ? `, ${res.skipped_count} existing kept` : "";
+            showToast(`Generated ${res.generated_count} coherent example(s)${skipBit}.`, "success");
+          }
         } finally {
           btn.disabled = false;
+          btn.textContent = origText;
         }
         return;
       }
@@ -2708,20 +3182,26 @@ export function attachEditorEvents() {
         btn.textContent = "Grading…";
         try {
           await flushPendingAutosaves();
+          if (!state.currentPaper || state.currentPaper.id !== paperId) return;
           const found = findPartInPaper(state.currentPaper, partId);
           if (found && !(found.part.draft_text || "").trim()) {
             showToast("Write at least one sentence in this Part before grading accuracy.", "info");
             return;
           }
           const res = await api.checkPartAccuracy(partId, true);
+          if (!state.currentPaper || state.currentPaper.id !== paperId) return;
           if (res.part) {
             mergePartFromServer(partId, res.part);
             state.dismissedRedCritiques.delete(partId);
             state.openCritiques.add(partId);
             state.partEvaluations.delete(partId);
+            state.partRevisions.delete(partId);
             patchPartSubviews(partId);
             if (state.openHistory.has(partId)) {
               loadPartEvaluationHistory(partId, true);
+            }
+            if (state.openRevisions.has(partId)) {
+              loadPartRevisions(partId, true);
             }
             showToast(
               `Accuracy graded: ${(res.part.accuracy_status || "").toUpperCase()}`,
@@ -2729,8 +3209,10 @@ export function attachEditorEvents() {
             );
           }
         } finally {
-          btn.disabled = false;
-          btn.textContent = origText;
+          if (document.contains(btn)) {
+            btn.disabled = false;
+            btn.textContent = origText;
+          }
         }
         return;
       }
@@ -2764,121 +3246,154 @@ export function attachEditorEvents() {
         return;
       }
 
-      if (action === "insert-section-below") {
-        await flushPendingAutosaves();
-        const pos = Number(btn.dataset.position);
-        await api.createSection(paperId, {
-          title: `${pos + 1}. New Section`,
-          job: "",
-          position: pos,
-          init_children: true,
-        });
-        await callbacks.onReloadPaper(paperId);
-        await callbacks.onReloadPaperList();
-        return;
-      }
+      // Hierarchy CRUD & Reordering (all guarded against double-click re-entrancy)
+      const crudActions = new Set([
+        "insert-section-below",
+        "insert-paragraph-below",
+        "add-section",
+        "move-section",
+        "delete-section",
+        "add-paragraph",
+        "move-paragraph",
+        "delete-paragraph",
+        "add-part",
+        "insert-part-below",
+        "move-part",
+        "delete-part",
+        "delete-paper",
+      ]);
 
-      if (action === "insert-paragraph-below") {
-        await flushPendingAutosaves();
-        await api.createParagraph(Number(btn.dataset.sectionId), {
-          job: "",
-          position: Number(btn.dataset.position),
-          init_children: true,
-        });
-        await callbacks.onReloadPaper(paperId);
-        return;
-      }
+      if (crudActions.has(action)) {
+        if (
+          action === "delete-section" &&
+          !window.confirm("Delete this Section and all of its Paragraphs and Parts?")
+        ) {
+          return;
+        }
+        if (
+          action === "delete-paragraph" &&
+          !window.confirm("Delete this Paragraph and all of its Parts?")
+        ) {
+          return;
+        }
+        if (action === "delete-part" && !window.confirm("Delete this Part?")) {
+          return;
+        }
+        if (
+          action === "delete-paper" &&
+          !window.confirm(`Permanently delete "${state.currentPaper.title}"?`)
+        ) {
+          return;
+        }
 
-      // Hierarchy CRUD & Reordering
-      if (action === "add-section") {
-        await flushPendingAutosaves();
-        const nextNum = (state.currentPaper.sections || []).length + 1;
-        await api.createSection(paperId, {
-          title: `${nextNum}. New Section`,
-          job: "",
-          init_children: true,
-        });
-        await callbacks.onReloadPaper(paperId);
-        await callbacks.onReloadPaperList();
-        return;
-      }
+        btn.disabled = true;
+        try {
+          if (action === "delete-paper") {
+            discardPendingAutosaves();
+            clearAllCoachTimers();
+            await api.deletePaper(paperId);
+            await callbacks.onReloadPaperList(true);
+            return;
+          }
 
-      if (action === "move-section") {
-        await flushPendingAutosaves();
-        await api.moveSection(Number(btn.dataset.sectionId), btn.dataset.direction);
-        await callbacks.onReloadPaper(paperId);
+          if (action === "insert-section-below") {
+            await flushPendingAutosaves();
+            if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+            const pos = Number(btn.dataset.position);
+            await api.createSection(paperId, {
+              title: `${pos + 1}. New Section`,
+              job: "",
+              position: pos,
+              init_children: true,
+            });
+            await callbacks.onReloadPaper(paperId);
+            await callbacks.onReloadPaperList();
+          } else if (action === "insert-paragraph-below") {
+            await flushPendingAutosaves();
+            if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+            await api.createParagraph(Number(btn.dataset.sectionId), {
+              job: "",
+              position: Number(btn.dataset.position),
+              init_children: true,
+            });
+            await callbacks.onReloadPaper(paperId);
+          } else if (action === "add-section") {
+            await flushPendingAutosaves();
+            if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+            const nextNum = (state.currentPaper.sections || []).length + 1;
+            await api.createSection(paperId, {
+              title: `${nextNum}. New Section`,
+              job: "",
+              init_children: true,
+            });
+            await callbacks.onReloadPaper(paperId);
+            await callbacks.onReloadPaperList();
+          } else if (action === "move-section") {
+            await flushPendingAutosaves();
+            if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+            await api.moveSection(Number(btn.dataset.sectionId), btn.dataset.direction);
+            await callbacks.onReloadPaper(paperId);
+          } else if (action === "delete-section") {
+            await flushPendingAutosaves();
+            if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+            await api.deleteSection(Number(btn.dataset.sectionId));
+            await callbacks.onReloadPaper(paperId);
+            await callbacks.onReloadPaperList();
+          } else if (action === "add-paragraph") {
+            await flushPendingAutosaves();
+            if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+            await api.createParagraph(Number(btn.dataset.sectionId), {
+              job: "",
+              init_children: true,
+            });
+            await callbacks.onReloadPaper(paperId);
+          } else if (action === "move-paragraph") {
+            await flushPendingAutosaves();
+            if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+            await api.moveParagraph(Number(btn.dataset.paragraphId), btn.dataset.direction);
+            await callbacks.onReloadPaper(paperId);
+          } else if (action === "delete-paragraph") {
+            await flushPendingAutosaves();
+            if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+            await api.deleteParagraph(Number(btn.dataset.paragraphId));
+            await callbacks.onReloadPaper(paperId);
+          } else if (action === "add-part") {
+            await flushPendingAutosaves();
+            if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+            await api.createPart(Number(btn.dataset.paragraphId), { job: "" });
+            await callbacks.onReloadPaper(paperId);
+          } else if (action === "insert-part-below") {
+            await flushPendingAutosaves();
+            if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+            await api.createPart(Number(btn.dataset.paragraphId), {
+              job: "",
+              position: Number(btn.dataset.position),
+            });
+            await callbacks.onReloadPaper(paperId);
+          } else if (action === "move-part") {
+            await flushPendingAutosaves();
+            if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+            await api.movePart(Number(btn.dataset.partId), btn.dataset.direction);
+            await callbacks.onReloadPaper(paperId);
+          } else if (action === "delete-part") {
+            await flushPendingAutosaves();
+            if (!state.currentPaper || state.currentPaper.id !== paperId) return;
+            const delPartId = Number(btn.dataset.partId);
+            // Preserve neighboring focus target if deleting the currently focused Part.
+            if (state.focusedPartId === delPartId) {
+              const ordered = getOrderedPartRefs(state.currentPaper);
+              const delIdx = ordered.findIndex((r) => r.part.id === delPartId);
+              const neighbor =
+                delIdx >= 0 ? ordered[delIdx + 1] || ordered[delIdx - 1] || null : null;
+              state.focusedPartId = neighbor ? neighbor.part.id : null;
+            }
+            await api.deletePart(delPartId);
+            await callbacks.onReloadPaper(paperId);
+          }
+        } finally {
+          if (document.contains(btn)) btn.disabled = false;
+        }
         return;
-      }
-
-      if (action === "delete-section") {
-        if (!window.confirm("Delete this Section and all of its Paragraphs and Parts?")) return;
-        await flushPendingAutosaves();
-        await api.deleteSection(Number(btn.dataset.sectionId));
-        await callbacks.onReloadPaper(paperId);
-        await callbacks.onReloadPaperList();
-        return;
-      }
-
-      if (action === "add-paragraph") {
-        await flushPendingAutosaves();
-        await api.createParagraph(Number(btn.dataset.sectionId), { job: "", init_children: true });
-        await callbacks.onReloadPaper(paperId);
-        return;
-      }
-
-      if (action === "move-paragraph") {
-        await flushPendingAutosaves();
-        await api.moveParagraph(Number(btn.dataset.paragraphId), btn.dataset.direction);
-        await callbacks.onReloadPaper(paperId);
-        return;
-      }
-
-      if (action === "delete-paragraph") {
-        if (!window.confirm("Delete this Paragraph and all of its Parts?")) return;
-        await flushPendingAutosaves();
-        await api.deleteParagraph(Number(btn.dataset.paragraphId));
-        await callbacks.onReloadPaper(paperId);
-        return;
-      }
-
-      if (action === "add-part") {
-        await flushPendingAutosaves();
-        await api.createPart(Number(btn.dataset.paragraphId), { job: "" });
-        await callbacks.onReloadPaper(paperId);
-        return;
-      }
-
-      if (action === "insert-part-below") {
-        await flushPendingAutosaves();
-        await api.createPart(Number(btn.dataset.paragraphId), {
-          job: "",
-          position: Number(btn.dataset.position),
-        });
-        await callbacks.onReloadPaper(paperId);
-        return;
-      }
-
-      if (action === "move-part") {
-        await flushPendingAutosaves();
-        await api.movePart(Number(btn.dataset.partId), btn.dataset.direction);
-        await callbacks.onReloadPaper(paperId);
-        return;
-      }
-
-      if (action === "delete-part") {
-        if (!window.confirm("Delete this Part?")) return;
-        await flushPendingAutosaves();
-        await api.deletePart(Number(btn.dataset.partId));
-        await callbacks.onReloadPaper(paperId);
-        return;
-      }
-
-      if (action === "delete-paper") {
-        if (!window.confirm(`Permanently delete "${state.currentPaper.title}"?`)) return;
-        discardPendingAutosaves();
-        clearAllCoachTimers();
-        await api.deletePaper(paperId);
-        await callbacks.onReloadPaperList(true);
       }
     } catch (err) {
       showToast(err.message, "error");

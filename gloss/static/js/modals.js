@@ -11,25 +11,68 @@ let modalCallbacks = {
   onPaperCreated: async () => {},
   onPaperUpdated: async () => {},
   onSettingsUpdated: async () => {},
+  onJumpToPart: () => {},
+  onRunSweep: async () => {},
 };
+
+let modalGeneration = 0;
+let lastFocusedBeforeModal = null;
+let pointerDownOnBackdrop = false;
 
 export function configureModalCallbacks(cbs) {
   modalCallbacks = { ...modalCallbacks, ...cbs };
 }
 
+function getModalFocusableElements(card) {
+  if (!card) return [];
+  return Array.from(
+    card.querySelectorAll(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((el) => !el.classList.contains("hidden") && el.offsetParent !== null);
+}
+
 export function closeModal() {
+  modalGeneration += 1;
+  pointerDownOnBackdrop = false;
   const backdrop = document.getElementById("modal-backdrop");
   const card = document.getElementById("modal-card");
   if (backdrop) backdrop.classList.add("hidden");
   if (card) card.innerHTML = "";
+  const toRestore = lastFocusedBeforeModal;
+  lastFocusedBeforeModal = null;
+  if (toRestore && typeof toRestore.focus === "function" && document.contains(toRestore)) {
+    try {
+      toRestore.focus();
+    } catch {
+      // Ignore focus errors if element is no longer focusable.
+    }
+  }
 }
 
 function showModalHtml(innerHtml) {
   const backdrop = document.getElementById("modal-backdrop");
   const card = document.getElementById("modal-card");
   if (!backdrop || !card) return;
+  if (backdrop.classList.contains("hidden")) {
+    lastFocusedBeforeModal = document.activeElement;
+  }
+  modalGeneration += 1;
+  pointerDownOnBackdrop = false;
   card.innerHTML = innerHtml;
+  const heading = card.querySelector(".modal-title");
+  if (heading && !heading.id) {
+    heading.id = "modal-dialog-title";
+  }
   backdrop.classList.remove("hidden");
+  const focusables = getModalFocusableElements(card);
+  const firstInput = focusables.find((el) =>
+    ["INPUT", "SELECT", "TEXTAREA"].includes(el.tagName)
+  );
+  const focusTarget = firstInput || focusables[0] || card;
+  if (focusTarget && typeof focusTarget.focus === "function") {
+    focusTarget.focus();
+  }
 }
 
 function renderProviderOptions(selected) {
@@ -47,7 +90,15 @@ function renderProviderOptions(selected) {
 }
 
 export async function openSettingsModal() {
-  const settings = await api.getSettings();
+  const openToken = ++modalGeneration;
+  let settings;
+  try {
+    settings = await api.getSettings();
+  } catch (err) {
+    showToast(`Could not load settings: ${err.message}`, "error");
+    return;
+  }
+  if (openToken !== modalGeneration) return;
   state.settings = settings;
   const providers = settings.providers || {};
 
@@ -291,7 +342,11 @@ export async function openSettingsModal() {
     }
   }
 
+  const settingsForm = document.getElementById("settings-form");
+  const modalGenAtOpen = modalGeneration;
+
   document.getElementById("test-lib-conn-btn")?.addEventListener("click", async (ev) => {
+    if (settingsForm && !settingsForm.reportValidity()) return;
     const btn = ev.currentTarget;
     btn.disabled = true;
     const orig = btn.textContent;
@@ -306,21 +361,26 @@ export async function openSettingsModal() {
       await modalCallbacks.onSettingsUpdated();
       showToast(`Library connection failed: ${err.message}`, "error");
     } finally {
-      btn.disabled = false;
-      btn.textContent = orig;
+      if (modalGenAtOpen === modalGeneration && document.contains(btn)) {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
     }
   });
 
-  document.getElementById("settings-form")?.addEventListener("submit", async (ev) => {
+  settingsForm?.addEventListener("submit", async (ev) => {
     ev.preventDefault();
+    const submitBtn = settingsForm.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
     try {
       const updated = await api.updateSettings(collectPatch());
       state.settings = updated;
       await modalCallbacks.onSettingsUpdated();
-      closeModal();
+      if (modalGenAtOpen === modalGeneration) closeModal();
       showToast("Settings saved.", "success");
     } catch (err) {
       showToast(err.message, "error");
+      if (submitBtn && document.contains(submitBtn)) submitBtn.disabled = false;
     }
   });
 }
@@ -351,8 +411,11 @@ export function openNewPaperModal() {
     </form>
   `);
 
-  document.getElementById("new-paper-form")?.addEventListener("submit", async (ev) => {
+  const form = document.getElementById("new-paper-form");
+  form?.addEventListener("submit", async (ev) => {
     ev.preventDefault();
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
     try {
       const created = await api.createPaper({
         title: document.getElementById("new-paper-title").value.trim(),
@@ -365,6 +428,7 @@ export function openNewPaperModal() {
       showToast("Created new paper.", "success");
     } catch (err) {
       showToast(err.message, "error");
+      if (submitBtn && document.contains(submitBtn)) submitBtn.disabled = false;
     }
   });
 }
@@ -426,8 +490,11 @@ Job: Reconstruct Newton's water-bucket argument against Descartes's local-motion
     reader.readAsText(file);
   });
 
-  document.getElementById("import-outline-form")?.addEventListener("submit", async (ev) => {
+  const importForm = document.getElementById("import-outline-form");
+  importForm?.addEventListener("submit", async (ev) => {
     ev.preventDefault();
+    const submitBtn = importForm.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
     try {
       const imported = await api.importOutline({
         format: document.getElementById("import-format").value,
@@ -438,6 +505,7 @@ Job: Reconstruct Newton's water-bucket argument against Descartes's local-motion
       showToast(`Imported "${imported.title}".`, "success");
     } catch (err) {
       showToast(err.message, "error");
+      if (submitBtn && document.contains(submitBtn)) submitBtn.disabled = false;
     }
   });
 }
@@ -572,6 +640,8 @@ II. Maudlin's Metric Essentialism
   `);
 
   let cachedPreview = null;
+  let previewReqToken = 0;
+  const modalGenAtOpen = modalGeneration;
 
   const rawArea = document.getElementById("parse-raw-text");
   const modeSel = document.getElementById("parse-mode");
@@ -581,8 +651,13 @@ II. Maudlin's Metric Essentialism
   const applyBtn = document.getElementById("parse-apply-btn");
 
   const invalidatePreview = () => {
+    previewReqToken += 1;
     cachedPreview = null;
     if (applyBtn) applyBtn.disabled = true;
+    if (previewBox) {
+      previewBox.innerHTML = "";
+      previewBox.classList.add("hidden");
+    }
   };
 
   rawArea?.addEventListener("input", invalidatePreview);
@@ -607,6 +682,7 @@ II. Maudlin's Metric Essentialism
       showToast("Paste raw outline notes before previewing.", "info");
       return;
     }
+    const reqToken = ++previewReqToken;
     previewBtn.disabled = true;
     const orig = previewBtn.textContent;
     previewBtn.textContent = "Parsing…";
@@ -617,6 +693,9 @@ II. Maudlin's Metric Essentialism
         strategy: stratSel ? stratSel.value : "append",
         apply: false,
       });
+      if (reqToken !== previewReqToken || modalGenAtOpen !== modalGeneration) {
+        return;
+      }
       cachedPreview = res;
       if (previewBox) {
         previewBox.innerHTML = renderParsedOutlinePreviewHtml(res);
@@ -624,10 +703,14 @@ II. Maudlin's Metric Essentialism
       }
       if (applyBtn) applyBtn.disabled = false;
     } catch (err) {
-      showToast(`Parse preview failed: ${err.message}`, "error");
+      if (reqToken === previewReqToken && modalGenAtOpen === modalGeneration) {
+        showToast(`Parse preview failed: ${err.message}`, "error");
+      }
     } finally {
-      previewBtn.disabled = false;
-      previewBtn.textContent = orig;
+      if (modalGenAtOpen === modalGeneration && document.contains(previewBtn)) {
+        previewBtn.disabled = false;
+        previewBtn.textContent = orig;
+      }
     }
   });
 
@@ -674,10 +757,12 @@ II. Maudlin's Metric Essentialism
 }
 
 export async function openTemplatePickerModal() {
+  const openToken = ++modalGeneration;
   let templates = state.templates || [];
   let defaultId = "hole_argument";
   try {
     const res = await api.listTemplates();
+    if (openToken !== modalGeneration) return;
     templates = res.templates || [];
     defaultId = res.default_template || defaultId;
     state.templates = templates;
@@ -764,17 +849,328 @@ export async function openTemplatePickerModal() {
   });
 }
 
+function renderDiagnosticsBodyHtml(diag) {
+  const counts = diag.issue_counts || {};
+  const totals = diag.totals || {};
+  const health = diag.health || "warning";
+  const healthMeta = {
+    clean: { label: "Argument Chain Clean", cls: "diag-health-clean" },
+    warning: { label: "Needs Attention", cls: "diag-health-warning" },
+    blocked: { label: "Blocked by Red Accuracy", cls: "diag-health-blocked" },
+  };
+  const hm = Object.hasOwn(healthMeta, health) ? healthMeta[health] : healthMeta.warning;
+
+  const renderSection = (title, badgeCount, badgeCls, itemsHtml, emptyMsg) => `
+    <div class="diag-section">
+      <div class="diag-section-head">
+        <span class="diag-section-title">${escapeHtml(title)}</span>
+        <span class="diag-count-pill ${badgeCount > 0 ? badgeCls : "ok"}">${badgeCount}</span>
+      </div>
+      ${
+        badgeCount > 0
+          ? `<div class="diag-items-list">${itemsHtml}</div>`
+          : `<div class="diag-empty-ok">${escapeHtml(emptyMsg)}</div>`
+      }
+    </div>
+  `;
+
+  const blockers = diag.accuracy_blockers || [];
+  const blockersHtml = blockers
+    .map(
+      (b) => `
+      <div class="diag-item severity-${escapeHtml(b.severity || "yellow")}">
+        <div class="diag-item-main">
+          <div class="diag-item-head">
+            <span class="grade-dot ${escapeHtml(b.severity || "yellow")}"></span>
+            <strong>Part ${escapeHtml(b.code)}</strong>
+            <span class="diag-tag">${escapeHtml(String(b.severity || "").toUpperCase())}</span>
+            ${b.accuracy_stale ? `<span class="diag-tag stale">edited</span>` : ""}
+          </div>
+          <div class="diag-item-text">${escapeHtml(b.accuracy_summary || b.job || "")}</div>
+        </div>
+        <button class="btn btn-light diag-jump-btn" type="button" data-diag-jump-part="${
+          b.part_id
+        }">Jump</button>
+      </div>`
+    )
+    .join("");
+
+  const overBudget = diag.over_budget_parts || [];
+  const overHtml = overBudget
+    .map(
+      (p) => `
+      <div class="diag-item">
+        <div class="diag-item-main">
+          <div class="diag-item-head">
+            <strong>Part ${escapeHtml(p.code)}</strong>
+            <span class="diag-tag warn">${p.sentence_count} sentences (+${p.excess_sentences} over 3)</span>
+          </div>
+          <div class="diag-item-text">${escapeHtml(p.job || p.draft_excerpt || "")}</div>
+        </div>
+        <button class="btn btn-light diag-jump-btn" type="button" data-diag-jump-part="${
+          p.part_id
+        }">Jump</button>
+      </div>`
+    )
+    .join("");
+
+  const staleParts = diag.stale_accuracy_parts || [];
+  const staleHtml = staleParts
+    .map(
+      (p) => `
+      <div class="diag-item">
+        <div class="diag-item-main">
+          <div class="diag-item-head">
+            <span class="grade-dot ${escapeHtml(p.accuracy_status || "ungraded")}"></span>
+            <strong>Part ${escapeHtml(p.code)}</strong>
+            <span class="diag-tag">${
+              p.reason === "edited_since_grade" ? "Hash dirty since last grade" : "Never graded"
+            }</span>
+          </div>
+          <div class="diag-item-text">${escapeHtml(p.job || "(no job stated)")}</div>
+        </div>
+        <button class="btn btn-light diag-jump-btn" type="button" data-diag-jump-part="${
+          p.part_id
+        }">Jump</button>
+      </div>`
+    )
+    .join("");
+
+  const unverified = diag.unverified_quote_parts || [];
+  const unverifiedHtml = unverified
+    .map((p) => {
+      const qList = (p.unverified_quotes || [])
+        .map(
+          (q) =>
+            `<div class="diag-quote-line"><span class="quote-badge ${escapeHtml(
+              q.status || "unverified"
+            )}">${escapeHtml(String(q.status || "unverified").replace(/_/g, " "))}</span> &ldquo;${escapeHtml(
+              (q.quote || "").slice(0, 95)
+            )}${(q.quote || "").length > 95 ? "…" : ""}&rdquo;</div>`
+        )
+        .join("");
+      return `
+        <div class="diag-item">
+          <div class="diag-item-main">
+            <div class="diag-item-head">
+              <strong>Part ${escapeHtml(p.code)}</strong>
+              <span class="diag-tag warn">${p.unverified_count}/${p.total_quotes} quote(s) unverified</span>
+            </div>
+            ${qList}
+          </div>
+          <button class="btn btn-light diag-jump-btn" type="button" data-diag-jump-part="${
+            p.part_id
+          }">Jump</button>
+        </div>`;
+    })
+    .join("");
+
+  const incompleteParas = diag.incomplete_paragraphs || [];
+  const incompleteHtml = incompleteParas
+    .map(
+      (p) => `
+      <div class="diag-item">
+        <div class="diag-item-main">
+          <div class="diag-item-head">
+            <strong>&para; ${escapeHtml(p.code)}</strong>
+            <span class="diag-tag">${escapeHtml(String(p.rollup_state || "not_started").replace(/_/g, " "))}</span>
+            <span class="diag-meta-muted">${p.satisfied_parts}/${p.total_parts} satisfied &middot; ${
+        p.drafted_parts
+      }/${p.total_parts} drafted</span>
+          </div>
+          <div class="diag-item-text">${escapeHtml(p.job || p.section_title || "")}</div>
+        </div>
+        ${
+          p.first_part_id
+            ? `<button class="btn btn-light diag-jump-btn" type="button" data-diag-jump-part="${p.first_part_id}">Jump</button>`
+            : ""
+        }
+      </div>`
+    )
+    .join("");
+
+  return `
+    <div class="diag-summary-banner ${hm.cls}">
+      <div>
+        <div class="diag-health-label">${escapeHtml(hm.label)}</div>
+        <div class="diag-totals-line">
+          ${totals.sections || 0} Sections &middot; ${totals.paragraphs || 0} Paragraphs &middot;
+          ${totals.drafted_parts || 0}/${totals.parts || 0} Drafted Parts &middot;
+          ${totals.green_parts || 0} Green / ${totals.yellow_parts || 0} Yellow / ${
+    totals.red_parts || 0
+  } Red
+        </div>
+      </div>
+      <div class="diag-export-pill ${diag.ready_to_export ? "ready" : "not-ready"}">
+        ${diag.ready_to_export ? "Ready to Export" : `${counts.total_issues || 0} Issue(s) Open`}
+      </div>
+    </div>
+
+    <div class="diag-scroll-body">
+      ${renderSection(
+        "Red & Yellow Accuracy Blockers",
+        blockers.length,
+        (counts.red_blockers || 0) > 0 ? "danger" : "warn",
+        blockersHtml,
+        "No Red or Yellow accuracy blockers."
+      )}
+      ${renderSection(
+        "Parts Over 3-Sentence Budget",
+        overBudget.length,
+        "warn",
+        overHtml,
+        "All Parts stay within the 1–3 sentence target."
+      )}
+      ${renderSection(
+        "Stale / Ungraded Drafted Parts",
+        staleParts.length,
+        "warn",
+        staleHtml,
+        "All drafted Parts match their latest frontier accuracy hash."
+      )}
+      ${renderSection(
+        "Direct Quotations Lacking Verified PDF Library Matches",
+        unverified.length,
+        "warn",
+        unverifiedHtml,
+        "No unverified direct quotations detected."
+      )}
+      ${renderSection(
+        "Paragraphs with Incomplete Job Rollup",
+        incompleteParas.length,
+        "warn",
+        incompleteHtml,
+        "All Paragraphs satisfy their stated Paragraph Job."
+      )}
+    </div>
+  `;
+}
+
+export async function openDiagnosticsModal() {
+  const paper = state.currentPaper;
+  if (!paper) {
+    showToast("Open or create a paper to inspect argument-chain diagnostics.", "info");
+    return;
+  }
+  const paperId = paper.id;
+
+  showModalHtml(`
+    <div class="modal-header">
+      <h2 class="modal-title">Argument-Chain Diagnostics &mdash; ${escapeHtml(paper.title)}</h2>
+      <button class="icon-btn" type="button" data-modal-close>&times;</button>
+    </div>
+    <div id="diagnostics-modal-body" class="diag-loading-state">
+      Analyzing sentence budgets, accuracy hashes, direct quotes, and paragraph rollups&hellip;
+    </div>
+    <div class="modal-footer">
+      <button id="diag-refresh-btn" class="btn btn-light" type="button">Refresh</button>
+      <button id="diag-sweep-btn" class="btn btn-primary" type="button">Grade Stale Parts</button>
+      <button class="btn btn-light" type="button" data-modal-close>Close</button>
+    </div>
+  `);
+
+  const modalGenAtOpen = modalGeneration;
+
+  const loadDiagnostics = async () => {
+    const bodyEl = document.getElementById("diagnostics-modal-body");
+    try {
+      await flushPendingAutosaves();
+      const diag = await api.getPaperDiagnostics(paperId);
+      if (modalGenAtOpen !== modalGeneration) return;
+      if (bodyEl) {
+        bodyEl.className = "diag-modal-body";
+        bodyEl.innerHTML = renderDiagnosticsBodyHtml(diag);
+      }
+    } catch (err) {
+      if (modalGenAtOpen !== modalGeneration) return;
+      if (bodyEl) {
+        bodyEl.innerHTML = `<div class="diag-error">${escapeHtml(err.message)}</div>`;
+      }
+      showToast(`Diagnostics failed: ${err.message}`, "error");
+    }
+  };
+
+  await loadDiagnostics();
+
+  const bodyContainer = document.getElementById("diagnostics-modal-body");
+  bodyContainer?.addEventListener("click", (ev) => {
+    const jumpBtn = ev.target.closest("[data-diag-jump-part]");
+    if (jumpBtn) {
+      const partId = Number(jumpBtn.dataset.diagJumpPart);
+      closeModal();
+      modalCallbacks.onJumpToPart(partId);
+    }
+  });
+
+  document.getElementById("diag-refresh-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      await loadDiagnostics();
+    } finally {
+      if (modalGenAtOpen === modalGeneration && document.contains(btn)) btn.disabled = false;
+    }
+  });
+
+  document.getElementById("diag-sweep-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    const orig = btn.textContent;
+    btn.textContent = "Grading…";
+    try {
+      await modalCallbacks.onRunSweep(paperId);
+      if (modalGenAtOpen === modalGeneration) {
+        await loadDiagnostics();
+      }
+    } finally {
+      if (modalGenAtOpen === modalGeneration && document.contains(btn)) {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    }
+  });
+}
+
 export function attachModalEvents() {
   const backdrop = document.getElementById("modal-backdrop");
   if (!backdrop) return;
+  backdrop.addEventListener("mousedown", (ev) => {
+    pointerDownOnBackdrop = ev.target === backdrop;
+  });
   backdrop.addEventListener("click", (ev) => {
-    if (ev.target === backdrop || ev.target.closest("[data-modal-close]")) {
+    if (ev.target.closest("[data-modal-close]")) {
+      closeModal();
+      return;
+    }
+    if (ev.target === backdrop && pointerDownOnBackdrop) {
       closeModal();
     }
+    pointerDownOnBackdrop = false;
   });
   window.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && !backdrop.classList.contains("hidden")) {
+    if (backdrop.classList.contains("hidden")) return;
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
       closeModal();
+      return;
+    }
+    if (ev.key === "Tab") {
+      const card = document.getElementById("modal-card");
+      const focusables = getModalFocusableElements(card);
+      if (focusables.length === 0) {
+        ev.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (ev.shiftKey && (document.activeElement === first || !card.contains(document.activeElement))) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && document.activeElement === last) {
+        ev.preventDefault();
+        first.focus();
+      }
     }
   });
 }

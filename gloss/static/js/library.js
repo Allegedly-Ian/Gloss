@@ -24,6 +24,7 @@ let lastPreviewResult = null;
 let lastBrowseDocsOutput = "";
 let lastDocInfoOutput = "";
 let lastVerifyOutput = null;
+let attachedRenderToken = 0;
 
 const browseForm = {
   docQuery: "",
@@ -41,6 +42,16 @@ const browseForm = {
   suggestQuery: "",
   suggestTerms: "",
 };
+
+export function resetLibraryPaperState() {
+  lastPreviewResult = null;
+  lastVerifyOutput = null;
+  browseForm.suggestQuery = "";
+  browseForm.suggestTerms = "";
+  browseForm.verifyQuote = "";
+  browseForm.verifyPage = "";
+  attachedRenderToken += 1;
+}
 
 function renderDocsOutputHtml() {
   const parts = [];
@@ -78,12 +89,16 @@ function renderPreviewOutputHtml() {
 
 function renderVerifyOutputHtml() {
   if (!lastVerifyOutput) return "";
+  const matchType =
+    typeof lastVerifyOutput.match_type === "string" && lastVerifyOutput.match_type.trim()
+      ? lastVerifyOutput.match_type.trim()
+      : "unverified";
   return `<div class="reading-card" style="margin-top: 10px;">
     <div>
-      <span class="quote-badge ${escapeHtml(lastVerifyOutput.match_type)}">${escapeHtml(
-    lastVerifyOutput.match_type.replace("_", " ")
+      <span class="quote-badge ${escapeHtml(matchType)}">${escapeHtml(
+    matchType.replace(/_/g, " ")
   )}</span>
-      <strong>${escapeHtml(lastVerifyOutput.doc_id)}</strong>
+      <strong>${escapeHtml(lastVerifyOutput.doc_id || "")}</strong>
       ${lastVerifyOutput.page ? `(p. ${escapeHtml(lastVerifyOutput.page)})` : ""}
     </div>
     <pre class="reading-extract-pre">${escapeHtml(lastVerifyOutput.detail || "")}</pre>
@@ -321,6 +336,7 @@ export function openLibraryVerifyQuote(docId, quote) {
 
 async function runSuggestReadingsInDrawer(partId) {
   if (!partId || !state.currentPaper) return;
+  const ownerPaperId = state.currentPaper.id;
   const prev = state.partSuggestedReadings.get(partId) || {};
   state.partSuggestedReadings.set(partId, {
     ...prev,
@@ -337,6 +353,7 @@ async function runSuggestReadingsInDrawer(partId) {
     if (browseForm.suggestQuery.trim()) payload.query = browseForm.suggestQuery.trim();
     if (browseForm.suggestTerms.trim()) payload.terms = browseForm.suggestTerms.trim();
     const res = await api.suggestPartReadings(partId, payload);
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
     state.partSuggestedReadings.set(partId, {
       loading: false,
       open: true,
@@ -344,6 +361,7 @@ async function runSuggestReadingsInDrawer(partId) {
       error: null,
     });
   } catch (err) {
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
     state.partSuggestedReadings.set(partId, {
       loading: false,
       open: true,
@@ -406,16 +424,34 @@ async function renderAttachedReadingsTab() {
     return;
   }
 
+  const reqToken = ++attachedRenderToken;
+  const expectedPaperId = paper.id;
+  const expectedFilterPartId = state.filterPartId;
   let readings = paper.readings || [];
   let filterBanner = "";
 
-  if (state.filterPartId) {
-    const foundPart = findPartInPaper(paper, state.filterPartId);
+  if (expectedFilterPartId) {
+    const foundPart = findPartInPaper(paper, expectedFilterPartId);
     if (foundPart) {
       try {
-        const res = await api.listReadings(paper.id, state.filterPartId);
+        const res = await api.listReadings(paper.id, expectedFilterPartId);
+        if (
+          reqToken !== attachedRenderToken ||
+          !state.currentPaper ||
+          state.currentPaper.id !== expectedPaperId ||
+          state.filterPartId !== expectedFilterPartId
+        ) {
+          return;
+        }
         readings = res.readings || [];
       } catch {
+        if (
+          reqToken !== attachedRenderToken ||
+          !state.currentPaper ||
+          state.currentPaper.id !== expectedPaperId
+        ) {
+          return;
+        }
         readings = paper.readings || [];
       }
       filterBanner = `
@@ -788,7 +824,10 @@ export function attachLibraryEvents() {
     }
     if (target.dataset.libAction === "rebind-scope") {
       const readingId = Number(target.dataset.readingId);
+      const existing = (state.currentPaper?.readings || []).find((r) => r.id === readingId);
+      const prevValue = existing ? `${existing.scope_type}:${existing.scope_id}` : "";
       const [scope_type, rawId] = target.value.split(":");
+      target.disabled = true;
       try {
         await api.updateReading(readingId, {
           scope_type,
@@ -797,7 +836,10 @@ export function attachLibraryEvents() {
         await libCallbacks.onPaperReadingsChanged();
         showToast("Updated reading scope.", "success");
       } catch (err) {
+        if (prevValue) target.value = prevValue;
         showToast(err.message, "error");
+      } finally {
+        target.disabled = false;
       }
     }
   });
@@ -848,7 +890,6 @@ export function attachLibraryEvents() {
         try {
           await api.refreshReading(readingId);
           await libCallbacks.onPaperReadingsChanged();
-          await renderAttachedReadingsTab();
           showToast("Refreshed extract from PDF Library.", "success");
         } finally {
           actBtn.disabled = false;
@@ -859,10 +900,14 @@ export function attachLibraryEvents() {
 
       if (act === "delete-reading") {
         const readingId = Number(actBtn.dataset.readingId);
-        await api.deleteReading(readingId);
-        await libCallbacks.onPaperReadingsChanged();
-        await renderAttachedReadingsTab();
-        showToast("Detached reading extract.", "info");
+        actBtn.disabled = true;
+        try {
+          await api.deleteReading(readingId);
+          await libCallbacks.onPaperReadingsChanged();
+          showToast("Detached reading extract.", "info");
+        } finally {
+          actBtn.disabled = false;
+        }
         return;
       }
 
@@ -935,8 +980,20 @@ export function attachLibraryEvents() {
         ).trim();
         browseForm.pagesStart = startRaw || "1";
         browseForm.pagesEnd = endRaw;
+        if (!doc_id) {
+          showToast("Enter a doc_id first.", "info");
+          return;
+        }
         const start_page = Number(browseForm.pagesStart);
         const end_page = endRaw ? Number(endRaw) : null;
+        if (!Number.isInteger(start_page) || start_page < 1) {
+          showToast("Start Page must be a positive whole number.", "error");
+          return;
+        }
+        if (end_page !== null && (!Number.isInteger(end_page) || end_page < start_page)) {
+          showToast("End Page must be a whole number >= Start Page.", "error");
+          return;
+        }
         state.selectedLibraryDoc = { doc_id, doc_title: rawTitle };
 
         actBtn.disabled = true;
@@ -957,9 +1014,8 @@ export function attachLibraryEvents() {
               end_page,
               pull: true,
             });
-            await libCallbacks.onPaperReadingsChanged();
             state.libraryTab = "attached";
-            await renderLibraryDrawer();
+            await libCallbacks.onPaperReadingsChanged();
             showToast("Pulled & attached page range extract.", "success");
           }
         } finally {
@@ -999,7 +1055,15 @@ export function attachLibraryEvents() {
         browseForm.concTerms = terms;
         browseForm.concContext = ctxRaw || "1";
         browseForm.concPages = pages;
+        if (!doc_id || !terms) {
+          showToast("Enter both a doc_id and concordance terms.", "info");
+          return;
+        }
         const context = Number(browseForm.concContext);
+        if (!Number.isInteger(context) || context < 0 || context > 20) {
+          showToast("Surrounding sentences must be a whole number from 0 to 20.", "error");
+          return;
+        }
         state.selectedLibraryDoc = { doc_id, doc_title: rawTitle };
 
         actBtn.disabled = true;
@@ -1021,9 +1085,8 @@ export function attachLibraryEvents() {
               pages,
               pull: true,
             });
-            await libCallbacks.onPaperReadingsChanged();
             state.libraryTab = "attached";
-            await renderLibraryDrawer();
+            await libCallbacks.onPaperReadingsChanged();
             showToast("Pulled & attached concordance extract.", "success");
           }
         } finally {
@@ -1055,6 +1118,10 @@ export function attachLibraryEvents() {
         browseForm.searchDocId = rawSearchDoc;
         browseForm.searchDocIdEdited = true;
         browseForm.searchFolder = folder;
+        if (!query) {
+          showToast("Enter a search query first.", "info");
+          return;
+        }
 
         actBtn.disabled = true;
         try {
@@ -1074,9 +1141,8 @@ export function attachLibraryEvents() {
               folder,
               pull: true,
             });
-            await libCallbacks.onPaperReadingsChanged();
             state.libraryTab = "attached";
-            await renderLibraryDrawer();
+            await libCallbacks.onPaperReadingsChanged();
             showToast("Pulled & attached search extract.", "success");
           }
         } finally {
@@ -1154,7 +1220,15 @@ export function attachLibraryEvents() {
           browseForm.verifyPage ??
           ""
         ).trim();
+        if (!doc_id || !quote) {
+          showToast("Enter both a doc_id and a direct quotation to verify.", "info");
+          return;
+        }
         const page = pageRaw ? Number(pageRaw) : null;
+        if (page !== null && (!Number.isInteger(page) || page < 1)) {
+          showToast("Page hint must be a positive whole number.", "error");
+          return;
+        }
         state.selectedLibraryDoc = { ...state.selectedLibraryDoc, doc_id };
         browseForm.verifyQuote = quote;
         browseForm.verifyPage = pageRaw;

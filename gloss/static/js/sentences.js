@@ -59,15 +59,15 @@ const MID_SENTENCE_CONTINUATION_CHARS = new Set([
 const CLOSING_TRAILERS = new Set(['"', "'", "\u201d", "\u2019", ")", "]", "}"]);
 const BOUNDARY_PUNCTUATION = new Set([".", "?", "!", ";", ":", "\u2014"]);
 
-const ALNUM_RE = /[A-Za-z0-9]/;
-const ALNUM_CHAR_RE = /^[A-Za-z0-9]$/;
+const ALNUM_RE = /[\p{L}\p{N}]/u;
+const ALNUM_CHAR_RE = /^[\p{L}\p{N}]$/u;
 const ALPHA_DOTTED_TOKEN_RE = /^[A-Za-z]+(?:\.[A-Za-z]+)*$/;
 const MULTI_DOT_ALPHA_ABBREV_RE = /^[A-Za-z]+(?:\.[A-Za-z]+)+$/;
 const INTERNAL_ABBREV_CONT_RE = /^[A-Za-z]+\./;
 const DIGIT_RE = /^[0-9]$/;
-const UPPER_RE = /^[A-Z]$/;
-const LOWER_RE = /^[a-z]$/;
-const NEXT_WORD_RE = /^([A-Za-z]+(?:\.[A-Za-z]+)*\.?)/;
+const UPPER_RE = /^\p{Lu}$/u;
+const LOWER_RE = /^\p{Ll}$/u;
+const NEXT_WORD_RE = /^(\p{L}+(?:\.\p{L}+)*\.?)/u;
 const ROMAN_NUMERAL_WITH_I_RE = /^[IVXLCDM]+$/;
 const ROMAN_NUMERAL_NO_SINGLE_I_RE = /^(?:[VXLCDM][IVXLCDM]*|I[IVXLCDM]+)$/;
 
@@ -295,11 +295,18 @@ export function countAcademicSentences(text) {
               if (
                 !afterA ||
                 LOWER_RE.test(afterA[0]) ||
+                afterA[0] === "." ||
+                afterA[0] === "?" ||
+                afterA[0] === "!" ||
                 afterA[0] === "," ||
                 afterA[0] === ";" ||
                 afterA[0] === ":" ||
                 afterA[0] === ")" ||
-                afterA[0] === "]"
+                afterA[0] === "]" ||
+                afterA[0] === '"' ||
+                afterA[0] === "'" ||
+                afterA[0] === "\u201d" ||
+                afterA[0] === "\u2019"
               ) {
                 parenDepth = tempDepth;
                 i = endIdx;
@@ -346,7 +353,7 @@ export function countAcademicSentences(text) {
         }
 
         // 9. Single uppercase initial like "W." in "W. V. O. Quine" or "T. Maudlin".
-        if (token.length === 1 && UPPER_RE.test(token)) {
+        if (!hasClosingTrailer && token.length === 1 && UPPER_RE.test(token)) {
           if (rest.length >= 2 && UPPER_RE.test(rest[0]) && rest[1] === ".") {
             parenDepth = tempDepth;
             i = endIdx;
@@ -415,13 +422,22 @@ export function countAcademicSentences(text) {
  * Returns true if the latest edit inserted a sentence or clause boundary punctuation mark
  * (`.`, `?`, `!`, `;`, `:`, `—`) so real-time coaching fires immediately without debounce.
  */
-export function isBoundaryTrigger(insertedData, currentValue, cursorOffset) {
-  if (insertedData && insertedData.length > 0) {
+export function isBoundaryTrigger(insertedData, currentValue, cursorOffset, inputType = "") {
+  if (inputType && /^(?:delete|history)/i.test(inputType)) {
+    return false;
+  }
+  if (typeof insertedData === "string" && insertedData.length > 0) {
     for (const ch of insertedData) {
       if (BOUNDARY_PUNCTUATION.has(ch)) return true;
     }
+    return false;
   }
-  if (typeof cursorOffset === "number" && cursorOffset > 0) {
+  if (
+    inputType &&
+    /^insert/i.test(inputType) &&
+    typeof cursorOffset === "number" &&
+    cursorOffset > 0
+  ) {
     const prevChar = currentValue[cursorOffset - 1];
     if (BOUNDARY_PUNCTUATION.has(prevChar)) return true;
   }

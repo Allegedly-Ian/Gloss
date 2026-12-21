@@ -9,12 +9,16 @@ import { escapeHtml, extractDirectQuotes, flushPendingAutosaves, state } from ".
 function formatLocator(raw) {
   const clean = String(raw || "").trim().replace(/\s+/g, " ");
   if (!clean) return "";
-  if (/^\d+(?:\s*[-\u2013]\s*\d+)?$/.test(clean)) {
-    return clean.includes("-") || clean.includes("\u2013") ? `pp. ${clean}` : `p. ${clean}`;
+  if (/^\d+$/.test(clean)) {
+    return `p. ${clean}`;
   }
-  const dup = clean.match(/^pp?\.\s*(\d+)\s*[-\u2013]\s*(\d+)$/i);
-  if (dup && dup[1] === dup[2]) {
-    return `p. ${dup[1]}`;
+  const bareRange = clean.match(/^(\d+)\s*[-\u2013\u2014]\s*(\d+)$/);
+  if (bareRange) {
+    return bareRange[1] === bareRange[2] ? `p. ${bareRange[1]}` : `pp. ${clean}`;
+  }
+  const dup = clean.match(/^(printed\s+)?pp?\.\s*(\d+)\s*[-\u2013\u2014]\s*(\d+)$/i);
+  if (dup && dup[2] === dup[3]) {
+    return `${dup[1] || ""}p. ${dup[2]}`;
   }
   return clean;
 }
@@ -42,11 +46,17 @@ function createFootnoteCollector(paper) {
       .replace(/[()[\],.:;]+/g, " ")
       .replace(/\s+/g, " ")
       .trim();
-    const l = formatLocator(loc)
-      .toLowerCase()
+    const rawLoc = String(loc || "")
+      .trim()
+      .replace(/\s+/g, " ")
       .replace(/^printed\s+/i, "")
-      .replace(/\bp\.(\d)/g, "p. $1")
-      .replace(/\bpp\.(\d)/g, "pp. $1")
+      .trim()
+      .replace(/(\d)\s*[-\u2013\u2014]\s*(\d)/g, "$1-$2")
+      .replace(/\bp\.(\d)/gi, "p. $1")
+      .replace(/\bpp\.(\d)/gi, "pp. $1");
+    const l = formatLocator(rawLoc)
+      .toLowerCase()
+      .replace(/^p\.\s*(\d+-\d+)$/, "pp. $1")
       .replace(/\s+/g, " ")
       .trim();
     return `${s}||${l}`;
@@ -375,10 +385,17 @@ export function renderManuscriptPreview() {
 
       if (paraBlocks.length > 0 || includePlaceholders) {
         anyContent = true;
+        let secRefHtml = "";
+        if (footnotes && !attachedSecScope) {
+          const secNums = footnotes.collectForScope("section", sec.id);
+          if (secNums.length > 0) {
+            secRefHtml = `<p class="ms-paragraph">References${footnotes.renderMarkers(secNums)}</p>`;
+          }
+        }
         html.push(
           `<section class="ms-section"><h2 class="ms-section-title">${escapeHtml(
             sec.title || "Untitled Section"
-          )}</h2>${paraBlocks.join("")}</section>`
+          )}</h2>${paraBlocks.join("")}${secRefHtml}</section>`
         );
       }
     }

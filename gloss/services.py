@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import threading
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from .db import Database, NotFoundError, ValidationError, utc_now_iso
 from .library_mcp import (
@@ -12,6 +12,7 @@ from .library_mcp import (
     LibraryConfigError,
     LibraryError,
     LibraryMCPClient,
+    LibraryToolError,
     interpret_verify_quote_result,
 )
 from .llm import (
@@ -65,8 +66,10 @@ Return ONLY a JSON object with these fields:
 }"""
 
 EXAMPLE_SYSTEM_PROMPT = """You are an expert academic philosopher drafting an illustrative 1-to-3 sentence example ('what this Part might sound like') for a structured paper outline in Gloss.
-Stay strictly within THIS Part's assigned job—do not pre-empt later sibling Parts in the same paragraph.
-Write clear, publication-grade analytic philosophy prose (1 to 3 sentences total).
+RULES:
+1. Stay strictly within THIS Part's assigned job—do not repeat material already covered by earlier sibling Parts or pre-empt later sibling Parts in the same paragraph.
+2. Maintain seamless conceptual, terminological, and stylistic coherence with the enclosing Section, neighboring Paragraphs, and already-written/generated sibling Part examples so the paragraph and section read as a unified philosophical argument.
+3. Write clear, publication-grade analytic philosophy prose (1 to 3 sentences total).
 Return ONLY a JSON object: {"example_text": "..."}."""
 
 ACCURACY_SYSTEM_PROMPT = """You are an exacting philosophical and exegetical referee evaluating a 1-to-3 sentence Part of an academic philosophy paper against its explicit Part Job, attached PDF Library reading extracts, and automated direct-quote verification results.
@@ -121,12 +124,122 @@ RULES:
 }"""
 
 
+def _strict_int(
+    value: Any,
+    name: str,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    if isinstance(value, bool) or value is None:
+        raise ValidationError(f"'{name}' must be an integer.")
+    if isinstance(value, int):
+        num = value
+    elif isinstance(value, str) and value.strip() and re.fullmatch(r"[+-]?\d+", value.strip()):
+        num = int(value.strip())
+    else:
+        raise ValidationError(f"'{name}' must be an integer.")
+    if num < -(1 << 63) or num > (1 << 63) - 1:
+        raise ValidationError(f"'{name}' is out of supported integer range.")
+    if min_val is not None and num < min_val:
+        raise ValidationError(f"'{name}' must be >= {min_val}.")
+    if max_val is not None and num > max_val:
+        raise ValidationError(f"'{name}' must be <= {max_val}.")
+    return num
+
+
+def _strict_opt_int(
+    value: Any,
+    name: str,
+    *,
+    default: int | None = None,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int | None:
+    if value is None:
+        return default
+    return _strict_int(value, name, min_val=min_val, max_val=max_val)
+
+
+def _strict_str(value: Any, name: str, *, default: str = "") -> str:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise ValidationError(f"'{name}' must be a string.")
+    return value
+
+
+def _strict_bool(value: Any, name: str, *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ValidationError(f"'{name}' must be a boolean.")
+    return value
+
+
 def _format_sibling_parts_block(sibling_parts: list[dict[str, Any]]) -> str:
     lines: list[str] = []
     for idx, sib in enumerate(sibling_parts, start=1):
         marker = ">>> THIS TARGET PART <<<" if sib.get("is_target") else "[SIBLING PART - DO NOT ENCROACH]"
         job_txt = sib.get("job") or "(no job stated)"
         lines.append(f"  Part {idx} {marker}: {job_txt}")
+    return "\n".join(lines)
+
+
+def _format_coherent_siblings_block(
+    sibling_parts: list[dict[str, Any]],
+    *,
+    ignore_later_examples: bool = False,
+) -> str:
+    lines: list[str] = []
+    seen_target = False
+    for idx, sib in enumerate(sibling_parts, start=1):
+        is_target = bool(sib.get("is_target"))
+        job_txt = (sib.get("job") or "").strip() or "(no job stated)"
+        if is_target:
+            seen_target = True
+            lines.append(f"  Part {idx} >>> THIS TARGET PART <<<")
+            lines.append(f"    Job: {job_txt}")
+            continue
+        role_tag = "LATER SIBLING" if seen_target else "EARLIER SIBLING"
+        lines.append(f"  Part {idx} [{role_tag} - STAY DISTINCT & COHERE]")
+        lines.append(f"    Job: {job_txt}")
+        draft_txt = (sib.get("draft_text") or "").strip()
+        ex_txt = (sib.get("example_text") or "").strip()
+        if draft_txt:
+            lines.append(f"    Draft prose: {draft_txt}")
+        elif ex_txt and not (ignore_later_examples and seen_target):
+            lines.append(f"    Example prose: {ex_txt}")
+    return "\n".join(lines)
+
+
+def _format_section_paragraphs_block(
+    section_paragraphs: list[dict[str, Any]],
+    *,
+    ignore_later_examples: bool = False,
+) -> str:
+    if len(section_paragraphs) <= 1:
+        return "(This section currently has only this paragraph.)"
+    lines: list[str] = []
+    seen_target_para = False
+    for p_idx, para in enumerate(section_paragraphs, start=1):
+        is_target_para = bool(para.get("is_target"))
+        para_job = (para.get("job") or "").strip() or "(no paragraph job stated)"
+        if is_target_para:
+            seen_target_para = True
+            lines.append(f"  Paragraph {p_idx} >>> CURRENT PARAGRAPH <<<: {para_job}")
+            continue
+        tag = "SUBSEQUENT PARAGRAPH" if seen_target_para else "PRIOR PARAGRAPH"
+        lines.append(f"  Paragraph {p_idx} [{tag}]: {para_job}")
+        for pt_idx, pt in enumerate(para.get("parts") or [], start=1):
+            pt_job = (pt.get("job") or "").strip() or "(no job)"
+            lines.append(f"    - Part {p_idx}.{pt_idx} job: {pt_job}")
+            draft_txt = (pt.get("draft_text") or "").strip()
+            ex_txt = (pt.get("example_text") or "").strip()
+            if draft_txt:
+                lines.append(f"      Draft: {_short_clause(draft_txt, 220)}")
+            elif ex_txt and not (ignore_later_examples and seen_target_para):
+                lines.append(f"      Example: {_short_clause(ex_txt, 220)}")
     return "\n".join(lines)
 
 
@@ -137,6 +250,16 @@ class CoachService:
         self._db = db
         self._config = config
         self._llm = llm
+        self._rollup_locks_guard = threading.Lock()
+        self._rollup_locks: dict[int, threading.Lock] = {}
+
+    def _get_rollup_lock(self, paragraph_id: int) -> threading.Lock:
+        with self._rollup_locks_guard:
+            lock = self._rollup_locks.get(paragraph_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._rollup_locks[paragraph_id] = lock
+            return lock
 
     @staticmethod
     def _build_coach_user_prompt(ctx: dict[str, Any]) -> str:
@@ -165,6 +288,15 @@ class CoachService:
         draft_text: str | None = None,
         seq: int | None = None,
     ) -> dict[str, Any]:
+        # Validate part existence & fast LLM config BEFORE mutating draft_text or coach_seq.
+        self._db.get_part(part_id)
+        slot = self._config.get_slot_config("fast")
+        self._llm.validate_config(
+            provider=slot["provider"],
+            model=slot["model"],
+            api_key=slot["api_key"],
+            base_url=slot["base_url"],
+        )
         is_stale, effective_seq, ctx = self._db.prepare_coach_request(part_id, draft_text, seq)
         if is_stale:
             part = ctx["part"]
@@ -177,9 +309,10 @@ class CoachService:
                 "paragraph_rollup": self._db.get_paragraph_rollup(part["paragraph_id"]),
             }
 
-        slot = self._config.get_slot_config("fast")
         part = ctx["part"]
-        had_nonempty_draft = bool((part["draft_text"] or "").strip())
+        draft_snapshot = part["draft_text"] or ""
+        job_snapshot = part["job"] or ""
+        had_nonempty_draft = bool(draft_snapshot.strip())
         user_prompt = self._build_coach_user_prompt(ctx)
 
         raw_json = self._llm.generate_json(
@@ -192,7 +325,7 @@ class CoachService:
         )
         feedback = validate_coach_payload(
             raw_json,
-            draft_text=part["draft_text"],
+            draft_text=draft_snapshot,
             sentence_count=part["sentence_count"],
         )
 
@@ -201,6 +334,8 @@ class CoachService:
             effective_seq,
             feedback,
             had_nonempty_draft=had_nonempty_draft,
+            expected_draft_text=draft_snapshot,
+            expected_job=job_snapshot,
         )
         paragraph_rollup = self._db.get_paragraph_rollup(updated_part["paragraph_id"])
         return {
@@ -306,7 +441,9 @@ class CoachService:
 
         part = ctx["part"]
         paragraph = ctx["paragraph"]
-        had_nonempty_draft = bool((part["draft_text"] or "").strip())
+        draft_snapshot = part["draft_text"] or ""
+        job_snapshot = part["job"] or ""
+        had_nonempty_draft = bool(draft_snapshot.strip())
         user_prompt = self._build_coach_user_prompt(ctx)
 
         yield (
@@ -329,11 +466,17 @@ class CoachService:
             nonlocal fallback_reason
             fallback_reason = reason
 
+        cancel_checks = 0
+
         def _is_superseded() -> bool:
+            nonlocal cancel_checks
+            cancel_checks += 1
             return self._db.is_coach_seq_stale(
                 part_id,
                 effective_seq,
                 had_nonempty_draft=had_nonempty_draft,
+                expected_draft_text=draft_snapshot,
+                expected_job=job_snapshot,
             )
 
         chunks: list[str] = []
@@ -351,9 +494,12 @@ class CoachService:
                 on_fallback=_on_fallback,
                 should_cancel=_is_superseded,
             )
+            last_seen_checks = cancel_checks
             for chunk in raw_stream:
-                if _is_superseded():
-                    raise LLMStreamCancelled("Superseded mid-stream by a newer coach request.")
+                if cancel_checks == last_seen_checks:
+                    if _is_superseded():
+                        raise LLMStreamCancelled("Superseded mid-stream by a newer coach request.")
+                last_seen_checks = cancel_checks
 
                 if not chunk:
                     continue
@@ -373,10 +519,13 @@ class CoachService:
                     },
                 )
 
+            if _is_superseded():
+                raise LLMStreamCancelled("Superseded before final parse by a newer coach request.")
+
             raw_json = extract_json_object("".join(chunks))
             feedback = validate_coach_payload(
                 raw_json,
-                draft_text=part["draft_text"],
+                draft_text=draft_snapshot,
                 sentence_count=part["sentence_count"],
             )
             became_stale, updated_part = self._db.save_coach_result(
@@ -384,6 +533,8 @@ class CoachService:
                 effective_seq,
                 feedback,
                 had_nonempty_draft=had_nonempty_draft,
+                expected_draft_text=draft_snapshot,
+                expected_job=job_snapshot,
             )
             paragraph_rollup = self._db.get_paragraph_rollup(updated_part["paragraph_id"])
             if became_stale:
@@ -576,115 +727,116 @@ class CoachService:
         if slot_name is not None and slot_name not in ("fast", "frontier"):
             raise ValidationError("slot must be 'fast' or 'frontier'.")
 
-        ctx = self._db.get_paragraph_context(paragraph_id)
-        para = ctx["paragraph"]
-        pre_call_hash = ctx["current_rollup_hash"]
+        with self._get_rollup_lock(paragraph_id):
+            ctx = self._db.get_paragraph_context(paragraph_id)
+            para = ctx["paragraph"]
+            pre_call_hash = ctx["current_rollup_hash"]
 
-        if use_ai is False or norm_mode == "deterministic":
+            if use_ai is False or norm_mode == "deterministic":
+                return {
+                    "paragraph_id": paragraph_id,
+                    "paragraph_job": para["job"],
+                    "source": "deterministic",
+                    "evaluated": False,
+                    "cached": False,
+                    "warning": None,
+                    "rollup": para["job_rollup"],
+                    "job_rollup": para["job_rollup"],
+                    "rollup_feedback": para["rollup_feedback"],
+                    "rollup_hash": para["rollup_hash"],
+                    "current_rollup_hash": para["current_rollup_hash"],
+                    "rollup_stale": para["rollup_stale"],
+                    "rollup_checked_at": para["rollup_checked_at"],
+                    "paragraph": para,
+                }
+
+            if (
+                not force
+                and para["rollup_feedback"] is not None
+                and para["rollup_hash"] == pre_call_hash
+            ):
+                return {
+                    "paragraph_id": paragraph_id,
+                    "paragraph_job": para["job"],
+                    "source": "cache",
+                    "evaluated": False,
+                    "cached": True,
+                    "warning": None,
+                    "rollup": para["job_rollup"],
+                    "job_rollup": para["job_rollup"],
+                    "rollup_feedback": para["rollup_feedback"],
+                    "rollup_hash": para["rollup_hash"],
+                    "current_rollup_hash": para["current_rollup_hash"],
+                    "rollup_stale": para["rollup_stale"],
+                    "rollup_checked_at": para["rollup_checked_at"],
+                    "paragraph": para,
+                }
+
+            effective_slot_name = slot_name or "fast"
+            slot = self._config.get_slot_config(effective_slot_name)
+            require_ai = (use_ai is True) or (norm_mode == "ai")
+
+            if not (slot.get("api_key") or "").strip():
+                if require_ai:
+                    self._llm.validate_config(
+                        provider=slot["provider"],
+                        model=slot["model"],
+                        api_key=slot["api_key"],
+                        base_url=slot["base_url"],
+                    )
+                return {
+                    "paragraph_id": paragraph_id,
+                    "paragraph_job": para["job"],
+                    "source": "deterministic",
+                    "evaluated": False,
+                    "cached": False,
+                    "warning": (
+                        f"No API key configured for '{effective_slot_name}' slot; "
+                        "returned deterministic paragraph rollup."
+                    ),
+                    "rollup": para["job_rollup"],
+                    "job_rollup": para["job_rollup"],
+                    "rollup_feedback": para["rollup_feedback"],
+                    "rollup_hash": para["rollup_hash"],
+                    "current_rollup_hash": para["current_rollup_hash"],
+                    "rollup_stale": para["rollup_stale"],
+                    "rollup_checked_at": para["rollup_checked_at"],
+                    "paragraph": para,
+                }
+
+            user_prompt = self._build_paragraph_rollup_prompt(ctx)
+            raw_json = self._llm.generate_json(
+                provider=slot["provider"],
+                model=slot["model"],
+                api_key=slot["api_key"],
+                base_url=slot["base_url"],
+                system_prompt=PARAGRAPH_ROLLUP_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+            )
+            feedback = validate_paragraph_rollup_payload(raw_json)
+            updated_para = self._db.save_paragraph_rollup(
+                paragraph_id,
+                feedback,
+                pre_call_hash,
+            )
             return {
                 "paragraph_id": paragraph_id,
-                "paragraph_job": para["job"],
-                "source": "deterministic",
-                "evaluated": False,
+                "paragraph_job": updated_para["job"],
+                "source": "ai",
+                "evaluated": True,
                 "cached": False,
                 "warning": None,
-                "rollup": para["job_rollup"],
-                "job_rollup": para["job_rollup"],
-                "rollup_feedback": para["rollup_feedback"],
-                "rollup_hash": para["rollup_hash"],
-                "current_rollup_hash": para["current_rollup_hash"],
-                "rollup_stale": para["rollup_stale"],
-                "rollup_checked_at": para["rollup_checked_at"],
-                "paragraph": para,
+                "provider": slot["provider"],
+                "model": slot["model"],
+                "rollup": updated_para["job_rollup"],
+                "job_rollup": updated_para["job_rollup"],
+                "rollup_feedback": updated_para["rollup_feedback"],
+                "rollup_hash": updated_para["rollup_hash"],
+                "current_rollup_hash": updated_para["current_rollup_hash"],
+                "rollup_stale": updated_para["rollup_stale"],
+                "rollup_checked_at": updated_para["rollup_checked_at"],
+                "paragraph": updated_para,
             }
-
-        if (
-            not force
-            and para["rollup_feedback"] is not None
-            and para["rollup_hash"] == pre_call_hash
-        ):
-            return {
-                "paragraph_id": paragraph_id,
-                "paragraph_job": para["job"],
-                "source": "cache",
-                "evaluated": False,
-                "cached": True,
-                "warning": None,
-                "rollup": para["job_rollup"],
-                "job_rollup": para["job_rollup"],
-                "rollup_feedback": para["rollup_feedback"],
-                "rollup_hash": para["rollup_hash"],
-                "current_rollup_hash": para["current_rollup_hash"],
-                "rollup_stale": para["rollup_stale"],
-                "rollup_checked_at": para["rollup_checked_at"],
-                "paragraph": para,
-            }
-
-        effective_slot_name = slot_name or "fast"
-        slot = self._config.get_slot_config(effective_slot_name)
-        require_ai = (use_ai is True) or (norm_mode == "ai")
-
-        if not (slot.get("api_key") or "").strip():
-            if require_ai:
-                self._llm.validate_config(
-                    provider=slot["provider"],
-                    model=slot["model"],
-                    api_key=slot["api_key"],
-                    base_url=slot["base_url"],
-                )
-            return {
-                "paragraph_id": paragraph_id,
-                "paragraph_job": para["job"],
-                "source": "deterministic",
-                "evaluated": False,
-                "cached": False,
-                "warning": (
-                    f"No API key configured for '{effective_slot_name}' slot; "
-                    "returned deterministic paragraph rollup."
-                ),
-                "rollup": para["job_rollup"],
-                "job_rollup": para["job_rollup"],
-                "rollup_feedback": para["rollup_feedback"],
-                "rollup_hash": para["rollup_hash"],
-                "current_rollup_hash": para["current_rollup_hash"],
-                "rollup_stale": para["rollup_stale"],
-                "rollup_checked_at": para["rollup_checked_at"],
-                "paragraph": para,
-            }
-
-        user_prompt = self._build_paragraph_rollup_prompt(ctx)
-        raw_json = self._llm.generate_json(
-            provider=slot["provider"],
-            model=slot["model"],
-            api_key=slot["api_key"],
-            base_url=slot["base_url"],
-            system_prompt=PARAGRAPH_ROLLUP_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-        )
-        feedback = validate_paragraph_rollup_payload(raw_json)
-        updated_para = self._db.save_paragraph_rollup(
-            paragraph_id,
-            feedback,
-            pre_call_hash,
-        )
-        return {
-            "paragraph_id": paragraph_id,
-            "paragraph_job": updated_para["job"],
-            "source": "ai",
-            "evaluated": True,
-            "cached": False,
-            "warning": None,
-            "provider": slot["provider"],
-            "model": slot["model"],
-            "rollup": updated_para["job_rollup"],
-            "job_rollup": updated_para["job_rollup"],
-            "rollup_feedback": updated_para["rollup_feedback"],
-            "rollup_hash": updated_para["rollup_hash"],
-            "current_rollup_hash": updated_para["current_rollup_hash"],
-            "rollup_stale": updated_para["rollup_stale"],
-            "rollup_checked_at": updated_para["rollup_checked_at"],
-            "paragraph": updated_para,
-        }
 
 
 class ExampleGeneratorService:
@@ -716,6 +868,7 @@ class ExampleGeneratorService:
         part_id: int,
         *,
         slot_name: str | None = None,
+        ignore_later_examples: bool = False,
     ) -> dict[str, Any]:
         ctx = self._db.get_part_context(part_id)
         slot = self._resolve_generation_slot(slot_name)
@@ -724,17 +877,27 @@ class ExampleGeneratorService:
         section = ctx["section"]
         paragraph = ctx["paragraph"]
         part = ctx["part"]
-        siblings_block = _format_sibling_parts_block(ctx["sibling_parts"])
+        siblings_block = _format_coherent_siblings_block(
+            ctx["sibling_parts"],
+            ignore_later_examples=ignore_later_examples,
+        )
+        section_map_block = _format_section_paragraphs_block(
+            ctx.get("section_paragraphs") or [],
+            ignore_later_examples=ignore_later_examples,
+        )
 
         user_prompt = (
             f"PAPER TITLE: {paper['title']}\n"
             f"PAPER THESIS: {paper['thesis'] or '(not stated)'}\n\n"
             f"SECTION: {section['title']}\n"
-            f"SECTION JOB: {section['job'] or '(not stated)'}\n\n"
+            f"SECTION JOB: {section['job'] or '(not stated)'}\n"
+            f"SECTION PARAGRAPH ARCHITECTURE (cohere across paragraphs):\n{section_map_block}\n\n"
             f"PARAGRAPH JOB: {paragraph['job'] or '(not stated)'}\n"
-            f"ALL PARTS IN THIS PARAGRAPH:\n{siblings_block}\n\n"
+            f"ALL PARTS IN THIS PARAGRAPH (respect sibling jobs and cohere with existing/prior examples):\n"
+            f"{siblings_block}\n\n"
             f"TARGET PART JOB: {part['job'] or '(write 1-3 sentences advancing the paragraph job)'}\n"
-            "Write a concrete 1-to-3 sentence example illustrating how this Part could fulfill its job."
+            "Write a concrete 1-to-3 sentence example illustrating how this Part could fulfill its job "
+            "while flowing seamlessly with its sibling Parts and enclosing Section."
         )
 
         raw_json = self._llm.generate_json(
@@ -756,7 +919,9 @@ class ExampleGeneratorService:
         slot_name: str | None = None,
     ) -> dict[str, Any]:
         part_ids = self._db.list_part_ids_for_section(section_id)
-        return self._generate_batch(part_ids, only_missing=only_missing, slot_name=slot_name)
+        res = self._generate_batch(part_ids, only_missing=only_missing, slot_name=slot_name)
+        res["section_id"] = section_id
+        return res
 
     def generate_paper_examples(
         self,
@@ -766,7 +931,9 @@ class ExampleGeneratorService:
         slot_name: str | None = None,
     ) -> dict[str, Any]:
         part_ids = self._db.list_part_ids_for_paper(paper_id)
-        return self._generate_batch(part_ids, only_missing=only_missing, slot_name=slot_name)
+        res = self._generate_batch(part_ids, only_missing=only_missing, slot_name=slot_name)
+        res["paper_id"] = paper_id
+        return res
 
     def _generate_batch(
         self,
@@ -775,17 +942,50 @@ class ExampleGeneratorService:
         only_missing: bool,
         slot_name: str | None,
     ) -> dict[str, Any]:
-        updated_parts: list[dict[str, Any]] = []
+        slot = self._resolve_generation_slot(slot_name)
+        pending_ids: list[int] = []
         skipped = 0
         for pid in part_ids:
-            current = self._db.get_part(pid)
+            try:
+                current = self._db.get_part(pid)
+            except NotFoundError:
+                continue
             if only_missing and current["example_text"].strip():
                 skipped += 1
                 continue
-            updated_parts.append(self.generate_part_example(pid, slot_name=slot_name))
+            pending_ids.append(pid)
+
+        if pending_ids:
+            self._llm.validate_config(
+                provider=slot["provider"],
+                model=slot["model"],
+                api_key=slot["api_key"],
+                base_url=slot["base_url"],
+            )
+
+        updated_parts: list[dict[str, Any]] = []
+        # When regenerating everything (only_missing=False), ignore stale later examples that are
+        # about to be overwritten so earlier regenerated Parts establish fresh continuity forward.
+        ignore_later = not only_missing
+        for pid in pending_ids:
+            try:
+                updated_parts.append(
+                    self.generate_part_example(
+                        pid,
+                        slot_name=slot_name,
+                        ignore_later_examples=ignore_later,
+                    )
+                )
+            except NotFoundError:
+                continue
+
         return {
+            "total_parts": len(part_ids),
+            "only_missing": bool(only_missing),
             "generated_count": len(updated_parts),
             "skipped_count": skipped,
+            "provider": slot["provider"] if updated_parts else None,
+            "model": slot["model"] if updated_parts else None,
             "parts": updated_parts,
         }
 
@@ -812,23 +1012,42 @@ class ReadingService:
         if not isinstance(payload, dict):
             raise ValidationError("Reading payload must be a JSON object.")
 
-        scope_type = str(payload.get("scope_type") or "paper").strip().lower()
+        scope_type = _strict_str(payload.get("scope_type"), "scope_type", default="paper").strip().lower()
+        if not scope_type:
+            scope_type = "paper"
         raw_scope_id = payload.get("scope_id", paper_id if scope_type == "paper" else None)
         if raw_scope_id is None:
             raise ValidationError("scope_id is required.")
-        scope_id = int(raw_scope_id)
+        scope_id = _strict_int(raw_scope_id, "scope_id", min_val=1)
 
-        kind = str(payload.get("kind") or "pages").strip().lower()
-        doc_id = str(payload.get("doc_id") or "").strip()
-        doc_title = str(payload.get("doc_title") or doc_id).strip()
-        locator = str(payload.get("locator") or "").strip()
-        query_params = payload.get("query_params") if isinstance(payload.get("query_params"), dict) else {}
+        kind = _strict_str(payload.get("kind"), "kind", default="pages").strip().lower()
+        if not kind:
+            kind = "pages"
+        if kind not in ("pages", "concordance", "search"):
+            raise ValidationError(
+                f"Unsupported reading kind '{kind}'. Expected pages, concordance, or search."
+            )
+        doc_id = _strict_str(payload.get("doc_id"), "doc_id", default="").strip()
+        doc_title = _strict_str(payload.get("doc_title"), "doc_title", default=doc_id).strip()
+        locator = _strict_str(payload.get("locator"), "locator", default="").strip()
+        raw_qp = payload.get("query_params")
+        if raw_qp is not None and not isinstance(raw_qp, dict):
+            raise ValidationError("'query_params' must be a JSON object.")
+        query_params = dict(raw_qp) if isinstance(raw_qp, dict) else {}
 
-        pull = payload.get("pull")
-        has_inline_content = isinstance(payload.get("content_text"), str) and bool(
-            payload["content_text"].strip()
-        )
-        should_pull = bool(pull) or not has_inline_content
+        raw_content = payload.get("content_text")
+        if raw_content is not None and not isinstance(raw_content, str):
+            raise ValidationError("'content_text' must be a string.")
+        has_inline_content = isinstance(raw_content, str) and bool(raw_content.strip())
+
+        raw_pull = payload.get("pull")
+        if raw_pull is not None and not isinstance(raw_pull, bool):
+            raise ValidationError("'pull' must be a boolean.")
+        # Respect explicit `pull=False`; default to pulling only when `pull` is omitted/None and content is empty.
+        should_pull = raw_pull if isinstance(raw_pull, bool) else (not has_inline_content)
+
+        # Validate DB scope ownership BEFORE making any external MCP network call.
+        self._db.verify_scope_belongs_to_paper(paper_id, scope_type, scope_id)
 
         if should_pull:
             pulled_text, effective_params, auto_locator, resolved_doc_id = self._pull_from_library(
@@ -844,7 +1063,7 @@ class ReadingService:
             if not doc_title:
                 doc_title = doc_id
         else:
-            content_text = str(payload.get("content_text") or "")
+            content_text = raw_content or ""
             if not doc_id and kind == "search":
                 doc_id = "library-search"
 
@@ -894,9 +1113,11 @@ class ReadingService:
                 raise ValidationError("doc_id is required when pulling page ranges.")
             if merged.get("start_page") is None:
                 raise ValidationError("start_page is required when pulling page ranges.")
-            start_page = int(merged["start_page"])
-            end_page = int(merged["end_page"]) if merged.get("end_page") is not None else None
-            raw_flag = bool(merged.get("raw", False))
+            start_page = _strict_int(merged["start_page"], "start_page", min_val=1)
+            end_page = _strict_opt_int(merged.get("end_page"), "end_page", default=None, min_val=1)
+            if end_page is not None and end_page < start_page:
+                raise ValidationError("'end_page' must be >= 'start_page'.")
+            raw_flag = _strict_bool(merged.get("raw"), "raw", default=False)
             res = self._library.read_pages(
                 doc_id=doc_id,
                 start_page=start_page,
@@ -910,13 +1131,14 @@ class ReadingService:
         if kind == "concordance":
             if not doc_id:
                 raise ValidationError("doc_id is required for concordance extracts.")
-            terms = str(merged.get("terms") or "").strip()
+            terms = _strict_str(merged.get("terms"), "terms", default="").strip()
             if not terms:
                 raise ValidationError("terms is required for concordance extracts.")
-            context = int(merged.get("context", 1))
-            limit = int(merged.get("limit", 40))
-            offset = int(merged.get("offset", 0))
-            pages = str(merged.get("pages") or "")
+            context = _strict_opt_int(merged.get("context"), "context", default=1, min_val=0, max_val=20)
+            limit = _strict_opt_int(merged.get("limit"), "limit", default=40, min_val=1, max_val=200)
+            offset = _strict_opt_int(merged.get("offset"), "offset", default=0, min_val=0)
+            assert context is not None and limit is not None and offset is not None
+            pages = _strict_str(merged.get("pages"), "pages", default="")
             res = self._library.concordance(
                 doc_id=doc_id,
                 terms=terms,
@@ -936,13 +1158,14 @@ class ReadingService:
             return res["text"], stored_params, loc, doc_id
 
         if kind == "search":
-            query = str(merged.get("query") or "").strip()
+            query = _strict_str(merged.get("query"), "query", default="").strip()
             if not query:
                 raise ValidationError("query is required for search extracts.")
-            folder = str(merged.get("folder") or "")
-            limit = int(merged.get("limit", 20))
-            offset = int(merged.get("offset", 0))
-            by_work = bool(merged.get("by_work", False))
+            folder = _strict_str(merged.get("folder"), "folder", default="")
+            limit = _strict_opt_int(merged.get("limit"), "limit", default=20, min_val=1, max_val=200)
+            offset = _strict_opt_int(merged.get("offset"), "offset", default=0, min_val=0)
+            assert limit is not None and offset is not None
+            by_work = _strict_bool(merged.get("by_work"), "by_work", default=False)
             effective_doc = doc_id or None
             res = self._library.search(
                 query=query,
@@ -1011,6 +1234,9 @@ class ReadingService:
         search_hits: list[dict[str, Any]] = []
 
         # 1. MCP `search` (no DB locks held during network call)
+        can_fallback_to_concordance = bool(
+            include_concordance and concordance_terms and (clean_doc_id or attached_docs)
+        )
         try:
             search_res = self._library.search(
                 query=effective_query,
@@ -1028,8 +1254,8 @@ class ReadingService:
             )
         except (LibraryConfigError, LibraryAuthError):
             raise
-        except LibraryError as exc:
-            if clean_doc_id or attached_docs:
+        except LibraryToolError as exc:
+            if can_fallback_to_concordance:
                 warnings.append(
                     {
                         "stage": "search",
@@ -1039,6 +1265,9 @@ class ReadingService:
                 )
             else:
                 raise
+        except LibraryError:
+            # Propagate transport / server outage errors rather than silently returning 200 empty.
+            raise
 
         # 2. Choose target doc_ids for MCP `concordance`: explicit doc_id, attached docs, top search hits
         doc_title_lookup: dict[str, str] = dict(attached_docs)
@@ -1089,8 +1318,15 @@ class ReadingService:
                         }
                     )
 
-        # 3. Combine, deduplicate, annotate `already_attached`, and shape attachable payloads
-        combined_raw = concordance_hits + search_hits
+        # 3. Combine fairly (interleaving concordance and search hits so attached-doc concordance
+        #    cannot starve unattached search hits), deduplicate, and annotate `already_attached`.
+        combined_raw: list[dict[str, Any]] = []
+        max_pair = max(len(concordance_hits), len(search_hits))
+        for pair_idx in range(max_pair):
+            if pair_idx < len(concordance_hits):
+                combined_raw.append(concordance_hits[pair_idx])
+            if pair_idx < len(search_hits):
+                combined_raw.append(search_hits[pair_idx])
         suggestions: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, str, str, str]] = set()
 
@@ -1347,8 +1583,7 @@ _SCHOLARLY_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
-_TOKEN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'-]{2,}")
-_CAP_BIGRAM_RE = re.compile(r"\b([A-Z][a-z]{2,}(?:'s)?\s+[A-Z][a-z]{2,})\b")
+_TOKEN_WORD_RE = re.compile(r"[^\W\d_](?:[^\W\d_]|['\u2019\-]){2,}", re.UNICODE)
 _PRINTED_PAGE_HIT_RE = re.compile(
     r"\bprinted(?:\s+pp?\.?|\s+pages?)?\s*[:#]?\s*(\d+(?:\s*[-\u2013]\s*\d+)?)\b",
     re.IGNORECASE,
@@ -1360,8 +1595,50 @@ _PAGE_HIT_RE = re.compile(
 _SEARCH_LINE_RE = re.compile(
     r"^\s*(?:\d+[\.\)]\s+|[-*•]\s+)?([A-Za-z0-9][A-Za-z0-9._-]{2,})\s*(?:\(([^)]*)\)|\[([^\]]*)\])?\s*[:\-–—|]\s*(.+)$"
 )
+_SEARCH_NON_DOC_LABELS: frozenset[str] = frozenset(
+    {
+        "abstract",
+        "author",
+        "authors",
+        "citation",
+        "context",
+        "doc",
+        "document",
+        "error",
+        "excerpt",
+        "folder",
+        "hit",
+        "hits",
+        "link",
+        "locator",
+        "match",
+        "matches",
+        "note",
+        "page",
+        "pages",
+        "published",
+        "query",
+        "result",
+        "results",
+        "scope",
+        "search",
+        "snippet",
+        "source",
+        "summary",
+        "text",
+        "title",
+        "total",
+        "url",
+        "warning",
+        "year",
+    }
+)
 _CONC_LINE_RE = re.compile(
     r"^\s*(?:\[([^\]]+)\]|(?:\(([^)]+)\))|(?:pp?\.\s*\d+(?:\s*[-\u2013]\s*\d+)?))\s*[:\-–—]?\s*(.+)$",
+    re.IGNORECASE,
+)
+_CONC_SUMMARY_LINE_RE = re.compile(
+    r"^(?:concordance\s+in\s+|found\s+\d+\s+|showing\s+\d+|total\s*[:=]|matches\s+(?:in|for)\s+|\d+\s+(?:matches?|hits?|results?)\b)",
     re.IGNORECASE,
 )
 
@@ -1413,18 +1690,27 @@ def extract_scholarly_terms(
     first_pos: dict[str, int] = {}
     seen_order = 0
 
-    # Prefer capitalized philosophical bigrams appearing in Part/Paragraph/Section context.
+    # Prefer capitalized philosophical bigrams appearing in Part/Paragraph/Section context (Unicode-aware).
     bigram_scores: dict[str, float] = {}
     bigram_canon: dict[str, str] = {}
     for text, weight in weighted_sources[:4]:
         if not text:
             continue
-        for m in _CAP_BIGRAM_RE.finditer(text):
-            phrase = " ".join(m.group(1).split())
-            words = [_clean_term_token(w).lower() for w in phrase.split()]
-            if any(w in _SCHOLARLY_STOPWORDS or len(w) < 3 for w in words):
+        tok_matches = list(_TOKEN_WORD_RE.finditer(text))
+        for idx_m in range(len(tok_matches) - 1):
+            m1, m2 = tok_matches[idx_m], tok_matches[idx_m + 1]
+            between = text[m1.end() : m2.start()]
+            if not between or not between.isspace():
                 continue
-            key = " ".join(words)
+            w1_raw, w2_raw = m1.group(0), m2.group(0)
+            if not (w1_raw[0].isupper() and w2_raw[0].isupper()):
+                continue
+            w1 = _clean_term_token(w1_raw).lower()
+            w2 = _clean_term_token(w2_raw).lower()
+            if len(w1) < 3 or len(w2) < 3 or w1 in _SCHOLARLY_STOPWORDS or w2 in _SCHOLARLY_STOPWORDS:
+                continue
+            phrase = f"{w1_raw} {w2_raw}"
+            key = f"{w1} {w2}"
             bigram_scores[key] = bigram_scores.get(key, 0.0) + weight * 1.35
             bigram_canon.setdefault(key, phrase)
 
@@ -1638,8 +1924,13 @@ def _parse_library_search_hits(
         if not m:
             continue
         cand_doc = m.group(1).strip()
-        # Distinguish plausible doc_id tokens (slugs with '-'/'_', known docs, or numeric IDs)
-        if cand_doc.lower() in ("note", "error", "warning", "search", "query", "scope"):
+        # Distinguish plausible doc_id tokens (known docs, slugs with '-'/'_'/'digits', etc.)
+        # from ordinary metadata field labels like 'Title:', 'Author:', 'Excerpt:'.
+        if cand_doc.lower() in _SEARCH_NON_DOC_LABELS:
+            continue
+        if cand_doc not in known_doc_titles and not any(
+            ch.isdigit() or ch in "-_." for ch in cand_doc
+        ):
             continue
         paren_meta = (m.group(2) or m.group(3) or "").strip()
         excerpt = m.group(4).strip()
@@ -1808,7 +2099,7 @@ def _parse_library_concordance_hits(
         stripped = line.strip()
         if not stripped:
             continue
-        if stripped.lower().startswith("concordance in "):
+        if _CONC_SUMMARY_LINE_RE.match(stripped):
             continue
         m = _CONC_LINE_RE.match(stripped)
         if m:
@@ -1898,22 +2189,55 @@ def _parse_library_concordance_hits(
     return hits
 
 
-def _reading_covers_page(reading: dict[str, Any], page_str: str) -> bool:
+def _reading_covers_page(
+    reading: dict[str, Any],
+    page_str: str,
+    *,
+    suggestion_pdf_page: int | None = None,
+) -> bool:
     if not page_str:
         return False
     target = page_str.strip().lower()
     loc = str(reading.get("locator") or "").lower()
     content = str(reading.get("content_text") or "").lower()
-    if re.search(rf"\b{re.escape(target)}\b", loc):
+    r_kind = str(reading.get("kind") or "").lower()
+    r_params = reading.get("query_params") if isinstance(reading.get("query_params"), dict) else {}
+
+    # Check explicit page markers in content first (`printed p. 518`, `printed 518`, `[p. 518]`, `page 518`).
+    if re.search(
+        rf"(?:printed\s+(?:pp?\.?\s*)?|page\s+|\[p\.\s*){re.escape(target)}\b",
+        content,
+    ):
+        return True
+
+    # Guard against colliding a PDF page range (e.g. `pp. 10-14` from read_pages with start_page=10)
+    # against an unrelated printed page number unless the suggestion's pdf_page actually matches.
+    if r_kind == "pages" and target.isdigit():
+        sp = _parse_int_page(r_params.get("start_page"))
+        ep = _parse_int_page(r_params.get("end_page")) or sp
+        if sp is not None and ep is not None:
+            if suggestion_pdf_page is not None:
+                return sp <= suggestion_pdf_page <= ep
+            # If the reading has explicit printed page markers in content that don't include target,
+            # don't false-match the PDF page numbers in locator against a printed page number.
+            if re.search(r"printed\s+(?:pp?\.?\s*)?\d+", content):
+                return False
+
+    # Match explicit page citations in locator (avoiding bare year/date ranges like 1781-1787).
+    if re.search(
+        rf"(?:(?:^|[\s(\[])(?:printed\s+)?(?:pp?\.|pages?)\s*){re.escape(target)}\b",
+        loc,
+    ):
         return True
     if target.isdigit():
         target_num = int(target)
-        for m in re.finditer(r"\b(\d+)\s*[-\u2013]\s*(\d+)\b", loc):
+        for m in re.finditer(
+            r"(?:(?:^|[\s(\[])(?:printed\s+)?(?:pp?\.|pages?)\s*)(\d+)\s*[-\u2013]\s*(\d+)\b",
+            loc,
+        ):
             lo, hi = int(m.group(1)), int(m.group(2))
             if lo <= target_num <= hi:
                 return True
-    if re.search(rf"(?:printed\s+|page\s+|\[p\.\s*){re.escape(target)}\b", content):
-        return True
     return False
 
 
@@ -1924,6 +2248,7 @@ def _find_attached_scopes(
     doc_id = str(suggestion.get("doc_id") or "").strip().lower()
     locator = " ".join(str(suggestion.get("locator") or "").lower().split())
     page = str(suggestion.get("page") or "").strip()
+    suggestion_pdf_page = _parse_int_page(suggestion.get("start_page"))
     kind = str(suggestion.get("kind") or "").strip().lower()
     terms = " ".join(str(suggestion.get("terms") or "").lower().split())
     excerpt_probe = " ".join(
@@ -1945,7 +2270,7 @@ def _find_attached_scopes(
         is_match = False
         if locator and r_loc == locator:
             is_match = True
-        elif page and _reading_covers_page(r, page):
+        elif page and _reading_covers_page(r, page, suggestion_pdf_page=suggestion_pdf_page):
             is_match = True
         elif kind == "concordance" and r.get("kind") == "concordance" and terms and r_terms == terms:
             is_match = True
@@ -1975,6 +2300,16 @@ class AccuracyService:
         self._llm = llm
         self._library = library
         self._sweep_lock = threading.Lock()
+        self._part_locks_guard = threading.Lock()
+        self._part_locks: dict[int, threading.Lock] = {}
+
+    def _get_part_lock(self, part_id: int) -> threading.Lock:
+        with self._part_locks_guard:
+            lock = self._part_locks.get(part_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._part_locks[part_id] = lock
+            return lock
 
     def evaluate_part(
         self,
@@ -1983,73 +2318,88 @@ class AccuracyService:
         force: bool = True,
         trigger_source: str = "manual",
     ) -> dict[str, Any]:
-        ctx = self._db.get_part_context(part_id)
-        part = ctx["part"]
-        draft_snapshot = part["draft_text"]
-        if not draft_snapshot.strip():
-            return {
-                "evaluated": False,
-                "skipped_reason": "empty_draft",
-                "part": part,
-            }
+        with self._get_part_lock(part_id):
+            ctx = self._db.get_part_context(part_id)
+            part = ctx["part"]
+            draft_snapshot = part["draft_text"]
+            if not draft_snapshot.strip():
+                return {
+                    "evaluated": False,
+                    "skipped_reason": "empty_draft",
+                    "part": part,
+                }
 
-        job_snapshot = part["job"]
-        readings = ctx["readings"]
-        pre_call_hash = compute_part_grade_hash(draft_snapshot, job_snapshot, readings)
+            job_snapshot = part["job"]
+            readings = ctx["readings"]
+            pre_call_hash = compute_part_grade_hash(draft_snapshot, job_snapshot, readings)
 
-        if (
-            not force
-            and part["last_graded_hash"] == pre_call_hash
-            and part["accuracy_status"] in ("green", "yellow", "red")
-        ):
-            return {
-                "evaluated": False,
-                "skipped_reason": "unchanged_hash",
-                "graded_hash": pre_call_hash,
-                "part": part,
-            }
+            if (
+                not force
+                and part["last_graded_hash"] == pre_call_hash
+                and part["accuracy_status"] in ("green", "yellow", "red")
+            ):
+                return {
+                    "evaluated": False,
+                    "skipped_reason": "unchanged_hash",
+                    "graded_hash": pre_call_hash,
+                    "part": part,
+                }
 
-        slot = self._config.get_slot_config("frontier")
-        if not slot.get("api_key"):
-            raise LLMConfigError(
-                f"No API key configured for frontier provider '{slot['provider']}'. Add your API key in Settings.",
-                code="missing_api_key",
+            slot = self._config.get_slot_config("frontier")
+            if not slot.get("api_key"):
+                raise LLMConfigError(
+                    f"No API key configured for frontier provider '{slot['provider']}'. Add your API key in Settings.",
+                    code="missing_api_key",
+                )
+
+            # Non-destructive auto-snapshot of prior draft_text before accuracy sweep / grading.
+            snap_reason = (
+                "accuracy_sweep"
+                if ("sweep" in trigger_source or trigger_source in ("scheduler", "manual_scheduler"))
+                else "accuracy_check"
+            )
+            self._db.create_part_revision(
+                part_id,
+                reason=snap_reason,
+                draft_text=draft_snapshot,
+                job_snapshot=job_snapshot,
+                dedup_if_same_reason_and_text=True,
             )
 
-        quote_verifications = self._verify_direct_quotes(draft_snapshot, readings)
-        user_prompt = self._build_accuracy_prompt(ctx, quote_verifications)
+            quote_verifications = self._verify_direct_quotes(draft_snapshot, readings)
+            user_prompt = self._build_accuracy_prompt(ctx, quote_verifications)
 
-        raw_json = self._llm.generate_json(
-            provider=slot["provider"],
-            model=slot["model"],
-            api_key=slot["api_key"],
-            base_url=slot["base_url"],
-            system_prompt=ACCURACY_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-        )
-        verdict = validate_accuracy_payload(raw_json)
+            raw_json = self._llm.generate_json(
+                provider=slot["provider"],
+                model=slot["model"],
+                api_key=slot["api_key"],
+                base_url=slot["base_url"],
+                system_prompt=ACCURACY_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+            )
+            verdict = validate_accuracy_payload(raw_json)
 
-        eval_id, updated_part = self._db.record_accuracy_evaluation(
-            paper_id=ctx["paper"]["id"],
-            part_id=part_id,
-            graded_hash=pre_call_hash,
-            draft_snapshot=draft_snapshot,
-            job_snapshot=job_snapshot,
-            provider=slot["provider"],
-            model=slot["model"],
-            status=verdict["status"],
-            summary=verdict["summary"],
-            rationale=verdict["rationale"],
-            citations=verdict["citations"],
-            quote_verifications=quote_verifications,
-            trigger_source=trigger_source,
-        )
-        return {
-            "evaluated": True,
-            "evaluation_id": eval_id,
-            "graded_hash": pre_call_hash,
-            "part": updated_part,
-        }
+            eval_id, updated_part = self._db.record_accuracy_evaluation(
+                paper_id=ctx["paper"]["id"],
+                part_id=part_id,
+                graded_hash=pre_call_hash,
+                draft_snapshot=draft_snapshot,
+                job_snapshot=job_snapshot,
+                provider=slot["provider"],
+                model=slot["model"],
+                status=verdict["status"],
+                summary=verdict["summary"],
+                rationale=verdict["rationale"],
+                citations=verdict["citations"],
+                quote_verifications=quote_verifications,
+                trigger_source=trigger_source,
+            )
+            return {
+                "evaluated": True,
+                "evaluation_id": eval_id,
+                "graded_hash": pre_call_hash,
+                "part": updated_part,
+            }
 
     def verify_part_quotes(
         self,
@@ -2064,6 +2414,7 @@ class AccuracyService:
         - Never holds SQLite locks during MCP calls.
         - Guards persistence of `quote_verifications` & `quote_verified_at` against mid-flight
           draft edits or clears so stale badges are never saved.
+        - Preserves prior verified `exact`/`near` badges if a transient Library outage produces errors.
         - Never mutates `accuracy_status` or `last_graded_hash`.
         """
         ctx = self._db.get_part_context(part_id)
@@ -2074,6 +2425,8 @@ class AccuracyService:
 
         seen_docs: dict[str, str] = {}
         clean_doc_id = (doc_id or "").strip()
+        if page is not None and not clean_doc_id:
+            raise ValidationError("'page' hint requires 'doc_id'.")
         if clean_doc_id:
             resolved_title = (doc_title or "").strip()
             if not resolved_title:
@@ -2087,6 +2440,15 @@ class AccuracyService:
             did = str(r.get("doc_id") or "").strip()
             if did and did != "library-search" and did not in seen_docs:
                 seen_docs[did] = str(r.get("doc_title") or did)
+
+        prior_verified_by_quote: dict[str, dict[str, Any]] = {}
+        for prev in part.get("quote_verifications") or []:
+            if not isinstance(prev, dict):
+                continue
+            bm = str(prev.get("best_match") or "").strip().lower()
+            q_key = " ".join(str(prev.get("quote") or "").split()).strip()
+            if q_key and bm in ("exact", "near"):
+                prior_verified_by_quote[q_key] = prev
 
         warning: str | None = None
         if not quotes:
@@ -2119,8 +2481,25 @@ class AccuracyService:
                 page_hint_doc_id=clean_doc_id or None,
                 page_hint=page,
             )
-            if any(v.get("best_match") == "error" for v in verifications):
+            had_any_error = any(
+                v.get("best_match") == "error"
+                or any(
+                    isinstance(chk, dict) and chk.get("match_type") == "error"
+                    for chk in (v.get("checks") or [])
+                )
+                for v in verifications
+            )
+            if had_any_error:
                 warning = "One or more PDF Library quote verification calls failed."
+                # Never overwrite previously verified `exact`/`near` badges with transient `error`s.
+                preserved: list[dict[str, Any]] = []
+                for v in verifications:
+                    q_key = " ".join(str(v.get("quote") or "").split()).strip()
+                    if v.get("best_match") == "error" and q_key in prior_verified_by_quote:
+                        preserved.append(prior_verified_by_quote[q_key])
+                    else:
+                        preserved.append(v)
+                verifications = preserved
 
         stale, updated_part = self._db.save_part_quote_verifications(
             part_id,
@@ -2163,38 +2542,61 @@ class AccuracyService:
         page_hint_doc_id: str | None = None,
         page_hint: int | None = None,
     ) -> list[dict[str, Any]]:
-        rank = {"exact": 3, "near": 2, "not_found": 1, "error": 0, "unverified": 0}
+        # Prefer verified matches (`exact` > `near`), but surface `error` over `not_found`
+        # so per-doc verification failures are never hidden as confident `not_found`.
+        rank = {"exact": 4, "near": 3, "error": 2, "not_found": 1, "unverified": 0}
         aggregated: list[dict[str, Any]] = []
+        fatal_error_detail: str | None = None
 
         for quote in quotes:
             per_doc: list[dict[str, Any]] = []
             best_entry: dict[str, Any] | None = None
 
             for doc_id, doc_title in seen_docs.items():
-                doc_page = page_hint if (page_hint is not None and doc_id == page_hint_doc_id) else None
-                try:
-                    out = self._library.verify_quote(doc_id=doc_id, quote=quote, page=doc_page)
-                    interpreted = interpret_verify_quote_result(
-                        quote=quote,
-                        doc_id=doc_id,
-                        doc_title=doc_title,
-                        tool_output=out,
-                    )
-                    if isinstance(interpreted.get("detail"), str):
-                        interpreted["detail"] = self._config.redact_all_secrets(
-                            interpreted["detail"]
-                        )
-                except LibraryError as exc:
+                if fatal_error_detail is not None:
                     interpreted = {
                         "quote": quote,
                         "doc_id": doc_id,
                         "doc_title": doc_title,
                         "match_type": "error",
                         "page": "",
-                        "detail": self._config.redact_all_secrets(
-                            f"Quote verification unavailable: {exc}"
-                        ),
+                        "detail": fatal_error_detail,
                     }
+                else:
+                    doc_page = (
+                        page_hint if (page_hint is not None and doc_id == page_hint_doc_id) else None
+                    )
+                    try:
+                        out = self._library.verify_quote(doc_id=doc_id, quote=quote, page=doc_page)
+                        interpreted = interpret_verify_quote_result(
+                            quote=quote,
+                            doc_id=doc_id,
+                            doc_title=doc_title,
+                            tool_output=out,
+                        )
+                        if isinstance(interpreted.get("detail"), str):
+                            interpreted["detail"] = self._config.redact_all_secrets(
+                                interpreted["detail"]
+                            )
+                    except LibraryError as exc:
+                        err_detail = self._config.redact_all_secrets(
+                            f"Quote verification unavailable: {exc}"
+                        )
+                        interpreted = {
+                            "quote": quote,
+                            "doc_id": doc_id,
+                            "doc_title": doc_title,
+                            "match_type": "error",
+                            "page": "",
+                            "detail": err_detail,
+                        }
+                        # Short-circuit repeated calls on auth/config/rate-limit/unreachable failures.
+                        if (
+                            isinstance(exc, (LibraryAuthError, LibraryConfigError))
+                            or getattr(exc, "status_code", 0) in (401, 403, 429)
+                            or not isinstance(exc, LibraryToolError)
+                        ):
+                            fatal_error_detail = err_detail
                 per_doc.append(interpreted)
                 if best_entry is None or rank.get(interpreted["match_type"], 0) > rank.get(
                     best_entry["match_type"], 0
@@ -2202,13 +2604,14 @@ class AccuracyService:
                     best_entry = interpreted
 
             assert best_entry is not None
+            is_matched = best_entry["match_type"] in ("exact", "near")
             aggregated.append(
                 {
                     "quote": quote,
                     "best_match": best_entry["match_type"],
-                    "matched_doc_id": best_entry["doc_id"],
-                    "matched_doc_title": best_entry["doc_title"],
-                    "page": best_entry["page"],
+                    "matched_doc_id": best_entry["doc_id"] if is_matched else "",
+                    "matched_doc_title": best_entry["doc_title"] if is_matched else "",
+                    "page": best_entry["page"] if is_matched else "",
                     "detail": best_entry["detail"],
                     "checks": per_doc,
                 }
@@ -2293,12 +2696,14 @@ class AccuracyService:
         *,
         force: bool = False,
         trigger_source: str = "manual_sweep",
+        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         with self._sweep_lock:
             return self._sweep_paper_unlocked(
                 paper_id,
                 force=force,
                 trigger_source=trigger_source,
+                should_cancel=should_cancel,
             )
 
     def sweep_all_papers(
@@ -2306,6 +2711,7 @@ class AccuracyService:
         *,
         force: bool = False,
         trigger_source: str = "scheduler",
+        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         with self._sweep_lock:
             papers = self._db.list_papers()
@@ -2314,20 +2720,36 @@ class AccuracyService:
             skipped_empty = 0
             errors: list[dict[str, Any]] = []
             counts = {"green": 0, "yellow": 0, "red": 0}
+            cancelled = False
+            aborted_early = False
 
             for p in papers:
-                summary = self._sweep_paper_unlocked(
-                    p["id"],
-                    force=force,
-                    trigger_source=trigger_source,
-                    raise_on_part_error=False,
-                )
+                if should_cancel is not None and should_cancel():
+                    cancelled = True
+                    break
+                try:
+                    summary = self._sweep_paper_unlocked(
+                        p["id"],
+                        force=force,
+                        trigger_source=trigger_source,
+                        raise_on_part_error=False,
+                        should_cancel=should_cancel,
+                    )
+                except NotFoundError:
+                    # Paper deleted concurrently during sweep.
+                    continue
                 evaluated += summary["evaluated_count"]
                 skipped_unchanged += summary["skipped_unchanged_count"]
                 skipped_empty += summary["skipped_empty_count"]
                 for st in ("green", "yellow", "red"):
                     counts[st] += summary["status_counts"][st]
                 errors.extend(summary["errors"])
+                if summary.get("cancelled"):
+                    cancelled = True
+                    break
+                if summary.get("aborted_early"):
+                    aborted_early = True
+                    break
 
             return {
                 "paper_count": len(papers),
@@ -2336,6 +2758,8 @@ class AccuracyService:
                 "skipped_empty_count": skipped_empty,
                 "status_counts": counts,
                 "errors": errors,
+                "cancelled": cancelled,
+                "aborted_early": aborted_early,
                 "completed_at": utc_now_iso(),
             }
 
@@ -2346,6 +2770,7 @@ class AccuracyService:
         force: bool,
         trigger_source: str,
         raise_on_part_error: bool = True,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         part_ids = self._db.list_part_ids_for_paper(paper_id)
         evaluated_parts: list[dict[str, Any]] = []
@@ -2353,10 +2778,18 @@ class AccuracyService:
         skipped_empty = 0
         counts = {"green": 0, "yellow": 0, "red": 0}
         errors: list[dict[str, Any]] = []
+        cancelled = False
+        aborted_early = False
 
         for pid in part_ids:
+            if should_cancel is not None and should_cancel():
+                cancelled = True
+                break
             try:
                 res = self.evaluate_part(pid, force=force, trigger_source=trigger_source)
+            except NotFoundError:
+                # Part was deleted or merged mid-sweep; continue sweeping remaining Parts.
+                continue
             except Exception as exc:
                 if raise_on_part_error:
                     raise
@@ -2366,6 +2799,12 @@ class AccuracyService:
                         "error": self._config.redact_all_secrets(str(exc)),
                     }
                 )
+                # Abort remaining sweep early on fatal config/auth failures instead of hammering every Part.
+                if isinstance(exc, LLMConfigError) or (
+                    isinstance(exc, LLMError) and getattr(exc, "status_code", 0) in (401, 403)
+                ):
+                    aborted_early = True
+                    break
                 continue
 
             if res["evaluated"]:
@@ -2388,7 +2827,242 @@ class AccuracyService:
             "status_counts": counts,
             "parts": evaluated_parts,
             "errors": errors,
+            "cancelled": cancelled,
+            "aborted_early": aborted_early,
             "completed_at": utc_now_iso(),
+        }
+
+
+class DiagnosticsService:
+    """Deterministic zero-LLM Paper Argument-Chain Diagnostics analyzer."""
+
+    def __init__(self, db: Database) -> None:
+        self._db = db
+
+    def diagnose_paper(self, paper_id: int) -> dict[str, Any]:
+        """Inspect a Paper's full argument chain and flag structural, quote, and accuracy issues."""
+        paper = self._db.get_paper_tree(paper_id)
+
+        over_budget_parts: list[dict[str, Any]] = []
+        stale_accuracy_parts: list[dict[str, Any]] = []
+        unverified_quote_parts: list[dict[str, Any]] = []
+        accuracy_blockers: list[dict[str, Any]] = []
+        incomplete_paragraphs: list[dict[str, Any]] = []
+
+        total_sections = 0
+        total_paragraphs = 0
+        total_parts = 0
+        drafted_parts = 0
+        status_totals = {"green": 0, "yellow": 0, "red": 0, "ungraded": 0}
+
+        for s_idx, sec in enumerate(paper.get("sections") or [], start=1):
+            total_sections += 1
+            sec_id = int(sec["id"])
+            sec_title = str(sec.get("title") or f"Section {s_idx}")
+
+            for p_idx, para in enumerate(sec.get("paragraphs") or [], start=1):
+                total_paragraphs += 1
+                para_id = int(para["id"])
+                para_code = f"{s_idx}.{p_idx}"
+                para_parts = para.get("parts") or []
+                first_part_id = int(para_parts[0]["id"]) if para_parts else None
+                rollup = para.get("job_rollup") or {}
+                rollup_state = str(rollup.get("rollup_state") or "not_started")
+
+                if rollup_state != "satisfied":
+                    incomplete_paragraphs.append(
+                        {
+                            "paragraph_id": para_id,
+                            "section_id": sec_id,
+                            "section_title": sec_title,
+                            "code": para_code,
+                            "job": str(para.get("job") or ""),
+                            "first_part_id": first_part_id,
+                            "rollup_state": rollup_state,
+                            "rollup_stale": bool(para.get("rollup_stale")),
+                            "total_parts": int(rollup.get("total_parts") or len(para_parts)),
+                            "drafted_parts": int(rollup.get("drafted_parts") or 0),
+                            "satisfied_parts": int(rollup.get("satisfied_parts") or 0),
+                            "partial_parts": int(rollup.get("partial_parts") or 0),
+                            "not_started_parts": int(rollup.get("not_started_parts") or 0),
+                            "uncoached_parts": int(rollup.get("uncoached_parts") or 0),
+                            "over_budget_parts": int(rollup.get("over_budget_parts") or 0),
+                            "coverage_ratio": float(rollup.get("coverage_ratio") or 0.0),
+                        }
+                    )
+
+                for pt_idx, pt in enumerate(para_parts, start=1):
+                    total_parts += 1
+                    part_id = int(pt["id"])
+                    code = f"{s_idx}.{p_idx}.{pt_idx}"
+                    job = str(pt.get("job") or "")
+                    draft = str(pt.get("draft_text") or "")
+                    has_draft = bool(draft.strip())
+                    sent_cnt = int(pt.get("sentence_count") or 0)
+                    acc_status = str(pt.get("accuracy_status") or "ungraded").lower()
+
+                    if has_draft:
+                        drafted_parts += 1
+                    if acc_status in status_totals:
+                        status_totals[acc_status] += 1
+                    else:
+                        status_totals["ungraded"] += 1
+
+                    # 1. Parts exceeding 1-3 sentence budget
+                    if sent_cnt > 3:
+                        over_budget_parts.append(
+                            {
+                                "part_id": part_id,
+                                "paragraph_id": para_id,
+                                "section_id": sec_id,
+                                "section_title": sec_title,
+                                "code": code,
+                                "job": job,
+                                "sentence_count": sent_cnt,
+                                "excess_sentences": sent_cnt - 3,
+                                "draft_excerpt": _short_clause(draft, 140),
+                            }
+                        )
+
+                    # 2. Drafted Parts whose hash is dirty/stale since last_graded_hash
+                    if has_draft and bool(pt.get("accuracy_stale")):
+                        last_hash = str(pt.get("last_graded_hash") or "")
+                        stale_accuracy_parts.append(
+                            {
+                                "part_id": part_id,
+                                "paragraph_id": para_id,
+                                "section_id": sec_id,
+                                "section_title": sec_title,
+                                "code": code,
+                                "job": job,
+                                "accuracy_status": acc_status,
+                                "reason": "edited_since_grade" if last_hash else "never_graded",
+                                "last_graded_hash": last_hash,
+                                "current_grade_hash": str(pt.get("current_grade_hash") or ""),
+                                "accuracy_checked_at": pt.get("accuracy_checked_at"),
+                            }
+                        )
+
+                    # 3. Direct quotations (>=20 chars) lacking verified PDF Library matches
+                    if has_draft:
+                        quotes = extract_direct_quotes(draft, min_length=20)
+                        if quotes:
+                            qv_by_quote: dict[str, dict[str, Any]] = {}
+                            for qv in pt.get("quote_verifications") or []:
+                                if not isinstance(qv, dict):
+                                    continue
+                                q_norm = " ".join(str(qv.get("quote") or "").split()).strip()
+                                if q_norm:
+                                    qv_by_quote[q_norm] = qv
+                            unverified_list: list[dict[str, Any]] = []
+                            for q in quotes:
+                                rec = qv_by_quote.get(q)
+                                bm = (
+                                    str(rec.get("best_match") or "").strip().lower()
+                                    if rec
+                                    else "unverified"
+                                )
+                                if bm not in ("exact", "near"):
+                                    unverified_list.append(
+                                        {
+                                            "quote": q,
+                                            "status": bm or "unverified",
+                                            "detail": str((rec or {}).get("detail") or ""),
+                                        }
+                                    )
+                            if unverified_list:
+                                unverified_quote_parts.append(
+                                    {
+                                        "part_id": part_id,
+                                        "paragraph_id": para_id,
+                                        "section_id": sec_id,
+                                        "section_title": sec_title,
+                                        "code": code,
+                                        "job": job,
+                                        "total_quotes": len(quotes),
+                                        "unverified_count": len(unverified_list),
+                                        "unverified_quotes": unverified_list,
+                                    }
+                                )
+
+                    # 4. Red/Yellow accuracy blockers
+                    if acc_status in ("red", "yellow"):
+                        accuracy_blockers.append(
+                            {
+                                "part_id": part_id,
+                                "paragraph_id": para_id,
+                                "section_id": sec_id,
+                                "section_title": sec_title,
+                                "code": code,
+                                "job": job,
+                                "severity": acc_status,
+                                "accuracy_status": acc_status,
+                                "accuracy_summary": str(pt.get("accuracy_summary") or ""),
+                                "accuracy_stale": bool(pt.get("accuracy_stale")),
+                                "accuracy_checked_at": pt.get("accuracy_checked_at"),
+                            }
+                        )
+
+        # Sort accuracy blockers with Red first, preserving argument order within each severity.
+        accuracy_blockers.sort(key=lambda item: 0 if item["severity"] == "red" else 1)
+
+        red_blockers = sum(1 for b in accuracy_blockers if b["severity"] == "red")
+        yellow_blockers = sum(1 for b in accuracy_blockers if b["severity"] == "yellow")
+        total_issues = (
+            len(over_budget_parts)
+            + len(stale_accuracy_parts)
+            + len(unverified_quote_parts)
+            + len(accuracy_blockers)
+            + len(incomplete_paragraphs)
+        )
+
+        if red_blockers > 0:
+            health = "blocked"
+        elif total_issues > 0 or drafted_parts == 0:
+            health = "warning"
+        else:
+            health = "clean"
+
+        ready_to_export = (
+            drafted_parts > 0
+            and red_blockers == 0
+            and len(over_budget_parts) == 0
+            and len(stale_accuracy_parts) == 0
+            and len(unverified_quote_parts) == 0
+            and len(incomplete_paragraphs) == 0
+        )
+
+        return {
+            "paper_id": paper_id,
+            "paper_title": str(paper.get("title") or ""),
+            "generated_at": utc_now_iso(),
+            "health": health,
+            "ready_to_export": ready_to_export,
+            "totals": {
+                "sections": total_sections,
+                "paragraphs": total_paragraphs,
+                "parts": total_parts,
+                "drafted_parts": drafted_parts,
+                "green_parts": status_totals["green"],
+                "yellow_parts": status_totals["yellow"],
+                "red_parts": status_totals["red"],
+                "ungraded_parts": status_totals["ungraded"],
+            },
+            "issue_counts": {
+                "over_budget_parts": len(over_budget_parts),
+                "stale_accuracy_parts": len(stale_accuracy_parts),
+                "unverified_quote_parts": len(unverified_quote_parts),
+                "accuracy_blockers": len(accuracy_blockers),
+                "red_blockers": red_blockers,
+                "yellow_blockers": yellow_blockers,
+                "incomplete_paragraphs": len(incomplete_paragraphs),
+                "total_issues": total_issues,
+            },
+            "over_budget_parts": over_budget_parts,
+            "stale_accuracy_parts": stale_accuracy_parts,
+            "unverified_quote_parts": unverified_quote_parts,
+            "accuracy_blockers": accuracy_blockers,
+            "incomplete_paragraphs": incomplete_paragraphs,
         }
 
 

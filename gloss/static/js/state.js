@@ -29,6 +29,8 @@ export const state = {
   dismissedRedCritiques: new Set(), // Red partIds explicitly collapsed by the author
   openHistory: new Set(), // partIds whose persistent Evaluation History drawer is expanded
   partEvaluations: new Map(), // partId -> { loading, loaded, error, evaluations }
+  openRevisions: new Set(), // partIds whose Part Revision Snapshots drawer is expanded
+  partRevisions: new Map(), // partId -> { loading, loaded, error, revisions }
 
   partQuoteChecking: new Set(), // partIds currently verifying quotes via MCP
   partQuoteDetailOpen: new Map(), // partId -> selected quote index (number|null)
@@ -49,6 +51,7 @@ export const state = {
 
   autosaveTimers: new Map(), // string key -> { timerId, fn }
   autosaveInFlight: new Map(), // string key -> Promise<void>
+  autosaveGeneration: 0,
 };
 
 export function escapeHtml(str) {
@@ -229,18 +232,18 @@ export function computeParagraphJobRollup(parts) {
     }
 
     let bucket = "not_started";
-    if (rawState === "satisfied" && hasDraft) {
+    if (!hasDraft) {
+      bucket = "not_started";
+      not_started_parts += 1;
+    } else if (rawState === "satisfied") {
       bucket = "satisfied";
       satisfied_parts += 1;
     } else if (rawState === "partial") {
       bucket = "partial";
       partial_parts += 1;
-    } else if (hasDraft && rawState === null) {
+    } else {
       bucket = "uncoached";
       uncoached_parts += 1;
-    } else {
-      bucket = "not_started";
-      not_started_parts += 1;
     }
 
     if (bucket !== "satisfied") {
@@ -390,15 +393,17 @@ export function hasPendingAutosaves() {
   return state.autosaveTimers.size > 0 || state.autosaveInFlight.size > 0;
 }
 
-function launchAutosaveTask(key, fn) {
+function launchAutosaveTask(key, fn, gen = state.autosaveGeneration) {
   const prior = state.autosaveInFlight.get(key) || Promise.resolve();
   let hadError = false;
   const tracked = prior
     .catch(() => {})
     .then(async () => {
+      if (gen !== state.autosaveGeneration) return;
       try {
         await fn();
       } catch (err) {
+        if (gen !== state.autosaveGeneration) return;
         hadError = true;
         setAutosaveStatus("Save error");
         showToast(`Autosave failed: ${err.message}`, "error");
@@ -408,7 +413,7 @@ function launchAutosaveTask(key, fn) {
       if (state.autosaveInFlight.get(key) === tracked) {
         state.autosaveInFlight.delete(key);
       }
-      if (!hadError && !hasPendingAutosaves()) {
+      if (gen === state.autosaveGeneration && !hadError && !hasPendingAutosaves()) {
         setAutosaveStatus("Saved");
       }
     });
@@ -417,6 +422,7 @@ function launchAutosaveTask(key, fn) {
 }
 
 export function scheduleAutosave(key, fn, delayMs = AUTOSAVE_DEBOUNCE_MS) {
+  const gen = state.autosaveGeneration;
   setAutosaveStatus("Saving…");
   if (state.autosaveTimers.has(key)) {
     window.clearTimeout(state.autosaveTimers.get(key).timerId);
@@ -424,11 +430,41 @@ export function scheduleAutosave(key, fn, delayMs = AUTOSAVE_DEBOUNCE_MS) {
   const timerId = window.setTimeout(() => {
     const entry = state.autosaveTimers.get(key);
     state.autosaveTimers.delete(key);
-    if (entry) {
-      launchAutosaveTask(key, entry.fn);
+    if (entry && entry.gen === state.autosaveGeneration) {
+      launchAutosaveTask(key, entry.fn, entry.gen);
     }
   }, delayMs);
-  state.autosaveTimers.set(key, { timerId, fn });
+  state.autosaveTimers.set(key, { timerId, fn, gen });
+}
+
+export function cancelAutosaveTimer(key) {
+  if (state.autosaveTimers.has(key)) {
+    window.clearTimeout(state.autosaveTimers.get(key).timerId);
+    state.autosaveTimers.delete(key);
+    if (!hasPendingAutosaves()) {
+      setAutosaveStatus("Saved");
+    }
+  }
+}
+
+export async function flushAutosaveKeys(keys) {
+  const keyList = Array.isArray(keys) ? keys : [keys];
+  for (const key of keyList) {
+    if (state.autosaveTimers.has(key)) {
+      const entry = state.autosaveTimers.get(key);
+      state.autosaveTimers.delete(key);
+      window.clearTimeout(entry.timerId);
+      if (entry.gen === state.autosaveGeneration) {
+        launchAutosaveTask(key, entry.fn, entry.gen);
+      }
+    }
+  }
+  const waits = keyList
+    .map((key) => state.autosaveInFlight.get(key))
+    .filter(Boolean);
+  if (waits.length > 0) {
+    await Promise.allSettled(waits);
+  }
 }
 
 export async function flushPendingAutosaves() {
@@ -438,7 +474,9 @@ export async function flushPendingAutosaves() {
       state.autosaveTimers.clear();
       for (const [key, entry] of pending) {
         window.clearTimeout(entry.timerId);
-        launchAutosaveTask(key, entry.fn);
+        if (entry.gen === state.autosaveGeneration) {
+          launchAutosaveTask(key, entry.fn, entry.gen);
+        }
       }
     }
     if (state.autosaveInFlight.size > 0) {
@@ -448,10 +486,12 @@ export async function flushPendingAutosaves() {
 }
 
 export function discardPendingAutosaves() {
+  state.autosaveGeneration += 1;
   for (const entry of state.autosaveTimers.values()) {
     window.clearTimeout(entry.timerId);
   }
   state.autosaveTimers.clear();
+  setAutosaveStatus("Saved");
 }
 
 export function clearAllCoachTimers() {

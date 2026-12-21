@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import secrets
 from typing import Any
 
 from .db import ValidationError
@@ -11,8 +12,9 @@ from .text_metrics import extract_direct_quotes
 _ROMAN_1_TO_39_RE = r"(?:X{0,3}(?:IX|IV|V?I{1,3})|X{1,3}(?:IX|IV|V?I{0,3}))"
 _LATEX_LEADING_SEC_NUM_RE = re.compile(
     r"^\s*(?:"
-    r"(?i:(?:Section|Sec\.?)\s+)?\d+(?:\.\d+)*\s*[.:)\-\u2013\u2014]\s*"
-    rf"|(?i:(?:Section|Sec\.?)\s+{_ROMAN_1_TO_39_RE})\s*[.:)\-\u2013\u2014]\s*"
+    r"(?i:(?:Section|Sec\.?)\s+)\d+(?:\.\d+)*(?:\s*[.:)]\s*|\s+[\-\u2013\u2014]\s+|\s+)"
+    r"|\d+(?:\.\d+)*(?:\s*[.:)]\s+|\s+[\-\u2013\u2014]\s+)"
+    rf"|(?i:(?:Section|Sec\.?)\s+{_ROMAN_1_TO_39_RE})(?:\s*[.:)]\s*|\s+[\-\u2013\u2014]\s+|\s+)"
     rf"|{_ROMAN_1_TO_39_RE}(?:\s*[.:)]\s+|\s+[\-\u2013\u2014]\s+)"
     r")"
 )
@@ -28,6 +30,8 @@ _LATEX_CHAR_MAP: dict[str, str] = {
     "_": r"\_",
     "~": r"\textasciitilde{}",
     "^": r"\textasciicircum{}",
+    "`": r"\textasciigrave{}",
+    "\u2212": r"\ensuremath{-}",
     "\u201c": "``",
     "\u201d": "''",
     "\u2018": "`",
@@ -38,11 +42,14 @@ _LATEX_CHAR_MAP: dict[str, str] = {
 }
 
 _LATEX_SPECIAL_RE = re.compile(
-    r'([\\{}&%$#_~^\u201c\u201d\u2018\u2019\u2014\u2013\u2026"])'
+    r'([\\{}&%$#_~^`\u2212\u201c\u201d\u2018\u2019\u2014\u2013\u2026"])'
 )
 
-_BARE_PAGE_NUM_RE = re.compile(r"^\d+(?:\s*[-\u2013]\s*\d+)?$")
-_DUP_PAGE_RANGE_RE = re.compile(r"^pp?\.\s*(\d+)\s*[-\u2013]\s*(\d+)$", re.IGNORECASE)
+_BARE_SINGLE_PAGE_RE = re.compile(r"^\d+$")
+_BARE_PAGE_RANGE_RE = re.compile(r"^(\d+)\s*[-\u2013\u2014]\s*(\d+)$")
+_DUP_PAGE_RANGE_RE = re.compile(
+    r"^(printed\s+)?pp?\.\s*(\d+)\s*[-\u2013\u2014]\s*(\d+)$", re.IGNORECASE
+)
 _PRINTED_PREFIX_RE = re.compile(r"^printed\s+", re.IGNORECASE)
 _NORM_SOURCE_PUNCT_RE = re.compile(r"[()\[\],.:;]+")
 
@@ -89,11 +96,16 @@ def _format_locator(locator: str) -> str:
     clean = " ".join((locator or "").split()).strip()
     if not clean:
         return ""
-    if _BARE_PAGE_NUM_RE.fullmatch(clean):
-        return f"pp. {clean}" if ("-" in clean or "\u2013" in clean) else f"p. {clean}"
+    if _BARE_SINGLE_PAGE_RE.fullmatch(clean):
+        return f"p. {clean}"
+    m_bare_range = _BARE_PAGE_RANGE_RE.fullmatch(clean)
+    if m_bare_range:
+        start, end = m_bare_range.group(1), m_bare_range.group(2)
+        return f"p. {start}" if start == end else f"pp. {clean}"
     m_dup = _DUP_PAGE_RANGE_RE.fullmatch(clean)
-    if m_dup and m_dup.group(1) == m_dup.group(2):
-        return f"p. {m_dup.group(1)}"
+    if m_dup and m_dup.group(2) == m_dup.group(3):
+        prefix = m_dup.group(1) or ""
+        return f"{prefix}p. {m_dup.group(2)}"
     return clean
 
 
@@ -103,10 +115,13 @@ def _normalize_dedup_key(source: str, locator: str) -> tuple[str, str]:
     src = _NORM_SOURCE_PUNCT_RE.sub(" ", src)
     src = " ".join(src.split())
 
-    loc = _format_locator(locator).lower()
-    loc = _PRINTED_PREFIX_RE.sub("", loc).strip()
-    loc = re.sub(r"\bp\.(\d)", r"p. \1", loc)
-    loc = re.sub(r"\bpp\.(\d)", r"pp. \1", loc)
+    raw_loc = " ".join((locator or "").split()).strip()
+    raw_loc = _PRINTED_PREFIX_RE.sub("", raw_loc).strip()
+    raw_loc = re.sub(r"(\d)\s*[-\u2013\u2014]\s*(\d)", r"\1-\2", raw_loc)
+    raw_loc = re.sub(r"\bp\.(\d)", r"p. \1", raw_loc, flags=re.IGNORECASE)
+    raw_loc = re.sub(r"\bpp\.(\d)", r"pp. \1", raw_loc, flags=re.IGNORECASE)
+    loc = _format_locator(raw_loc).lower()
+    loc = re.sub(r"^p\.\s*(\d+-\d+)$", r"pp. \1", loc)
     loc = " ".join(loc.split())
     return src, loc
 
@@ -118,6 +133,7 @@ class _FootnoteRegistry:
         self.entries: list[dict[str, Any]] = []
         self._key_to_num: dict[tuple[str, str], int] = {}
         self._emitted_tex_nums: set[int] = set()
+        self._tex_token_prefix = f"\x00GLOSSFN_{secrets.token_hex(8)}_"
         self._doc_title_by_id: dict[str, str] = {}
         self.readings_by_scope: dict[tuple[str, int], list[dict[str, Any]]] = {}
 
@@ -270,20 +286,24 @@ class _FootnoteRegistry:
         return "".join(f"[^{n}]" for n in nums)
 
     def format_tex_footnotes(self, nums: list[int]) -> str:
-        """Emit deduplicated `\\footnote{...}` commands with every dynamic string escaped via `escape_latex`."""
+        """Emit deduplicated placeholders resolved to escaped `\\footnote{...}` commands after full collection."""
         pieces: list[str] = []
         for n in nums:
             if n in self._emitted_tex_nums:
                 continue
             self._emitted_tex_nums.add(n)
-            entry = self.entries[n - 1]
-            pieces.append(rf"\footnote{{{escape_latex(entry['text'])}}}")
+            pieces.append(f"{self._tex_token_prefix}{n}\x00")
         return "".join(pieces)
 
-    def unemitted_paper_nums(self, paper_id: int) -> list[int]:
-        existing_before = set(self._key_to_num.values())
-        paper_nums = self.collect_for_scope("paper", paper_id)
-        return [n for n in paper_nums if n not in existing_before or n not in self._emitted_tex_nums]
+    def resolve_tex_footnotes(self, tex: str) -> str:
+        """Substitute deferred footnote placeholders using each entry's final upgraded text."""
+        if not self._emitted_tex_nums:
+            return tex
+        for n in self._emitted_tex_nums:
+            entry = self.entries[n - 1]
+            placeholder = f"{self._tex_token_prefix}{n}\x00"
+            tex = tex.replace(placeholder, rf"\footnote{{{escape_latex(entry['text'])}}}")
+        return tex
 
 
 def _assemble_paragraph_text(
@@ -347,9 +367,9 @@ def render_paper_markdown(
     norm_mode = _validate_export_mode(mode)
     footnotes = _FootnoteRegistry(paper_tree) if include_footnotes else None
 
-    title = str(paper_tree.get("title") or "Untitled Paper").strip()
-    author = str(paper_tree.get("author") or "").strip()
-    thesis = str(paper_tree.get("thesis") or "").strip()
+    title = " ".join(str(paper_tree.get("title") or "").split()).strip() or "Untitled Paper"
+    author = " ".join(str(paper_tree.get("author") or "").split()).strip()
+    thesis = " ".join(str(paper_tree.get("thesis") or "").split()).strip()
     paper_id = int(paper_tree.get("id") or 0)
 
     lines: list[str] = [f"# {title}"]
@@ -371,7 +391,9 @@ def render_paper_markdown(
             lines.append(f"> **Thesis:** {thesis}")
 
         for s_idx, sec in enumerate(paper_tree.get("sections", []), start=1):
-            sec_title = str(sec.get("title") or f"Section {s_idx}").strip()
+            sec_title = (
+                " ".join(str(sec.get("title") or "").split()).strip() or f"Section {s_idx}"
+            )
             sec_job = " ".join(str(sec.get("job") or "").split()).strip()
             sec_id = int(sec.get("id") or 0)
             sec_nums = (
@@ -463,7 +485,9 @@ def render_paper_markdown(
         attached_paper_scope = False
 
         for sec in paper_tree.get("sections", []):
-            sec_title = str(sec.get("title") or "Untitled Section").strip()
+            sec_title = (
+                " ".join(str(sec.get("title") or "").split()).strip() or "Untitled Section"
+            )
             sec_id = int(sec.get("id") or 0)
             attached_sec_scope = False
             para_blocks: list[str] = []
@@ -494,6 +518,11 @@ def render_paper_markdown(
                 for blk in para_blocks:
                     lines.append("")
                     lines.append(blk)
+                if footnotes is not None and not attached_sec_scope:
+                    sec_nums = footnotes.collect_for_scope("section", sec_id)
+                    if sec_nums:
+                        lines.append("")
+                        lines.append(f"References{footnotes.format_md_markers(sec_nums)}")
 
         if footnotes is not None and not attached_paper_scope:
             paper_nums = footnotes.collect_for_scope("paper", paper_id)
@@ -522,8 +551,10 @@ def render_paper_latex(
     norm_mode = _validate_export_mode(mode)
     footnotes = _FootnoteRegistry(paper_tree) if include_footnotes else None
 
-    title = escape_latex(str(paper_tree.get("title") or "Untitled Paper").strip())
-    author = escape_latex(str(paper_tree.get("author") or "").strip())
+    title = escape_latex(
+        " ".join(str(paper_tree.get("title") or "").split()).strip() or "Untitled Paper"
+    )
+    author = escape_latex(" ".join(str(paper_tree.get("author") or "").split()).strip())
     raw_thesis = " ".join(str(paper_tree.get("thesis") or "").split()).strip()
     paper_id = int(paper_tree.get("id") or 0)
 
@@ -552,7 +583,9 @@ def render_paper_latex(
             lines.append(r"\end{quote}")
 
         for s_idx, sec in enumerate(paper_tree.get("sections", []), start=1):
-            raw_sec_title = str(sec.get("title") or f"Section {s_idx}").strip()
+            raw_sec_title = (
+                " ".join(str(sec.get("title") or "").split()).strip() or f"Section {s_idx}"
+            )
             clean_sec_title = escape_latex(strip_leading_section_number(raw_sec_title))
             sec_job = " ".join(str(sec.get("job") or "").split()).strip()
             sec_id = int(sec.get("id") or 0)
@@ -649,7 +682,9 @@ def render_paper_latex(
         attached_paper_scope = False
 
         for sec in paper_tree.get("sections", []):
-            raw_sec_title = str(sec.get("title") or "Untitled Section").strip()
+            raw_sec_title = (
+                " ".join(str(sec.get("title") or "").split()).strip() or "Untitled Section"
+            )
             clean_sec_title = escape_latex(strip_leading_section_number(raw_sec_title))
             sec_id = int(sec.get("id") or 0)
             attached_sec_scope = False
@@ -681,6 +716,12 @@ def render_paper_latex(
                 for blk in para_blocks:
                     lines.append("")
                     lines.append(blk)
+                if footnotes is not None and not attached_sec_scope:
+                    sec_nums = footnotes.collect_for_scope("section", sec_id)
+                    sec_fn = footnotes.format_tex_footnotes(sec_nums)
+                    if sec_fn:
+                        lines.append("")
+                        lines.append(rf"\noindent References{sec_fn}")
 
         if footnotes is not None and not attached_paper_scope:
             paper_nums = footnotes.collect_for_scope("paper", paper_id)
@@ -691,7 +732,10 @@ def render_paper_latex(
 
     lines.append("")
     lines.append(r"\end{document}")
-    return "\n".join(lines) + "\n"
+    out = "\n".join(lines) + "\n"
+    if footnotes is not None:
+        out = footnotes.resolve_tex_footnotes(out)
+    return out
 
 
 def slugify_filename(title: str, fallback: str = "paper") -> str:

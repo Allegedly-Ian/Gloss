@@ -280,15 +280,35 @@ MID_SENTENCE_CONTINUATION_CHARS: frozenset[str] = frozenset(
 CLOSING_TRAILERS: frozenset[str] = frozenset({'"', "'", "\u201d", "\u2019", ")", "]", "}"})
 OPENING_LEADERS: frozenset[str] = frozenset({'"', "'", "\u201c", "\u2018", "(", "[", "{"})
 
-_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 _ALPHA_DOTTED_TOKEN_RE = re.compile(r"^[A-Za-z]+(?:\.[A-Za-z]+)*$")
 _MULTI_DOT_ALPHA_ABBREV_RE = re.compile(r"^[A-Za-z]+(?:\.[A-Za-z]+)+$")
 _INTERNAL_ABBREV_CONT_RE = re.compile(r"^[A-Za-z]+\.")
-_NEXT_WORD_RE = re.compile(r"([A-Za-z]+(?:\.[A-Za-z]+)*\.?)")
 _ROMAN_NUMERAL_WITH_I_RE = re.compile(r"^[IVXLCDM]+$")
 _ROMAN_NUMERAL_NO_SINGLE_I_RE = re.compile(r"^(?:[VXLCDM][IVXLCDM]*|I[IVXLCDM]+)$")
 _STRAIGHT_QUOTE_RE = re.compile(r'"([^"]+)"')
 _CURLY_QUOTE_RE = re.compile(r"\u201c([^\u201c\u201d]+)\u201d")
+
+
+def _is_ascii_digit(ch: str) -> bool:
+    return len(ch) == 1 and "0" <= ch <= "9"
+
+
+def _has_alnum(text: str) -> bool:
+    return any(ch.isalnum() for ch in text)
+
+
+def _extract_next_word(rest: str) -> str:
+    n = len(rest)
+    i = 0
+    if not rest or not rest[0].isalpha():
+        return ""
+    while i < n and rest[i].isalpha():
+        i += 1
+    while i + 1 < n and rest[i] == "." and rest[i + 1].isalpha():
+        i += 1
+        while i < n and rest[i].isalpha():
+            i += 1
+    return rest[:i]
 
 
 def _extract_word_before_dot(text: str, dot_idx: int) -> tuple[str, int]:
@@ -364,7 +384,7 @@ def split_academic_sentences(text: str) -> list[str]:
                     i = last_dot
 
             # Decimal or section number like 3.14 or 2.1: never a sentence boundary.
-            if ch == "." and not is_ellipsis and i + 1 < n and src[i + 1].isdigit():
+            if ch == "." and not is_ellipsis and i + 1 < n and _is_ascii_digit(src[i + 1]):
                 i += 1
                 continue
 
@@ -399,10 +419,9 @@ def split_academic_sentences(text: str) -> list[str]:
                 token_lower = token.lower()
                 next_ch = src[look]
                 rest = src[look:]
-                m_direct = _NEXT_WORD_RE.match(rest)
-                next_word_direct = m_direct.group(1).rstrip(".") if m_direct else ""
+                next_word_direct = _extract_next_word(rest)
                 is_mid_cont = (
-                    next_ch.isdigit()
+                    _is_ascii_digit(next_ch)
                     or next_ch.islower()
                     or next_ch in MID_SENTENCE_CONTINUATION_CHARS
                 )
@@ -439,7 +458,7 @@ def split_academic_sentences(text: str) -> list[str]:
 
                 # 3. Single-letter lowercase scholarly abbreviations ("p. 86", "n. 4", "c. 1700", "Clarke v. Leibniz").
                 if not has_closing_trailer and token in LOWERCASE_SINGLE_LETTER_ABBREVS:
-                    if next_ch.isdigit() or next_ch.islower() or next_ch in ("(", "["):
+                    if _is_ascii_digit(next_ch) or next_ch.islower() or next_ch in ("(", "["):
                         paren_depth = temp_depth
                         i = end_idx
                         continue
@@ -492,7 +511,11 @@ def split_academic_sentences(text: str) -> list[str]:
                             continue
                         if token and token[0].isupper() and next_word_direct == "A":
                             after_a = rest[1:].lstrip()
-                            if not after_a or after_a[0].islower() or after_a[0] in (",", ";", ":", ")", "]"):
+                            if (
+                                not after_a
+                                or after_a[0].islower()
+                                or after_a[0] in (".", "?", "!", ",", ";", ":", ")", "]", '"', "'", "\u201d", "\u2019")
+                            ):
                                 paren_depth = temp_depth
                                 i = end_idx
                                 continue
@@ -518,15 +541,14 @@ def split_academic_sentences(text: str) -> list[str]:
                 # 8. Dotted initialism or multi-part alphabetic abbreviation without spaces
                 # like "U.S.", "U.S.A.", "Ph.D.", "D.Phil.", or "e.g."
                 if not has_closing_trailer and bool(_MULTI_DOT_ALPHA_ABBREV_RE.fullmatch(token)):
-                    m_next = _NEXT_WORD_RE.match(rest.lstrip("(\"'[\u201c\u2018"))
-                    next_word = m_next.group(1).rstrip(".") if m_next else ""
+                    next_word = _extract_next_word(rest.lstrip("(\"'[\u201c\u2018"))
                     if next_word not in SENTENCE_STARTER_WORDS:
                         paren_depth = temp_depth
                         i = end_idx
                         continue
 
                 # 9. Single uppercase initial like "W." in "W. V. O. Quine" or "T. Maudlin".
-                if len(token) == 1 and token.isupper():
+                if not has_closing_trailer and len(token) == 1 and token.isupper():
                     # Chained initial: followed immediately by another "[A-Z]."
                     if len(rest) >= 2 and rest[0].isupper() and rest[1] == ".":
                         paren_depth = temp_depth
@@ -537,8 +559,7 @@ def split_academic_sentences(text: str) -> list[str]:
                     prev_clean = prev_word.strip(".")
 
                     # First token in the sentence ("T. Maudlin argues..."): an initial alone isn't a sentence.
-                    seg_words_before = _ALNUM_RE.findall(src[seg_start:token_start])
-                    if not seg_words_before:
+                    if not _has_alnum(src[seg_start:token_start]):
                         paren_depth = temp_depth
                         i = end_idx
                         continue
@@ -568,7 +589,7 @@ def split_academic_sentences(text: str) -> list[str]:
 
             # Ensure the segment being closed actually contains alphanumeric text.
             segment = src[seg_start:end_idx].strip()
-            if segment and _ALNUM_RE.search(segment):
+            if segment and _has_alnum(segment):
                 sentences.append(segment)
             paren_depth = temp_depth
             seg_start = look
@@ -580,7 +601,7 @@ def split_academic_sentences(text: str) -> list[str]:
     # Capture any trailing unpunctuated sentence currently being written.
     if seg_start < n:
         trailing = src[seg_start:].strip()
-        if trailing and _ALNUM_RE.search(trailing):
+        if trailing and _has_alnum(trailing):
             sentences.append(trailing)
 
     return sentences

@@ -81,6 +81,7 @@ export const api = {
   parseOutline: (paperId, payload) =>
     requestJson("POST", `/api/papers/${paperId}/parse-outline`, { body: payload }),
   getPaper: (paperId) => requestJson("GET", `/api/papers/${paperId}`),
+  getPaperDiagnostics: (paperId) => requestJson("GET", `/api/papers/${paperId}/diagnostics`),
   updatePaper: (paperId, patch) => requestJson("PATCH", `/api/papers/${paperId}`, { body: patch }),
   deletePaper: (paperId) => requestJson("DELETE", `/api/papers/${paperId}`),
 
@@ -116,6 +117,14 @@ export const api = {
     requestJson("POST", `/api/parts/${partId}/merge`, { body: payload }),
   insertBridgePart: (partId, payload = {}) =>
     requestJson("POST", `/api/parts/${partId}/insert-bridge`, { body: payload }),
+  listPartRevisions: (partId) => requestJson("GET", `/api/parts/${partId}/revisions`),
+  createPartRevision: (partId, reason = "manual") =>
+    requestJson("POST", `/api/parts/${partId}/revisions`, { body: { reason } }),
+  restorePartRevision: (partId, revId, restoreJob = false) =>
+    requestJson("POST", `/api/parts/${partId}/revisions/${revId}/restore`, {
+      body: { restore_job: restoreJob },
+    }),
+  adoptPartExample: (partId) => requestJson("POST", `/api/parts/${partId}/adopt-example`, { body: {} }),
   deletePart: (partId) => requestJson("DELETE", `/api/parts/${partId}`),
 
   coachPart: (partId, { draft_text, seq }, signal) =>
@@ -126,9 +135,30 @@ export const api = {
   streamCoachPart: async (
     partId,
     { draft_text, seq },
-    { signal = undefined, onMeta = null, onDelta = null, onError = null } = {}
+    {
+      signal = undefined,
+      onMeta = null,
+      onDelta = null,
+      onError = null,
+      getFallbackSeq = null,
+    } = {}
   ) => {
-    const fallbackToJson = () => api.coachPart(partId, { draft_text, seq }, signal);
+    let streamStartedOnServer = false;
+    const fallbackToJson = () => {
+      if (signal?.aborted) {
+        const abortErr = new Error("Aborted");
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
+      const nextSeq =
+        streamStartedOnServer && typeof getFallbackSeq === "function"
+          ? getFallbackSeq()
+          : seq;
+      if (nextSeq === null) {
+        return { part_id: partId, seq, stale: true };
+      }
+      return api.coachPart(partId, { draft_text, seq: nextSeq }, signal);
+    };
 
     let resp;
     try {
@@ -142,7 +172,7 @@ export const api = {
         signal,
       });
     } catch (err) {
-      if (err && err.name === "AbortError") throw err;
+      if (signal?.aborted || (err && err.name === "AbortError")) throw err;
       return fallbackToJson();
     }
 
@@ -180,6 +210,8 @@ export const api = {
       return fallbackToJson();
     }
 
+    // 200 text/event-stream means prepare_coach_request already advanced parts.coach_seq on the server.
+    streamStartedOnServer = true;
     const reader = resp.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
@@ -238,7 +270,7 @@ export const api = {
         }
       }
     } catch (err) {
-      if (err && (err.name === "AbortError" || err instanceof ApiError)) {
+      if (signal?.aborted || (err && (err.name === "AbortError" || err instanceof ApiError))) {
         throw err;
       }
       return fallbackToJson();

@@ -249,7 +249,7 @@ def _parse_markdown_outline(raw: str) -> dict[str, Any]:
             # Distinguish `- Job: ...` as a Part bullet under a paragraph when paragraph already has a job,
             # vs metadata `Job: ...` directly under a section/paragraph/part heading.
             is_bullet = bool(_BULLET_RE.match(line))
-            if active_scope == "section" and cur_section is not None and not cur_section["job"]:
+            if active_scope == "section" and cur_section is not None and not cur_section["job"] and not is_bullet:
                 cur_section["job"] = job_val
                 continue
             if active_scope == "paragraph" and cur_para is not None and not cur_para["job"] and not is_bullet:
@@ -310,8 +310,9 @@ def _parse_markdown_outline(raw: str) -> dict[str, Any]:
 
 _RAW_TITLE_LINE_RE = re.compile(r"^\s*(?:[-*>]+\s*)?\*{0,2}Title\*{0,2}\s*:\*{0,2}\s*(.+)$", re.IGNORECASE)
 _RAW_SECTION_LABEL_RE = re.compile(
-    r"^(?:Section|Sec\.?)\s+(?:[IVXLCDM]+|\d+(?:\.\d+)*)\s*(?:[:.)\-\u2013\u2014]\s*|\s+)(.*)$",
-    re.IGNORECASE,
+    r"^(?i:Section|Sec\.?)\s+"
+    r"(?:(?:X{0,3}(?:IX|IV|V?I{1,3})|X{1,3}(?:IX|IV|V?I{0,3}))|\d+(?:\.\d+)*)"
+    r"(?:\s*[:.)]\s*|\s+[\-\u2013\u2014]\s+|\s+|$)(.*)$"
 )
 _RAW_ROMAN_UPPER_RE = re.compile(
     r"^((?:X{0,3})(?:IX|IV|V?I{0,3}))\s*([.):]|[\-\u2013\u2014])\s+(.+)$"
@@ -330,10 +331,17 @@ _SCHOLAR_INITIAL_BODY_RE = re.compile(
     r")"
 )
 _RAW_ROMAN_LOWER_RE = re.compile(r"^((?:x{0,2})(?:ix|iv|v?i{1,3}))\s*[.):]\s+(.+)$")
-_RAW_ALPHA_LOWER_RE = re.compile(r"^([a-z])\s*[.):]\s+(.+)$")
+_RAW_ALPHA_LOWER_RE = re.compile(r"^([a-z])\s*([.):])\s+(.+)$")
+_SCHOLAR_LOCATOR_PAGE_BODY_RE = re.compile(r"^(?:\d+|[ivxlcdm]+(?:\s|[,.;:\-\u2013]|$))", re.IGNORECASE)
+_SCHOLAR_LOCATOR_CIRCA_BODY_RE = re.compile(r"^\d+")
+_SCHOLAR_LOCATOR_VIDE_BODY_RE = re.compile(r"^(?:supra|infra)\b", re.IGNORECASE)
 _RAW_BULLET_RE = re.compile(r"^(?:[-*+\u2022\u2013\u2014])\s+(.+)$")
 _RAW_PARA_LABEL_RE = re.compile(
-    r"^(?:Paragraph|Para\.?|P\d+)\s*(?:\d+(?:\.\d+)*)?\s*[:.)\-\u2013\u2014]\s*(.*)$",
+    r"^(?:"
+    r"(?:Paragraph|Para\.?)\s+\d+(?:\.\d+)*(?:\s*[:.)]\s*|\s+[\-\u2013\u2014]\s+)"
+    r"|P\d+(?:\.\d+)*(?:\s*[:.)]\s*|\s+[\-\u2013\u2014]\s+)"
+    r"|(?:Paragraph|Para\.?)(?:\s*:\s*|\s+[\-\u2013\u2014]\s+)"
+    r")(.*)$",
     re.IGNORECASE,
 )
 
@@ -519,7 +527,16 @@ def _classify_messy_line(raw_line: str) -> tuple[int, str, str, str]:
 
     m_alpha_l = _RAW_ALPHA_LOWER_RE.match(text)
     if m_alpha_l:
-        return indent, "alpha_lower", f"{m_alpha_l.group(1)}.", m_alpha_l.group(2).strip()
+        letter = m_alpha_l.group(1)
+        delim = m_alpha_l.group(2)
+        body = m_alpha_l.group(3).strip()
+        if delim == "." and (
+            (letter in ("p", "n") and _SCHOLAR_LOCATOR_PAGE_BODY_RE.match(body))
+            or (letter == "c" and _SCHOLAR_LOCATOR_CIRCA_BODY_RE.match(body))
+            or (letter == "v" and _SCHOLAR_LOCATOR_VIDE_BODY_RE.match(body))
+        ):
+            return indent, "prose", "", text
+        return indent, "alpha_lower", f"{letter}.", body
 
     m_bul = _RAW_BULLET_RE.match(text)
     if m_bul:
@@ -547,6 +564,14 @@ def _collect_leaf_parts(node: dict[str, Any]) -> list[dict[str, str]]:
     prose_blocks = node.get("prose_blocks") or []
 
     if children:
+        if node.get("draft_text") or node.get("example_text"):
+            parts.append(
+                {
+                    "job": (node.get("job") or node.get("text") or "").strip() or "Develop this step.",
+                    "example_text": node.get("example_text", ""),
+                    "draft_text": node.get("draft_text", ""),
+                }
+            )
         for blk in prose_blocks:
             parts.extend(_prose_block_to_parts(blk))
         for ch in children:
@@ -757,38 +782,74 @@ def parse_raw_outline_deterministic(
     # Pure prose notes (no structural markers at all)
     structural_tokens = [t for t in tokens if t["kind"] not in ("prose", "meta_job", "meta_example", "meta_draft")]
     if not structural_tokens:
-        prose_blocks: list[str] = []
+        prose_items: list[dict[str, str]] = []
         for t in tokens:
-            if t["kind"] == "prose":
-                if not prose_blocks or t["blank_before"]:
-                    prose_blocks.append(t["text"])
+            tkind = t["kind"]
+            if tkind == "prose":
+                if not prose_items or t["blank_before"]:
+                    prose_items.append({"prose": t["text"], "job": "", "example_text": "", "draft_text": ""})
+                elif prose_items[-1]["prose"]:
+                    prose_items[-1]["prose"] = f"{prose_items[-1]['prose']} {t['text']}"
                 else:
-                    prose_blocks[-1] = f"{prose_blocks[-1]} {t['text']}"
-        if not prose_blocks:
+                    prose_items[-1]["prose"] = t["text"]
+            elif tkind == "meta_job":
+                if not prose_items or (t["blank_before"] and prose_items[-1]["job"]):
+                    prose_items.append({"prose": "", "job": t["text"], "example_text": "", "draft_text": ""})
+                elif not prose_items[-1]["job"]:
+                    prose_items[-1]["job"] = t["text"]
+            elif tkind == "meta_example":
+                if not prose_items or (t["blank_before"] and prose_items[-1]["example_text"]):
+                    prose_items.append({"prose": "", "job": "", "example_text": t["text"], "draft_text": ""})
+                else:
+                    prose_items[-1]["example_text"] = t["text"]
+            elif tkind == "meta_draft":
+                if not prose_items or (t["blank_before"] and prose_items[-1]["draft_text"]):
+                    prose_items.append({"prose": "", "job": "", "example_text": "", "draft_text": t["text"]})
+                else:
+                    prose_items[-1]["draft_text"] = t["text"]
+        if not prose_items:
             raise ValidationError("Raw outline did not contain parseable text.")
 
         sections_prose: list[dict[str, Any]] = []
         cur_sec: dict[str, Any] | None = None
-        for idx, blk in enumerate(prose_blocks):
-            sents = split_academic_sentences(blk)
+        for idx, item in enumerate(prose_items):
+            blk = item["prose"].strip()
+            has_meta = bool(item["job"] or item["example_text"] or item["draft_text"])
+            sents = split_academic_sentences(blk) if blk else []
             is_heading_candidate = (
-                len(prose_blocks) > 1
+                bool(blk)
+                and not has_meta
+                and len(prose_items) > 1
                 and len(sents) == 1
                 and len(blk) <= 85
                 and not blk.endswith((".", "?", "!"))
-                and idx + 1 < len(prose_blocks)
+                and idx + 1 < len(prose_items)
             )
             if is_heading_candidate:
-                cur_sec = {"title": blk.strip(), "job": "", "paragraphs": []}
+                cur_sec = {"title": blk, "job": "", "paragraphs": []}
                 sections_prose.append(cur_sec)
                 continue
             if cur_sec is None:
                 cur_sec = {"title": f"1. {resolved_title}", "job": "", "paragraphs": []}
                 sections_prose.append(cur_sec)
-            parts = _prose_block_to_parts(blk)
+            if blk:
+                parts = _prose_block_to_parts(blk)
+                if parts:
+                    if item["example_text"]:
+                        parts[-1]["example_text"] = item["example_text"]
+                    if item["draft_text"]:
+                        parts[-1]["draft_text"] = item["draft_text"]
+            else:
+                parts = [
+                    {
+                        "job": item["job"] or "Develop this step.",
+                        "example_text": item["example_text"],
+                        "draft_text": item["draft_text"],
+                    }
+                ]
             cur_sec["paragraphs"].append(
                 {
-                    "job": _summarize_paragraph_job(parts),
+                    "job": _summarize_paragraph_job(parts, fallback=item["job"]),
                     "parts": parts,
                 }
             )
@@ -879,7 +940,6 @@ def parse_raw_outline_deterministic(
                     and not has_explicit_sections
                     and top_node["kind"] == "number"
                     and top_indent == 0
-                    and indent > 0
                 ):
                     break
                 stack.pop()
@@ -977,6 +1037,14 @@ def parse_raw_outline_deterministic(
         paras_wrapped: list[dict[str, Any]] = []
         for ch in roots:
             ch_parts: list[dict[str, Any]] = []
+            if ch["example_text"] or ch["draft_text"]:
+                ch_parts.append(
+                    {
+                        "job": (ch["job"] or ch["text"]).strip() or "Develop this paragraph.",
+                        "example_text": ch["example_text"],
+                        "draft_text": ch["draft_text"],
+                    }
+                )
             for blk in ch["prose_blocks"]:
                 ch_parts.extend(_prose_block_to_parts(blk))
             for gc in ch["children"]:
@@ -1026,6 +1094,14 @@ def parse_raw_outline_deterministic(
                 if has_grandchildren:
                     for ch in children:
                         ch_parts: list[dict[str, Any]] = []
+                        if ch["example_text"] or ch["draft_text"]:
+                            ch_parts.append(
+                                {
+                                    "job": (ch["job"] or ch["text"]).strip() or "Develop this paragraph.",
+                                    "example_text": ch["example_text"],
+                                    "draft_text": ch["draft_text"],
+                                }
+                            )
                         for blk in ch["prose_blocks"]:
                             ch_parts.extend(_prose_block_to_parts(blk))
                         for gc in ch["children"]:
