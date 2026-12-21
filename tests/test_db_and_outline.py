@@ -170,6 +170,122 @@ class DatabaseAndOutlineTests(unittest.TestCase):
         with self.assertRaises(NotFoundError):
             self.db.get_reading(r_part["id"])
 
+    def test_delete_part_and_paragraph_reading_cleanup_and_update_reading_rebinding(self) -> None:
+        p1 = self.db.create_paper("Paper Alpha", init_structure=False)
+        p2 = self.db.create_paper("Paper Beta", init_structure=True)
+
+        sec1 = self.db.create_section(p1["id"], "1. First", init_children=False)
+        para1 = self.db.create_paragraph(sec1["id"], job="Para 1", init_children=False)
+        pt1 = self.db.create_part(para1["id"], job="Part 1")
+        pt2 = self.db.create_part(para1["id"], job="Part 2")
+        para2 = self.db.create_paragraph(sec1["id"], job="Para 2", init_children=False)
+        pt3 = self.db.create_part(para2["id"], job="Part 3")
+
+        r_paper = self.db.create_reading(
+            paper_id=p1["id"],
+            scope_type="paper",
+            scope_id=p1["id"],
+            doc_id="doc-root",
+            doc_title="Root Reading",
+            kind="pages",
+            locator="p. 1",
+            content_text="Root text",
+        )
+        r_para1 = self.db.create_reading(
+            paper_id=p1["id"],
+            scope_type="paragraph",
+            scope_id=para1["id"],
+            doc_id="doc-para1",
+            doc_title="Para 1 Reading",
+            kind="concordance",
+            locator="hole",
+            content_text="Para 1 text",
+        )
+        r_pt1 = self.db.create_reading(
+            paper_id=p1["id"],
+            scope_type="part",
+            scope_id=pt1["id"],
+            doc_id="doc-pt1",
+            doc_title="Part 1 Reading",
+            kind="pages",
+            locator="p. 2",
+            content_text="Part 1 text",
+        )
+        r_pt2 = self.db.create_reading(
+            paper_id=p1["id"],
+            scope_type="part",
+            scope_id=pt2["id"],
+            doc_id="doc-pt2",
+            doc_title="Part 2 Reading",
+            kind="pages",
+            locator="p. 3",
+            content_text="Part 2 text",
+        )
+        r_rebind = self.db.create_reading(
+            paper_id=p1["id"],
+            scope_type="paper",
+            scope_id=p1["id"],
+            doc_id="doc-rebind",
+            doc_title="Rebindable",
+            kind="search",
+            locator="metric",
+            content_text="Search text",
+        )
+
+        # Re-bind r_rebind from whole-paper scope to pt3 scope within p1
+        rebound = self.db.update_reading(
+            r_rebind["id"],
+            scope_type="part",
+            scope_id=pt3["id"],
+            doc_title="Rebound to Part 3",
+            locator="p. 88",
+        )
+        self.assertEqual(rebound["scope_type"], "part")
+        self.assertEqual(rebound["scope_id"], pt3["id"])
+        self.assertEqual(rebound["doc_title"], "Rebound to Part 3")
+        self.assertEqual(rebound["locator"], "p. 88")
+
+        # Confirm r_rebind now cascades to pt3 but NOT to pt1
+        pt1_ids = [r["id"] for r in self.db.list_readings(p1["id"], part_id=pt1["id"])]
+        pt3_ids = [r["id"] for r in self.db.list_readings(p1["id"], part_id=pt3["id"])]
+        self.assertIn(r_rebind["id"], pt3_ids)
+        self.assertNotIn(r_rebind["id"], pt1_ids)
+
+        # Cross-paper scope re-binding must be rejected across all scope levels
+        other_sec = p2["sections"][0]
+        other_para = other_sec["paragraphs"][0]
+        other_part = other_para["parts"][0]
+        for bad_scope, bad_id in (
+            ("paper", p2["id"]),
+            ("section", other_sec["id"]),
+            ("paragraph", other_para["id"]),
+            ("part", other_part["id"]),
+        ):
+            with self.assertRaises(ValidationError):
+                self.db.update_reading(
+                    r_rebind["id"],
+                    scope_type=bad_scope,
+                    scope_id=bad_id,
+                )
+
+        # delete_part cleans up readings scoped to pt1 while keeping pt2, para1, paper, and pt3 readings
+        self.db.delete_part(pt1["id"])
+        with self.assertRaises(NotFoundError):
+            self.db.get_reading(r_pt1["id"])
+        remaining_after_part = [r["id"] for r in self.db.list_readings(p1["id"])]
+        self.assertCountEqual(
+            remaining_after_part,
+            [r_paper["id"], r_para1["id"], r_pt2["id"], r_rebind["id"]],
+        )
+
+        # delete_paragraph cleans up readings scoped to para1 AND its remaining child pt2
+        self.db.delete_paragraph(para1["id"])
+        for deleted_rid in (r_para1["id"], r_pt2["id"]):
+            with self.assertRaises(NotFoundError):
+                self.db.get_reading(deleted_rid)
+        remaining_after_para = [r["id"] for r in self.db.list_readings(p1["id"])]
+        self.assertCountEqual(remaining_after_para, [r_paper["id"], r_rebind["id"]])
+
     def test_markdown_and_json_outline_import_and_manuscript_exports(self) -> None:
         md_outline = """# Relativity, Eternalism, and Presentism
 Author: H. Minkowski

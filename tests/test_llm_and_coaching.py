@@ -15,6 +15,7 @@ from gloss.llm import (
     LLMConfigError,
     LLMSchemaError,
     LLMUpstreamError,
+    extract_json_object,
     validate_accuracy_payload,
     validate_coach_payload,
 )
@@ -304,6 +305,126 @@ class LLMAndCoachingTests(unittest.TestCase):
             # Regenerating single part overwrites existing example
             updated_pt1 = self.examples.generate_part_example(pt1["id"])
             self.assertEqual(updated_pt1["example_text"], "Generated scholarly example #2.")
+
+    def test_example_slot_frontier_preference_and_generate_paper_examples(self) -> None:
+        paper = self.db.create_paper("Paper-Wide Examples", init_structure=False)
+        s1 = self.db.create_section(paper["id"], "1. Sec One", job="Sec 1 job", init_children=False)
+        s2 = self.db.create_section(paper["id"], "2. Sec Two", job="Sec 2 job", init_children=False)
+        p1 = self.db.create_paragraph(s1["id"], job="Para 1", init_children=False)
+        p2 = self.db.create_paragraph(s2["id"], job="Para 2", init_children=False)
+        pt_existing = self.db.create_part(p1["id"], job="Job A", example_text="Keep this example.")
+        pt_missing_1 = self.db.create_part(p1["id"], job="Job B", example_text="")
+        pt_missing_2 = self.db.create_part(p2["id"], job="Job C", example_text="")
+
+        def responder(provider: str, model: str, headers: dict[str, str], body: dict[str, Any]) -> str:
+            return json.dumps({"example_text": f"Example from {provider}/{model}."})
+
+        with MockLLMServer(responder=responder) as srv:
+            self.config.update_settings(
+                {
+                    "frontier": {
+                        "provider": "anthropic",
+                        "model": "claude-opus-4-1",
+                        "base_url": srv.base_url,
+                    },
+                    "fast": {
+                        "provider": "openai",
+                        "model": "gpt-4.1-mini",
+                        "base_url": srv.base_url,
+                    },
+                    "example_slot": "frontier",
+                    "api_keys": {
+                        "anthropic": "ant-frontier-ex-key",
+                        "openai": "oai-fast-ex-key",
+                    },
+                }
+            )
+
+            # Paper-wide batch with only_missing=True fills missing parts across all sections using frontier slot
+            batch = self.examples.generate_paper_examples(paper["id"], only_missing=True)
+            self.assertEqual(batch["generated_count"], 2)
+            self.assertEqual(batch["skipped_count"], 1)
+            self.assertEqual(self.db.get_part(pt_existing["id"])["example_text"], "Keep this example.")
+            self.assertEqual(
+                self.db.get_part(pt_missing_1["id"])["example_text"],
+                "Example from anthropic/claude-opus-4-1.",
+            )
+            self.assertEqual(
+                self.db.get_part(pt_missing_2["id"])["example_text"],
+                "Example from anthropic/claude-opus-4-1.",
+            )
+
+            # Single-part generation with slot_name=None also honors example_slot="frontier"
+            single = self.examples.generate_part_example(pt_existing["id"])
+            self.assertEqual(single["example_text"], "Example from anthropic/claude-opus-4-1.")
+            self.assertTrue(all(r["provider"] == "anthropic" for r in srv.requests))
+
+    def test_clearing_draft_invalidates_inflight_coach_request(self) -> None:
+        paper = self.db.create_paper("Clear Draft Race", init_structure=True)
+        part_id = paper["sections"][0]["paragraphs"][0]["parts"][0]["id"]
+
+        in_llm = threading.Event()
+        release_llm = threading.Event()
+
+        def responder(provider: str, model: str, headers: dict[str, str], body: dict[str, Any]) -> str:
+            in_llm.set()
+            release_llm.wait(timeout=5.0)
+            return json.dumps(
+                {
+                    "job_state": "partial",
+                    "fulfilled": ["Drafted opening."],
+                    "what_else_to_write": ["Should never appear on cleared draft."],
+                    "sentence_note": "stale after clear",
+                }
+            )
+
+        with MockLLMServer(responder=responder) as srv:
+            self.config.update_settings(
+                {
+                    "fast": {"provider": "openai", "model": "gpt-4.1-mini", "base_url": srv.base_url},
+                    "api_keys": {"openai": "oai-clear-race-key"},
+                }
+            )
+
+            holder: dict[str, Any] = {}
+
+            def run_coach() -> None:
+                holder["res"] = self.coach.coach_part(
+                    part_id,
+                    draft_text="Non-empty sentence being coached.",
+                    seq=1,
+                )
+
+            t = threading.Thread(target=run_coach)
+            t.start()
+            self.assertTrue(in_llm.wait(timeout=5.0))
+
+            # Clear draft while coach LLM call is still in flight
+            cleared = self.db.update_part(part_id, draft_text="")
+            self.assertEqual(cleared["draft_text"], "")
+            self.assertIsNone(cleared["coach_feedback"])
+            self.assertGreater(cleared["coach_seq"], 1)
+
+            release_llm.set()
+            t.join(timeout=5.0)
+
+            self.assertTrue(holder["res"]["stale"])
+            persisted = self.db.get_part(part_id)
+            self.assertEqual(persisted["draft_text"], "")
+            self.assertIsNone(persisted["coach_feedback"])
+            self.assertEqual(persisted["accuracy_status"], "ungraded")
+
+    def test_extract_json_object_preserves_outer_json_containing_fenced_code_snippet(self) -> None:
+        outer_payload = {
+            "status": "yellow",
+            "summary": "Qualification needed.",
+            "rationale": 'Compare schema snippet:\n```json\n{"inner_example": true}\n```\nwith p. 518.',
+            "citations": [],
+        }
+        parsed = extract_json_object(json.dumps(outer_payload))
+        self.assertEqual(parsed["status"], "yellow")
+        self.assertIn("inner_example", parsed["rationale"])
+        self.assertNotIn("inner_example", parsed)
 
 
 if __name__ == "__main__":

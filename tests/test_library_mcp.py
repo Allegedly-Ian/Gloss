@@ -10,8 +10,10 @@ from gloss.config import ConfigStore, normalize_library_url, resolve_data_paths
 from gloss.db import Database
 from gloss.library_mcp import (
     LibraryAuthError,
+    LibraryConfigError,
     LibraryMCPClient,
     LibraryToolError,
+    interpret_verify_quote_result,
     parse_sse_jsonrpc_response,
 )
 from tests.helpers import MockLibraryServer
@@ -181,6 +183,76 @@ class LibraryMCPClientTests(unittest.TestCase):
         matched = parse_sse_jsonrpc_response(sse_stream, expected_id=7)
         self.assertEqual(matched["id"], 7)
         self.assertEqual(matched["result"]["content"][0]["text"], "Multiline SSE OK")
+
+    def test_updating_or_clearing_library_password_invalidates_cached_oauth_tokens(self) -> None:
+        with MockLibraryServer(password="initial-good-pw") as srv:
+            self.config.update_settings(
+                {
+                    "library_url": srv.base_url,
+                    "library_password": "initial-good-pw",
+                }
+            )
+            docs = self.client.list_documents()
+            self.assertIn("earman-norton-1987", docs["text"])
+            self.assertTrue(self.config.get_public_settings()["library_connected"])
+            sess_before = self.config.get_library_credentials()["oauth_session"]
+            cached_client_id = sess_before["client_id"]
+            self.assertTrue(bool(sess_before.get("access_token")))
+            self.assertTrue(bool(sess_before.get("refresh_token")))
+
+            # Changing password to an invalid one must invalidate cached tokens immediately
+            pub_bad = self.config.update_settings({"library_password": "wrong-new-pw"})
+            self.assertFalse(pub_bad["library_connected"])
+            sess_after_change = self.config.get_library_credentials()["oauth_session"]
+            self.assertEqual(sess_after_change.get("client_id"), cached_client_id)
+            self.assertIsNone(sess_after_change.get("access_token"))
+            self.assertIsNone(sess_after_change.get("refresh_token"))
+
+            with self.assertRaises(LibraryAuthError) as ctx_bad:
+                self.client.list_documents()
+            self.assertEqual(ctx_bad.exception.status_code, 401)
+            # Subsequent request still fails rather than falling back to prior tokens
+            with self.assertRaises(LibraryAuthError):
+                self.client.connect_and_verify(force_reauth=False)
+
+            # Fixing password re-authenticates cleanly while reusing cached dynamic client_id
+            self.config.update_settings({"library_password": "initial-good-pw"})
+            self.client.list_documents()
+            self.assertTrue(self.config.get_public_settings()["library_connected"])
+            self.assertEqual(len(srv.register_calls), 1)
+
+            # Clearing password to "" disconnects and purges cached OAuth tokens
+            pub_cleared = self.config.update_settings({"library_password": ""})
+            self.assertFalse(pub_cleared["library_has_password"])
+            self.assertFalse(pub_cleared["library_connected"])
+            self.assertFalse(pub_cleared["library_configured"])
+            with self.assertRaises(LibraryConfigError):
+                self.client.list_documents()
+
+    def test_interpret_verify_quote_result_handles_null_and_string_similarity(self) -> None:
+        null_sim = interpret_verify_quote_result(
+            quote="Diffeomorphic models represent the same physical situation.",
+            doc_id="earman-norton-1987",
+            doc_title="Earman & Norton (1987)",
+            tool_output={
+                "text": '{"found": true, "similarity": null, "printed_page": "518"}',
+                "parsed": {"found": True, "similarity": None, "printed_page": "518"},
+            },
+        )
+        self.assertEqual(null_sim["match_type"], "exact")
+        self.assertEqual(null_sim["page"], "518")
+
+        near_sim = interpret_verify_quote_result(
+            quote="Diffeomorphic models represent a similar physical situation.",
+            doc_id="earman-norton-1987",
+            doc_title="Earman & Norton (1987)",
+            tool_output={
+                "text": '{"matched": true, "similarity": 0.88, "page": 12}',
+                "parsed": {"matched": True, "similarity": 0.88, "page": 12},
+            },
+        )
+        self.assertEqual(near_sim["match_type"], "near")
+        self.assertEqual(near_sim["page"], "12")
 
 
 if __name__ == "__main__":

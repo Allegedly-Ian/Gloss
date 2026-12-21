@@ -405,8 +405,24 @@ class ConfigStore:
                 raw_pw = patch["library_password"]
                 if raw_pw is not None and not is_masked_placeholder(raw_pw):
                     new_pw = str(raw_pw)
-                    if new_pw != secrets["library_password"]:
+                    pw_changed = new_pw != secrets["library_password"]
+                    has_cached_tokens = any(
+                        isinstance(sess, dict)
+                        and (sess.get("access_token") or sess.get("refresh_token"))
+                        for sess in secrets.get("oauth_sessions", {}).values()
+                    )
+                    if pw_changed or (not new_pw and has_cached_tokens):
                         secrets["library_password"] = new_pw
+                        for sess in secrets.get("oauth_sessions", {}).values():
+                            if isinstance(sess, dict):
+                                for tok_key in (
+                                    "access_token",
+                                    "refresh_token",
+                                    "expires_at",
+                                    "expires_in",
+                                    "token_type",
+                                ):
+                                    sess.pop(tok_key, None)
                         secrets_dirty = True
 
             if "library_bearer_token" in patch:

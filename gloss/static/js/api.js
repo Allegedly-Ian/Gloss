@@ -82,15 +82,17 @@ export const api = {
       body: { draft_text, seq },
       signal,
     }),
-  generatePartExample: (partId, slot = "fast") =>
-    requestJson("POST", `/api/parts/${partId}/generate-example`, { body: { slot } }),
-  generateSectionExamples: (sectionId, onlyMissing = true) =>
-    requestJson("POST", `/api/sections/${sectionId}/generate-examples`, {
-      body: { only_missing: onlyMissing },
+  generatePartExample: (partId, slot = null) =>
+    requestJson("POST", `/api/parts/${partId}/generate-example`, {
+      body: slot ? { slot } : {},
     }),
-  generatePaperExamples: (paperId, onlyMissing = true) =>
+  generateSectionExamples: (sectionId, onlyMissing = true, slot = null) =>
+    requestJson("POST", `/api/sections/${sectionId}/generate-examples`, {
+      body: slot ? { only_missing: onlyMissing, slot } : { only_missing: onlyMissing },
+    }),
+  generatePaperExamples: (paperId, onlyMissing = true, slot = null) =>
     requestJson("POST", `/api/papers/${paperId}/generate-examples`, {
-      body: { only_missing: onlyMissing },
+      body: slot ? { only_missing: onlyMissing, slot } : { only_missing: onlyMissing },
     }),
 
   checkPartAccuracy: (partId, force = true) =>

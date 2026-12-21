@@ -106,6 +106,14 @@ def _parse_bool_param(raw: str | None, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _opt_str(body: dict[str, Any], key: str) -> str | None:
+    if key not in body or body[key] is None:
+        return None
+    if not isinstance(body[key], str):
+        raise ValidationError(f"'{key}' must be a string.")
+    return body[key]
+
+
 class GlossRequestHandler(BaseHTTPRequestHandler):
     """REST `/api/*` and static UI request router."""
 
@@ -206,14 +214,23 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     def _serve_static(self, rel_path: str) -> None:
-        # Reject explicit parent-traversal tokens before path resolution.
+        # Reject control/NUL bytes and explicit parent-traversal tokens before path resolution.
         unquoted = urllib.parse.unquote(rel_path)
+        if "\x00" in unquoted or any(ord(ch) < 32 for ch in unquoted):
+            self._send_error_json(400, "Invalid characters in static path.", code="bad_request")
+            return
         parts = [seg for seg in unquoted.replace("\\", "/").split("/") if seg]
         if any(seg in ("..", ".") for seg in parts):
             self._send_error_json(403, "Path traversal denied.", code="forbidden")
             return
 
-        candidate = (STATIC_DIR.joinpath(*parts) if parts else (STATIC_DIR / "index.html")).resolve()
+        try:
+            candidate = (
+                STATIC_DIR.joinpath(*parts) if parts else (STATIC_DIR / "index.html")
+            ).resolve()
+        except (OSError, ValueError):
+            self._send_error_json(400, "Invalid static asset path.", code="bad_request")
+            return
         if not candidate.is_relative_to(STATIC_DIR):
             self._send_error_json(403, "Path traversal denied.", code="forbidden")
             return
@@ -235,28 +252,32 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     def _dispatch(self, method: str) -> None:
-        parsed_url = urllib.parse.urlsplit(self.path)
-        raw_path = parsed_url.path
-        path = raw_path.rstrip("/") if raw_path != "/" else "/"
-        query = urllib.parse.parse_qs(parsed_url.query)
-
-        if not path.startswith("/api/") and path != "/api":
-            if method != "GET":
-                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
-                return
-            if path in ("/", "/index.html"):
-                self._serve_static("index.html")
-                return
-            if raw_path.startswith("/static/"):
-                self._serve_static(raw_path[len("/static/") :])
-                return
-            if path == "/favicon.ico":
-                self._send_bytes(204, b"", "image/x-icon")
-                return
-            self._send_error_json(404, "Route not found.", code="not_found")
-            return
-
         try:
+            parsed_url = urllib.parse.urlsplit(self.path)
+            raw_path = parsed_url.path
+            unquoted_path = urllib.parse.unquote(raw_path)
+            if "\x00" in unquoted_path or any(ord(ch) < 32 for ch in unquoted_path):
+                self._send_error_json(400, "Invalid characters in request path.", code="bad_request")
+                return
+            path = raw_path.rstrip("/") if raw_path != "/" else "/"
+            query = urllib.parse.parse_qs(parsed_url.query)
+
+            if not path.startswith("/api/") and path != "/api":
+                if method != "GET":
+                    self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+                    return
+                if path in ("/", "/index.html"):
+                    self._serve_static("index.html")
+                    return
+                if raw_path.startswith("/static/"):
+                    self._serve_static(raw_path[len("/static/") :])
+                    return
+                if path == "/favicon.ico":
+                    self._send_bytes(204, b"", "image/x-icon")
+                    return
+                self._send_error_json(404, "Route not found.", code="not_found")
+                return
+
             self._handle_api(method, path, query)
         except NotFoundError as exc:
             self._send_error_json(404, str(exc), code="not_found")
@@ -351,9 +372,9 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body(allow_empty=False)
                 updated = app.db.update_paper(
                     paper_id,
-                    title=body["title"] if "title" in body else None,
-                    thesis=body["thesis"] if "thesis" in body else None,
-                    author=body["author"] if "author" in body else None,
+                    title=_opt_str(body, "title"),
+                    thesis=_opt_str(body, "thesis"),
+                    author=_opt_str(body, "author"),
                 )
                 self._send_json(200, updated)
                 return
@@ -474,8 +495,8 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body(allow_empty=False)
                 sec = app.db.update_section(
                     section_id,
-                    title=body["title"] if "title" in body else None,
-                    job=body["job"] if "job" in body else None,
+                    title=_opt_str(body, "title"),
+                    job=_opt_str(body, "job"),
                     position=int(body["position"]) if body.get("position") is not None else None,
                 )
                 self._send_json(200, sec)
@@ -532,7 +553,7 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body(allow_empty=False)
                 para = app.db.update_paragraph(
                     paragraph_id,
-                    job=body["job"] if "job" in body else None,
+                    job=_opt_str(body, "job"),
                     position=int(body["position"]) if body.get("position") is not None else None,
                 )
                 self._send_json(200, para)
@@ -581,9 +602,9 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body(allow_empty=False)
                 part = app.db.update_part(
                     part_id,
-                    job=body["job"] if "job" in body else None,
-                    example_text=body["example_text"] if "example_text" in body else None,
-                    draft_text=body["draft_text"] if "draft_text" in body else None,
+                    job=_opt_str(body, "job"),
+                    example_text=_opt_str(body, "example_text"),
+                    draft_text=_opt_str(body, "draft_text"),
                     position=int(body["position"]) if body.get("position") is not None else None,
                 )
                 self._send_json(200, part)
@@ -659,10 +680,10 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body(allow_empty=False)
                 updated = app.db.update_reading(
                     reading_id,
-                    scope_type=body["scope_type"] if "scope_type" in body else None,
+                    scope_type=_opt_str(body, "scope_type"),
                     scope_id=int(body["scope_id"]) if body.get("scope_id") is not None else None,
-                    doc_title=body["doc_title"] if "doc_title" in body else None,
-                    locator=body["locator"] if "locator" in body else None,
+                    doc_title=_opt_str(body, "doc_title"),
+                    locator=_opt_str(body, "locator"),
                 )
                 self._send_json(200, updated)
                 return

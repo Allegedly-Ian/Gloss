@@ -48,15 +48,27 @@ async function refreshPaperSelect(selectFirstIfMissing = false) {
   }
 }
 
-async function loadPaper(paperId) {
+async function loadPaper(paperId, { resetDismissedRed = false } = {}) {
+  const switchingPaper = !state.currentPaper || state.currentPaper.id !== Number(paperId);
   clearAllPartTimers();
   state.partCoachSeq.clear();
   state.partCoachLoading.clear();
   state.partCoachHint.clear();
+  state.pendingSweepReload = false;
+  if (switchingPaper) {
+    state.openExamples.clear();
+    state.openCritiques.clear();
+    state.dismissedRedCritiques.clear();
+    state.filterPartId = null;
+  } else if (resetDismissedRed) {
+    state.dismissedRedCritiques.clear();
+  }
 
   const tree = await api.getPaper(paperId);
   state.currentPaper = tree;
-  state.activeScope = { scope_type: "paper", scope_id: tree.id };
+  if (switchingPaper || !state.activeScope) {
+    state.activeScope = { scope_type: "paper", scope_id: tree.id };
+  }
 
   const select = document.getElementById("paper-select");
   if (select) select.value = String(tree.id);
@@ -86,7 +98,8 @@ async function pollSchedulerStatus() {
   const pill = document.getElementById("scheduler-status-pill");
   if (!pill) return;
   try {
-    const prevLastRun = state.schedulerStatus?.last_run_at;
+    const hadBaseline = state.schedulerStatus !== null;
+    const prevLastRun = state.schedulerStatus?.last_run_at ?? null;
     const st = await api.getSchedulerStatus();
     state.schedulerStatus = st;
 
@@ -106,16 +119,23 @@ async function pollSchedulerStatus() {
       pill.textContent = `Hourly Accuracy: every ${st.interval_seconds}s`;
     }
 
-    // Reload paper grades if a background hourly sweep completed since last poll
+    // Flag reload whenever a background hourly sweep completed since our baseline poll
     if (
+      hadBaseline &&
       st.last_run_at &&
-      prevLastRun &&
       st.last_run_at !== prevLastRun &&
-      st.last_run_summary?.evaluated_count > 0 &&
+      st.last_run_summary?.evaluated_count > 0
+    ) {
+      state.pendingSweepReload = true;
+    }
+
+    if (
+      state.pendingSweepReload &&
       state.currentPaper &&
       state.autosaveTimers.size === 0
     ) {
-      await loadPaper(state.currentPaper.id);
+      state.pendingSweepReload = false;
+      await loadPaper(state.currentPaper.id, { resetDismissedRed: true });
     }
   } catch {
     pill.textContent = "Hourly Accuracy: offline";
@@ -225,7 +245,7 @@ async function initApp() {
     btn.textContent = "Grading…";
     try {
       const res = await api.sweepPaperAccuracy(state.currentPaper.id, false);
-      await loadPaper(state.currentPaper.id);
+      await loadPaper(state.currentPaper.id, { resetDismissedRed: true });
       showToast(
         `Sweep complete: ${res.evaluated_count} graded, ${res.skipped_unchanged_count} unchanged skipped.`,
         "success"

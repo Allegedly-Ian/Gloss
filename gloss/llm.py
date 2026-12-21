@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import urllib.error
@@ -59,12 +60,19 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
         raise LLMSchemaError("Model returned empty text instead of a JSON object.")
 
     cleaned = raw_text.strip()
-    candidates: list[str] = [cleaned]
+    try:
+        direct = json.loads(cleaned)
+        if isinstance(direct, dict):
+            return direct
+    except json.JSONDecodeError:
+        pass
 
+    candidates: list[str] = []
     for m in _CODE_FENCE_RE.finditer(cleaned):
         fenced = m.group(1).strip()
         if fenced:
-            candidates.insert(0, fenced)
+            candidates.append(fenced)
+    candidates.append(cleaned)
 
     decoder = json.JSONDecoder()
     for candidate in candidates:
@@ -350,6 +358,11 @@ class LLMClient:
             ) from exc
         except TimeoutError as exc:
             raise LLMUpstreamError(f"Timed out waiting for {prov} API response.") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            safe_err = redact_secret(str(exc), clean_key)
+            raise LLMUpstreamError(
+                f"Connection error communicating with {prov} API ({safe_err})."
+            ) from exc
 
         try:
             wire_json = json.loads(raw_bytes.decode("utf-8"))

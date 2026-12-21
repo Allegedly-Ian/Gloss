@@ -49,6 +49,16 @@ class HTTPAndUIContractTests(unittest.TestCase):
                 t_status, _, _ = srv.request("GET", bad_path)
                 self.assertEqual(t_status, 403)
 
+            # Encoded NUL and ASCII control bytes must be rejected cleanly with 400
+            for nul_path in (
+                "/static/%00",
+                "/static/js/%00app.js",
+                "/%00",
+                "/static/%1f",
+            ):
+                n_status, _, _ = srv.request("GET", nul_path)
+                self.assertEqual(n_status, 400, f"Expected 400 for {nul_path}, got {n_status}")
+
     def test_settings_secret_masking_and_non_destructive_updates(self) -> None:
         with RunningGlossServer(enable_scheduler=False, seed_if_empty=False) as srv:
             raw_gem_key = "AIzaSySecretGeminiKey9876"
@@ -279,6 +289,315 @@ class HTTPAndUIContractTests(unittest.TestCase):
             self.assertEqual(js_st, 200)
             self.assertEqual(json.loads(js_bytes.decode("utf-8"))["format"], "gloss-outline-v1")
 
+    def test_complete_http_crud_library_proxies_batch_examples_and_paper_sweep_routes(self) -> None:
+        def llm_responder(
+            provider: str,
+            model: str,
+            headers: dict[str, str],
+            body: dict[str, Any],
+        ) -> str:
+            if provider == "anthropic":
+                user_msg = body["messages"][0]["content"]
+                if "illustrating how this Part could fulfill its job" in user_msg:
+                    return json.dumps({"example_text": f"Frontier example via {model}."})
+                return json.dumps(
+                    {
+                        "status": "yellow",
+                        "summary": "Charitable tension noted.",
+                        "rationale": "Check Maudlin p. 86 qualification.",
+                        "citations": [{"source": "Maudlin 1988", "locator": "p. 86"}],
+                    }
+                )
+            return json.dumps({"example_text": f"Fast example via {model}."})
+
+        with (
+            MockLibraryServer(password="proxy-pw") as lib_srv,
+            MockLLMServer(responder=llm_responder) as llm_srv,
+            RunningGlossServer(enable_scheduler=False, seed_if_empty=False) as srv,
+        ):
+            srv.request_json(
+                "PUT",
+                "/api/settings",
+                {
+                    "frontier": {
+                        "provider": "anthropic",
+                        "model": "claude-opus-4-1",
+                        "base_url": llm_srv.base_url,
+                    },
+                    "fast": {
+                        "provider": "openai",
+                        "model": "gpt-4.1-mini",
+                        "base_url": llm_srv.base_url,
+                    },
+                    "example_slot": "frontier",
+                    "api_keys": {
+                        "anthropic": "sk-ant-route-test",
+                        "openai": "sk-oai-route-test",
+                    },
+                    "library_url": lib_srv.base_url,
+                    "library_password": "proxy-pw",
+                },
+            )
+
+            # 1. Sample paper route
+            smp_st, sample_paper = srv.request_json("POST", "/api/papers/sample")
+            self.assertEqual(smp_st, 201)
+            self.assertEqual(sample_paper["part_count"], 18)
+
+            # 2. All Library proxy routes: document info, search, concordance, read-pages, verify-quote
+            di_st, di_res = srv.request_json("GET", "/api/library/documents/earman-norton-1987")
+            self.assertEqual(di_st, 200)
+            self.assertIn("What Price Spacetime Substantivalism?", di_res["text"])
+
+            sr_st, sr_res = srv.request_json(
+                "POST",
+                "/api/library/search",
+                {"query": "Leibniz Equivalence", "doc_id": "earman-norton-1987", "folder": "spacetime"},
+            )
+            self.assertEqual(sr_st, 200)
+            self.assertIn("Search hits", sr_res["text"])
+
+            cc_st, cc_res = srv.request_json(
+                "POST",
+                "/api/library/concordance",
+                {"doc_id": "earman-norton-1987", "terms": "diffeomorphic", "context": 1, "pages": "12-13"},
+            )
+            self.assertEqual(cc_st, 200)
+            self.assertIn("Concordance in earman-norton-1987", cc_res["text"])
+
+            rp_st, rp_res = srv.request_json(
+                "POST",
+                "/api/library/read-pages",
+                {"doc_id": "earman-norton-1987", "start_page": 12, "end_page": 13},
+            )
+            self.assertEqual(rp_st, 200)
+            self.assertIn("printed 518", rp_res["text"])
+            self.assertIn("printed 524", rp_res["text"])
+
+            vq_st, vq_res = srv.request_json(
+                "POST",
+                "/api/library/verify-quote",
+                {
+                    "doc_id": "earman-norton-1987",
+                    "quote": "Diffeomorphic models represent the same physical situation.",
+                    "page": 12,
+                },
+            )
+            self.assertEqual(vq_st, 200)
+            self.assertEqual(vq_res["verification"]["match_type"], "exact")
+
+            # 3. Create paper + full hierarchy CRUD (POST/PATCH/move/DELETE)
+            cp_st, created = srv.request_json(
+                "POST",
+                "/api/papers",
+                {"title": "Draft Paper", "thesis": "Initial thesis", "author": "Init Author", "init_structure": False},
+            )
+            self.assertEqual(cp_st, 201)
+            pid = created["id"]
+
+            up_st, patched_paper = srv.request_json(
+                "PATCH",
+                f"/api/papers/{pid}",
+                {"title": "Revised Paper", "thesis": "Revised thesis", "author": "R. Carnap"},
+            )
+            self.assertEqual(up_st, 200)
+            self.assertEqual(patched_paper["title"], "Revised Paper")
+            self.assertEqual(patched_paper["author"], "R. Carnap")
+
+            s1_st, sec1 = srv.request_json(
+                "POST",
+                f"/api/papers/{pid}/sections",
+                {"title": "1. Opening", "job": "Open argument", "init_children": False},
+            )
+            s2_st, sec2 = srv.request_json(
+                "POST",
+                f"/api/papers/{pid}/sections",
+                {"title": "2. Reply", "job": "Reply job", "init_children": False},
+            )
+            self.assertEqual(s1_st, 201)
+            self.assertEqual(s2_st, 201)
+
+            ps_st, patched_sec = srv.request_json(
+                "PATCH",
+                f"/api/sections/{sec1['id']}",
+                {"title": "1. Revised Opening", "job": "Updated section job"},
+            )
+            self.assertEqual(ps_st, 200)
+            self.assertEqual(patched_sec["title"], "1. Revised Opening")
+
+            ms_st, moved_sec = srv.request_json(
+                "POST",
+                f"/api/sections/{sec2['id']}/move",
+                {"direction": "up"},
+            )
+            self.assertEqual(ms_st, 200)
+            self.assertEqual(moved_sec["position"], 0)
+
+            pr1_st, para1 = srv.request_json(
+                "POST",
+                f"/api/sections/{sec1['id']}/paragraphs",
+                {"job": "Para 1 job", "init_children": False},
+            )
+            pr2_st, para2 = srv.request_json(
+                "POST",
+                f"/api/sections/{sec1['id']}/paragraphs",
+                {"job": "Para 2 job", "init_children": False},
+            )
+            self.assertEqual(pr1_st, 201)
+            self.assertEqual(pr2_st, 201)
+
+            ppr_st, patched_para = srv.request_json(
+                "PATCH",
+                f"/api/paragraphs/{para1['id']}",
+                {"job": "Updated Para 1 job"},
+            )
+            self.assertEqual(ppr_st, 200)
+            self.assertEqual(patched_para["job"], "Updated Para 1 job")
+
+            mpr_st, moved_para = srv.request_json(
+                "POST",
+                f"/api/paragraphs/{para2['id']}/move",
+                {"direction": "up"},
+            )
+            self.assertEqual(mpr_st, 200)
+            self.assertEqual(moved_para["position"], 0)
+
+            pt1_st, part1 = srv.request_json(
+                "POST",
+                f"/api/paragraphs/{para1['id']}/parts",
+                {"job": "Part 1 job", "draft_text": "Initial draft."},
+            )
+            pt2_st, part2 = srv.request_json(
+                "POST",
+                f"/api/paragraphs/{para1['id']}/parts",
+                {"job": "Part 2 job"},
+            )
+            pt3_st, part3 = srv.request_json(
+                "POST",
+                f"/api/paragraphs/{para2['id']}/parts",
+                {"job": "Part 3 job"},
+            )
+            self.assertEqual((pt1_st, pt2_st, pt3_st), (201, 201, 201))
+
+            ppt_st, patched_part = srv.request_json(
+                "PATCH",
+                f"/api/parts/{part1['id']}",
+                {"job": "Updated Part 1 job", "draft_text": "Revised sentence one. Sentence two."},
+            )
+            self.assertEqual(ppt_st, 200)
+            self.assertEqual(patched_part["sentence_count"], 2)
+
+            # 4. Single-part, section, and paper example generation routes respecting example_slot="frontier"
+            ex1_st, ex1 = srv.request_json("POST", f"/api/parts/{part1['id']}/generate-example", {})
+            self.assertEqual(ex1_st, 200)
+            self.assertEqual(ex1["part"]["example_text"], "Frontier example via claude-opus-4-1.")
+
+            exs_st, exs = srv.request_json(
+                "POST",
+                f"/api/sections/{sec1['id']}/generate-examples",
+                {"only_missing": True},
+            )
+            self.assertEqual(exs_st, 200)
+            self.assertEqual(exs["generated_count"], 2)  # part2 and part3 were missing examples
+            self.assertEqual(exs["skipped_count"], 1)  # part1 already had example
+
+            # Add a part in sec2 and test paper-wide generate-examples
+            _, para_s2 = srv.request_json(
+                "POST",
+                f"/api/sections/{sec2['id']}/paragraphs",
+                {"job": "Sec 2 para", "init_children": True},
+            )
+            exp_st, exp = srv.request_json(
+                "POST",
+                f"/api/papers/{pid}/generate-examples",
+                {"only_missing": True},
+            )
+            self.assertEqual(exp_st, 200)
+            self.assertEqual(exp["generated_count"], 1)
+            self.assertEqual(exp["skipped_count"], 3)
+
+            # 5. Readings attach, PATCH re-bind, cross-paper rejection, refresh, and DELETE
+            att_st, reading = srv.request_json(
+                "POST",
+                f"/api/papers/{pid}/readings",
+                {
+                    "scope_type": "paper",
+                    "scope_id": pid,
+                    "kind": "pages",
+                    "doc_id": "maudlin-1988",
+                    "doc_title": "Maudlin (1988)",
+                    "start_page": 5,
+                    "end_page": 5,
+                    "pull": True,
+                },
+            )
+            self.assertEqual(att_st, 201)
+            self.assertIn("[rev=1]", reading["content_text"])
+
+            # Rebind reading to part1
+            rb_st, rebound = srv.request_json(
+                "PATCH",
+                f"/api/readings/{reading['id']}",
+                {"scope_type": "part", "scope_id": part1["id"], "doc_title": "Maudlin 1988 (Part 1)"},
+            )
+            self.assertEqual(rb_st, 200)
+            self.assertEqual(rebound["scope_type"], "part")
+            self.assertEqual(rebound["scope_id"], part1["id"])
+
+            # Cross-paper re-binding returns 400
+            bad_rb_st, _ = srv.request_json(
+                "PATCH",
+                f"/api/readings/{reading['id']}",
+                {"scope_type": "section", "scope_id": sample_paper["sections"][0]["id"]},
+            )
+            self.assertEqual(bad_rb_st, 400)
+
+            # 6. Paper accuracy-sweep route + refresh reading invalidating hash
+            sw1_st, sw1 = srv.request_json(
+                "POST",
+                f"/api/papers/{pid}/accuracy-sweep",
+                {"force": False},
+            )
+            self.assertEqual(sw1_st, 200)
+            self.assertEqual(sw1["evaluated_count"], 1)
+            self.assertEqual(sw1["status_counts"]["yellow"], 1)
+
+            # Second sweep skips unchanged
+            sw2_st, sw2 = srv.request_json(
+                "POST",
+                f"/api/papers/{pid}/accuracy-sweep",
+                {"force": False},
+            )
+            self.assertEqual(sw2_st, 200)
+            self.assertEqual(sw2["evaluated_count"], 0)
+            self.assertEqual(sw2["skipped_unchanged_count"], 1)
+
+            # Refresh reading pulls [rev=2] and marks part1 stale again
+            lib_srv.page_revision = 2
+            rf_st, refreshed = srv.request_json("POST", f"/api/readings/{reading['id']}/refresh")
+            self.assertEqual(rf_st, 200)
+            self.assertIn("[rev=2]", refreshed["content_text"])
+            _, pt1_after_rf = srv.request_json("GET", f"/api/parts/{part1['id']}")
+            self.assertTrue(pt1_after_rf["accuracy_stale"])
+
+            # Delete reading, part, paragraph, section, and paper over HTTP
+            del_r_st, _ = srv.request_json("DELETE", f"/api/readings/{reading['id']}")
+            self.assertEqual(del_r_st, 200)
+
+            del_pt_st, _ = srv.request_json("DELETE", f"/api/parts/{part2['id']}")
+            self.assertEqual(del_pt_st, 200)
+
+            del_pr_st, _ = srv.request_json("DELETE", f"/api/paragraphs/{para2['id']}")
+            self.assertEqual(del_pr_st, 200)
+
+            del_sc_st, _ = srv.request_json("DELETE", f"/api/sections/{sec2['id']}")
+            self.assertEqual(del_sc_st, 200)
+
+            del_pp_st, _ = srv.request_json("DELETE", f"/api/papers/{pid}")
+            self.assertEqual(del_pp_st, 200)
+            missing_st, _ = srv.request_json("GET", f"/api/papers/{pid}")
+            self.assertEqual(missing_st, 404)
+
     def test_frontend_es_module_imports_and_realtime_coach_contracts(self) -> None:
         js_dir = STATIC_DIR / "js"
         exports_by_file: dict[str, set[str]] = {}
@@ -307,9 +626,136 @@ class HTTPAndUIContractTests(unittest.TestCase):
 
         editor_js = (js_dir / "editor.js").read_text(encoding="utf-8")
         sentences_js = (js_dir / "sentences.js").read_text(encoding="utf-8")
+        api_js = (js_dir / "api.js").read_text(encoding="utf-8")
+        app_js = (js_dir / "app.js").read_text(encoding="utf-8")
+        library_js = (js_dir / "library.js").read_text(encoding="utf-8")
+
         self.assertIn("AbortController", editor_js)
         self.assertIn("650", editor_js)
+        self.assertIn("dismissedRedCritiques", editor_js)
+        self.assertIn("data-example-chevron", editor_js)
+        self.assertIn("cancelInFlightCoach", editor_js)
+        self.assertIn("mergePartFromServer", editor_js)
+        self.assertIn("slot = null", api_js)
+        self.assertIn("body: slot ? { slot } : {}", api_js)
+        self.assertIn("const hadBaseline = state.schedulerStatus !== null;", app_js)
+        self.assertIn("browseForm", library_js)
+        self.assertIn("lib-preview-output-slot", library_js)
         self.assertIn(r"\u2014", sentences_js)
+
+        # Verify balanced brackets/braces/parens/quotes/template-literals across every JS file
+        for p in sorted(js_dir.glob("*.js")):
+            self._assert_balanced_js_delimiters(p.name, p.read_text(encoding="utf-8"))
+
+    def _assert_balanced_js_delimiters(self, filename: str, src: str) -> None:
+        """Lexically scan ES2022 JS source to verify balanced (), [], {}, strings, and `${...}`."""
+        stack: list[str] = []
+        i = 0
+        n = len(src)
+        pairs = {")": "(", "]": "[", "}": "{"}
+
+        def prev_non_space(idx: int) -> str:
+            j = idx - 1
+            while j >= 0 and src[j].isspace():
+                j -= 1
+            return src[j] if j >= 0 else ""
+
+        while i < n:
+            top = stack[-1] if stack else ""
+            ch = src[i]
+
+            # Inside template literal text mode
+            if top == "`":
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == "`":
+                    stack.pop()
+                    i += 1
+                    continue
+                if ch == "$" and i + 1 < n and src[i + 1] == "{":
+                    stack.append("${")
+                    i += 2
+                    continue
+                i += 1
+                continue
+
+            # Line comment
+            if ch == "/" and i + 1 < n and src[i + 1] == "/":
+                nl = src.find("\n", i + 2)
+                i = n if nl == -1 else nl + 1
+                continue
+
+            # Block comment
+            if ch == "/" and i + 1 < n and src[i + 1] == "*":
+                end = src.find("*/", i + 2)
+                self.assertNotEqual(end, -1, f"Unclosed block comment in {filename}")
+                i = end + 2
+                continue
+
+            # Single or double quoted string
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                while i < n:
+                    if src[i] == "\\":
+                        i += 2
+                        continue
+                    if src[i] == quote:
+                        break
+                    self.assertNotEqual(src[i], "\n", f"Unclosed string literal in {filename}")
+                    i += 1
+                self.assertLess(i, n, f"Unclosed string literal in {filename}")
+                i += 1
+                continue
+
+            # Regex literal (heuristic after `(`, `=`, `:`, `,`, `!`, `&`, `|`, `?`, `[`, `{`, `;`, `return`)
+            if ch == "/" and prev_non_space(i) in ("(", "=", ":", ",", "!", "&", "|", "?", "[", "{", ";"):
+                i += 1
+                in_char_class = False
+                while i < n:
+                    if src[i] == "\\":
+                        i += 2
+                        continue
+                    if src[i] == "[":
+                        in_char_class = True
+                    elif src[i] == "]":
+                        in_char_class = False
+                    elif src[i] == "/" and not in_char_class:
+                        break
+                    i += 1
+                self.assertLess(i, n, f"Unclosed regex literal in {filename}")
+                i += 1
+                continue
+
+            if ch == "`":
+                stack.append("`")
+                i += 1
+                continue
+
+            if ch in ("(", "[", "{"):
+                stack.append(ch)
+                i += 1
+                continue
+
+            if ch in (")", "]", "}"):
+                self.assertTrue(stack, f"Unexpected '{ch}' in {filename} at offset {i}")
+                if ch == "}" and stack[-1] == "${":
+                    stack.pop()
+                else:
+                    expected = pairs[ch]
+                    actual = stack.pop()
+                    self.assertEqual(
+                        actual,
+                        expected,
+                        f"Mismatched '{ch}' (opened '{actual}') in {filename} at offset {i}",
+                    )
+                i += 1
+                continue
+
+            i += 1
+
+        self.assertEqual(stack, [], f"Unclosed delimiters {stack} in {filename}")
 
     def test_cli_python_m_gloss_subprocess_startup_and_clean_sigterm_shutdown(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent

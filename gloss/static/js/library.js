@@ -23,6 +23,122 @@ let lastBrowseDocsOutput = "";
 let lastDocInfoOutput = "";
 let lastVerifyOutput = null;
 
+const browseForm = {
+  docQuery: "",
+  pagesStart: "1",
+  pagesEnd: "",
+  concTerms: "",
+  concContext: "1",
+  concPages: "",
+  searchQuery: "",
+  searchDocId: "",
+  searchDocIdEdited: false,
+  searchFolder: "",
+  verifyQuote: "",
+  verifyPage: "",
+};
+
+function renderDocsOutputHtml() {
+  const parts = [];
+  if (lastBrowseDocsOutput) {
+    parts.push(
+      `<div class="reading-card"><strong>Documents:</strong><pre class="reading-extract-pre">${escapeHtml(
+        lastBrowseDocsOutput
+      )}</pre></div>`
+    );
+  }
+  if (lastDocInfoOutput) {
+    parts.push(
+      `<div class="reading-card"><strong>Document Info:</strong><pre class="reading-extract-pre">${escapeHtml(
+        lastDocInfoOutput
+      )}</pre></div>`
+    );
+  }
+  return parts.join("");
+}
+
+function renderPreviewOutputHtml() {
+  if (!lastPreviewResult || state.librarySubtool === "documents" || state.librarySubtool === "verify") {
+    return "";
+  }
+  return `<div class="reading-card" style="margin-top: 12px;">
+    <strong>Preview:</strong>
+    <pre class="reading-extract-pre">${escapeHtml(lastPreviewResult)}</pre>
+  </div>`;
+}
+
+function renderVerifyOutputHtml() {
+  if (!lastVerifyOutput) return "";
+  return `<div class="reading-card" style="margin-top: 10px;">
+    <div>
+      <span class="quote-badge ${escapeHtml(lastVerifyOutput.match_type)}">${escapeHtml(
+    lastVerifyOutput.match_type.replace("_", " ")
+  )}</span>
+      <strong>${escapeHtml(lastVerifyOutput.doc_id)}</strong>
+      ${lastVerifyOutput.page ? `(p. ${escapeHtml(lastVerifyOutput.page)})` : ""}
+    </div>
+    <pre class="reading-extract-pre">${escapeHtml(lastVerifyOutput.detail || "")}</pre>
+  </div>`;
+}
+
+function syncBrowseFormField(target) {
+  if (!target || !target.id) return;
+  switch (target.id) {
+    case "lib-doc-query":
+      browseForm.docQuery = target.value;
+      break;
+    case "lib-info-doc-id":
+    case "lib-pages-doc-id":
+    case "lib-conc-doc-id":
+    case "lib-verify-doc-id":
+      state.selectedLibraryDoc = {
+        ...state.selectedLibraryDoc,
+        doc_id: target.value,
+      };
+      break;
+    case "lib-pages-doc-title":
+    case "lib-conc-doc-title":
+      state.selectedLibraryDoc = {
+        ...state.selectedLibraryDoc,
+        doc_title: target.value,
+      };
+      break;
+    case "lib-pages-start":
+      browseForm.pagesStart = target.value;
+      break;
+    case "lib-pages-end":
+      browseForm.pagesEnd = target.value;
+      break;
+    case "lib-conc-terms":
+      browseForm.concTerms = target.value;
+      break;
+    case "lib-conc-context":
+      browseForm.concContext = target.value;
+      break;
+    case "lib-conc-pages":
+      browseForm.concPages = target.value;
+      break;
+    case "lib-search-query":
+      browseForm.searchQuery = target.value;
+      break;
+    case "lib-search-doc-id":
+      browseForm.searchDocId = target.value;
+      browseForm.searchDocIdEdited = true;
+      break;
+    case "lib-search-folder":
+      browseForm.searchFolder = target.value;
+      break;
+    case "lib-verify-quote":
+      browseForm.verifyQuote = target.value;
+      break;
+    case "lib-verify-page":
+      browseForm.verifyPage = target.value;
+      break;
+    default:
+      break;
+  }
+}
+
 export function configureLibraryCallbacks(cbs) {
   libCallbacks = { ...libCallbacks, ...cbs };
 }
@@ -246,6 +362,9 @@ function renderBrowseLibraryTab() {
   const sub = state.librarySubtool;
   const docIdVal = escapeHtml(state.selectedLibraryDoc.doc_id || "");
   const docTitleVal = escapeHtml(state.selectedLibraryDoc.doc_title || "");
+  const searchDocIdVal = escapeHtml(
+    browseForm.searchDocIdEdited ? browseForm.searchDocId : state.selectedLibraryDoc.doc_id || ""
+  );
 
   let toolFormHtml = "";
   if (sub === "documents") {
@@ -253,7 +372,9 @@ function renderBrowseLibraryTab() {
       <div class="form-field">
         <label>Filter Documents (title / author / folder)</label>
         <div style="display: flex; gap: 6px;">
-          <input type="text" id="lib-doc-query" class="form-input" style="flex: 1;" placeholder="e.g. Earman, Maudlin, spacetime..." />
+          <input type="text" id="lib-doc-query" class="form-input" style="flex: 1;" value="${escapeHtml(
+            browseForm.docQuery
+          )}" placeholder="e.g. Earman, Maudlin, spacetime..." />
           <button class="btn btn-primary" type="button" data-lib-action="run-list-docs">List</button>
         </div>
       </div>
@@ -264,20 +385,7 @@ function renderBrowseLibraryTab() {
           <button class="btn btn-light" type="button" data-lib-action="run-doc-info">Info</button>
         </div>
       </div>
-      ${
-        lastBrowseDocsOutput
-          ? `<div class="reading-card"><strong>Documents:</strong><pre class="reading-extract-pre">${escapeHtml(
-              lastBrowseDocsOutput
-            )}</pre></div>`
-          : ""
-      }
-      ${
-        lastDocInfoOutput
-          ? `<div class="reading-card"><strong>Document Info:</strong><pre class="reading-extract-pre">${escapeHtml(
-              lastDocInfoOutput
-            )}</pre></div>`
-          : ""
-      }
+      <div id="lib-docs-output-slot">${renderDocsOutputHtml()}</div>
     `;
   } else if (sub === "pages") {
     toolFormHtml = `
@@ -292,11 +400,15 @@ function renderBrowseLibraryTab() {
       <div class="form-grid">
         <div class="form-field">
           <label>Start Page</label>
-          <input type="number" id="lib-pages-start" class="form-input" value="1" min="1" />
+          <input type="number" id="lib-pages-start" class="form-input" value="${escapeHtml(
+            browseForm.pagesStart || "1"
+          )}" min="1" />
         </div>
         <div class="form-field">
           <label>End Page (optional)</label>
-          <input type="number" id="lib-pages-end" class="form-input" placeholder="e.g. 5" min="1" />
+          <input type="number" id="lib-pages-end" class="form-input" value="${escapeHtml(
+            browseForm.pagesEnd
+          )}" placeholder="e.g. 5" min="1" />
         </div>
       </div>
       <div style="display: flex; gap: 8px; margin-top: 4px;">
@@ -316,16 +428,22 @@ function renderBrowseLibraryTab() {
       </div>
       <div class="form-field">
         <label>Terms</label>
-        <input type="text" id="lib-conc-terms" class="form-input" placeholder="e.g. metric essentialism diffeomorphism" />
+        <input type="text" id="lib-conc-terms" class="form-input" value="${escapeHtml(
+          browseForm.concTerms
+        )}" placeholder="e.g. metric essentialism diffeomorphism" />
       </div>
       <div class="form-grid">
         <div class="form-field">
           <label>Surrounding Sentences</label>
-          <input type="number" id="lib-conc-context" class="form-input" value="1" min="0" max="5" />
+          <input type="number" id="lib-conc-context" class="form-input" value="${escapeHtml(
+            browseForm.concContext || "1"
+          )}" min="0" max="5" />
         </div>
         <div class="form-field">
           <label>Page Filter (optional)</label>
-          <input type="text" id="lib-conc-pages" class="form-input" placeholder="e.g. 82-95" />
+          <input type="text" id="lib-conc-pages" class="form-input" value="${escapeHtml(
+            browseForm.concPages
+          )}" placeholder="e.g. 82-95" />
         </div>
       </div>
       <div style="display: flex; gap: 8px; margin-top: 4px;">
@@ -337,16 +455,20 @@ function renderBrowseLibraryTab() {
     toolFormHtml = `
       <div class="form-field">
         <label>Full-Text Query</label>
-        <input type="text" id="lib-search-query" class="form-input" placeholder='e.g. "Leibniz equivalence" substantivalism' />
+        <input type="text" id="lib-search-query" class="form-input" value="${escapeHtml(
+          browseForm.searchQuery
+        )}" placeholder='e.g. "Leibniz equivalence" substantivalism' />
       </div>
       <div class="form-grid">
         <div class="form-field">
           <label>Restrict to <code>doc_id</code> (optional)</label>
-          <input type="text" id="lib-search-doc-id" class="form-input" value="${docIdVal}" placeholder="All documents" />
+          <input type="text" id="lib-search-doc-id" class="form-input" value="${searchDocIdVal}" placeholder="All documents" />
         </div>
         <div class="form-field">
           <label>Folder (optional)</label>
-          <input type="text" id="lib-search-folder" class="form-input" placeholder="e.g. spacetime" />
+          <input type="text" id="lib-search-folder" class="form-input" value="${escapeHtml(
+            browseForm.searchFolder
+          )}" placeholder="e.g. spacetime" />
         </div>
       </div>
       <div style="display: flex; gap: 8px; margin-top: 4px;">
@@ -355,18 +477,6 @@ function renderBrowseLibraryTab() {
       </div>
     `;
   } else if (sub === "verify") {
-    const vHtml = lastVerifyOutput
-      ? `<div class="reading-card" style="margin-top: 10px;">
-          <div>
-            <span class="quote-badge ${escapeHtml(lastVerifyOutput.match_type)}">${escapeHtml(
-          lastVerifyOutput.match_type.replace("_", " ")
-        )}</span>
-            <strong>${escapeHtml(lastVerifyOutput.doc_id)}</strong>
-            ${lastVerifyOutput.page ? `(p. ${escapeHtml(lastVerifyOutput.page)})` : ""}
-          </div>
-          <pre class="reading-extract-pre">${escapeHtml(lastVerifyOutput.detail || "")}</pre>
-        </div>`
-      : "";
     toolFormHtml = `
       <div class="form-field">
         <label>Document ID (<code>doc_id</code>)</label>
@@ -374,20 +484,20 @@ function renderBrowseLibraryTab() {
       </div>
       <div class="form-field">
         <label>Direct Quotation to Verify</label>
-        <textarea id="lib-verify-quote" class="form-textarea" style="min-height: 76px; font-family: var(--font-serif);" placeholder="Paste exact quotation..."></textarea>
+        <textarea id="lib-verify-quote" class="form-textarea" style="min-height: 76px; font-family: var(--font-serif);" placeholder="Paste exact quotation...">${escapeHtml(
+          browseForm.verifyQuote
+        )}</textarea>
+      </div>
+      <div class="form-field">
+        <label>Page Hint (optional)</label>
+        <input type="number" id="lib-verify-page" class="form-input" value="${escapeHtml(
+          browseForm.verifyPage
+        )}" placeholder="Optional PDF/printed page" min="1" />
       </div>
       <button class="btn btn-primary" type="button" data-lib-action="run-verify-quote">Verify Quote</button>
-      ${vHtml}
+      <div id="lib-verify-output-slot">${renderVerifyOutputHtml()}</div>
     `;
   }
-
-  const previewHtml =
-    lastPreviewResult && sub !== "documents" && sub !== "verify"
-      ? `<div class="reading-card" style="margin-top: 12px;">
-          <strong>Preview:</strong>
-          <pre class="reading-extract-pre">${escapeHtml(lastPreviewResult)}</pre>
-        </div>`
-      : "";
 
   container.innerHTML = `
     ${configAlert}
@@ -402,7 +512,7 @@ function renderBrowseLibraryTab() {
     </div>
 
     ${toolFormHtml}
-    ${previewHtml}
+    <div id="lib-preview-output-slot">${renderPreviewOutputHtml()}</div>
   `;
 }
 
@@ -425,6 +535,10 @@ export function attachLibraryEvents() {
   if (closeBtn) {
     closeBtn.addEventListener("click", () => closeLibraryDrawer());
   }
+
+  drawer.addEventListener("input", (ev) => {
+    syncBrowseFormField(ev.target);
+  });
 
   drawer.addEventListener("change", async (ev) => {
     const target = ev.target;
@@ -498,6 +612,7 @@ export function attachLibraryEvents() {
           showToast("Refreshed extract from PDF Library.", "success");
         } finally {
           actBtn.disabled = false;
+          actBtn.textContent = "Refresh";
         }
         return;
       }
@@ -512,12 +627,15 @@ export function attachLibraryEvents() {
       }
 
       if (act === "run-list-docs") {
-        const q = (document.getElementById("lib-doc-query")?.value || "").trim();
+        const q = (document.getElementById("lib-doc-query")?.value ?? browseForm.docQuery).trim();
+        browseForm.docQuery = q;
         actBtn.disabled = true;
         try {
           const res = await api.listLibraryDocuments(q, 60, 0);
           lastBrowseDocsOutput = res.text || "(no documents returned)";
-          renderBrowseLibraryTab();
+          const slot = document.getElementById("lib-docs-output-slot");
+          if (slot) slot.innerHTML = renderDocsOutputHtml();
+          else renderBrowseLibraryTab();
         } finally {
           actBtn.disabled = false;
         }
@@ -525,17 +643,27 @@ export function attachLibraryEvents() {
       }
 
       if (act === "run-doc-info") {
-        const docId = (document.getElementById("lib-info-doc-id")?.value || "").trim();
+        const docId = (
+          document.getElementById("lib-info-doc-id")?.value ??
+          state.selectedLibraryDoc.doc_id ??
+          ""
+        ).trim();
         if (!docId) {
           showToast("Enter a doc_id first.", "info");
           return;
         }
-        state.selectedLibraryDoc = { doc_id: docId, doc_title: docId };
+        const keepTitle =
+          state.selectedLibraryDoc.doc_id === docId && state.selectedLibraryDoc.doc_title
+            ? state.selectedLibraryDoc.doc_title
+            : docId;
+        state.selectedLibraryDoc = { doc_id: docId, doc_title: keepTitle };
         actBtn.disabled = true;
         try {
           const res = await api.getLibraryDocumentInfo(docId);
           lastDocInfoOutput = res.text || "(no document info)";
-          renderBrowseLibraryTab();
+          const slot = document.getElementById("lib-docs-output-slot");
+          if (slot) slot.innerHTML = renderDocsOutputHtml();
+          else renderBrowseLibraryTab();
         } finally {
           actBtn.disabled = false;
         }
@@ -544,19 +672,41 @@ export function attachLibraryEvents() {
 
       if (act === "preview-pages" || act === "attach-pages") {
         const scope = readSelectedTargetScope();
-        const doc_id = (document.getElementById("lib-pages-doc-id")?.value || "").trim();
-        const doc_title = (document.getElementById("lib-pages-doc-title")?.value || doc_id).trim();
-        const start_page = Number(document.getElementById("lib-pages-start")?.value || 1);
-        const endRaw = (document.getElementById("lib-pages-end")?.value || "").trim();
+        const doc_id = (
+          document.getElementById("lib-pages-doc-id")?.value ??
+          state.selectedLibraryDoc.doc_id ??
+          ""
+        ).trim();
+        const rawTitle = (
+          document.getElementById("lib-pages-doc-title")?.value ??
+          state.selectedLibraryDoc.doc_title ??
+          ""
+        ).trim();
+        const doc_title = rawTitle || doc_id;
+        const startRaw = (
+          document.getElementById("lib-pages-start")?.value ??
+          browseForm.pagesStart ??
+          "1"
+        ).trim();
+        const endRaw = (
+          document.getElementById("lib-pages-end")?.value ??
+          browseForm.pagesEnd ??
+          ""
+        ).trim();
+        browseForm.pagesStart = startRaw || "1";
+        browseForm.pagesEnd = endRaw;
+        const start_page = Number(browseForm.pagesStart);
         const end_page = endRaw ? Number(endRaw) : null;
-        state.selectedLibraryDoc = { doc_id, doc_title };
+        state.selectedLibraryDoc = { doc_id, doc_title: rawTitle };
 
         actBtn.disabled = true;
         try {
           if (act === "preview-pages") {
             const res = await api.readLibraryPages({ doc_id, start_page, end_page });
             lastPreviewResult = res.text;
-            renderBrowseLibraryTab();
+            const slot = document.getElementById("lib-preview-output-slot");
+            if (slot) slot.innerHTML = renderPreviewOutputHtml();
+            else renderBrowseLibraryTab();
           } else {
             await api.attachReading(paperId, {
               ...scope,
@@ -580,19 +730,46 @@ export function attachLibraryEvents() {
 
       if (act === "preview-concordance" || act === "attach-concordance") {
         const scope = readSelectedTargetScope();
-        const doc_id = (document.getElementById("lib-conc-doc-id")?.value || "").trim();
-        const doc_title = (document.getElementById("lib-conc-doc-title")?.value || doc_id).trim();
-        const terms = (document.getElementById("lib-conc-terms")?.value || "").trim();
-        const context = Number(document.getElementById("lib-conc-context")?.value || 1);
-        const pages = (document.getElementById("lib-conc-pages")?.value || "").trim();
-        state.selectedLibraryDoc = { doc_id, doc_title };
+        const doc_id = (
+          document.getElementById("lib-conc-doc-id")?.value ??
+          state.selectedLibraryDoc.doc_id ??
+          ""
+        ).trim();
+        const rawTitle = (
+          document.getElementById("lib-conc-doc-title")?.value ??
+          state.selectedLibraryDoc.doc_title ??
+          ""
+        ).trim();
+        const doc_title = rawTitle || doc_id;
+        const terms = (
+          document.getElementById("lib-conc-terms")?.value ??
+          browseForm.concTerms ??
+          ""
+        ).trim();
+        const ctxRaw = (
+          document.getElementById("lib-conc-context")?.value ??
+          browseForm.concContext ??
+          "1"
+        ).trim();
+        const pages = (
+          document.getElementById("lib-conc-pages")?.value ??
+          browseForm.concPages ??
+          ""
+        ).trim();
+        browseForm.concTerms = terms;
+        browseForm.concContext = ctxRaw || "1";
+        browseForm.concPages = pages;
+        const context = Number(browseForm.concContext);
+        state.selectedLibraryDoc = { doc_id, doc_title: rawTitle };
 
         actBtn.disabled = true;
         try {
           if (act === "preview-concordance") {
             const res = await api.concordanceLibrary({ doc_id, terms, context, pages });
             lastPreviewResult = res.text;
-            renderBrowseLibraryTab();
+            const slot = document.getElementById("lib-preview-output-slot");
+            if (slot) slot.innerHTML = renderPreviewOutputHtml();
+            else renderBrowseLibraryTab();
           } else {
             await api.attachReading(paperId, {
               ...scope,
@@ -617,16 +794,36 @@ export function attachLibraryEvents() {
 
       if (act === "preview-search" || act === "attach-search") {
         const scope = readSelectedTargetScope();
-        const query = (document.getElementById("lib-search-query")?.value || "").trim();
-        const doc_id = (document.getElementById("lib-search-doc-id")?.value || "").trim() || null;
-        const folder = (document.getElementById("lib-search-folder")?.value || "").trim();
+        const query = (
+          document.getElementById("lib-search-query")?.value ??
+          browseForm.searchQuery ??
+          ""
+        ).trim();
+        const rawSearchDoc = (
+          document.getElementById("lib-search-doc-id")?.value ??
+          (browseForm.searchDocIdEdited
+            ? browseForm.searchDocId
+            : state.selectedLibraryDoc.doc_id || "")
+        ).trim();
+        const doc_id = rawSearchDoc || null;
+        const folder = (
+          document.getElementById("lib-search-folder")?.value ??
+          browseForm.searchFolder ??
+          ""
+        ).trim();
+        browseForm.searchQuery = query;
+        browseForm.searchDocId = rawSearchDoc;
+        browseForm.searchDocIdEdited = true;
+        browseForm.searchFolder = folder;
 
         actBtn.disabled = true;
         try {
           if (act === "preview-search") {
             const res = await api.searchLibrary({ query, doc_id, folder });
             lastPreviewResult = res.text;
-            renderBrowseLibraryTab();
+            const slot = document.getElementById("lib-preview-output-slot");
+            if (slot) slot.innerHTML = renderPreviewOutputHtml();
+            else renderBrowseLibraryTab();
           } else {
             await api.attachReading(paperId, {
               ...scope,
@@ -649,17 +846,37 @@ export function attachLibraryEvents() {
       }
 
       if (act === "run-verify-quote") {
-        const doc_id = (document.getElementById("lib-verify-doc-id")?.value || "").trim();
-        const quote = (document.getElementById("lib-verify-quote")?.value || "").trim();
+        const doc_id = (
+          document.getElementById("lib-verify-doc-id")?.value ??
+          state.selectedLibraryDoc.doc_id ??
+          ""
+        ).trim();
+        const quote = (
+          document.getElementById("lib-verify-quote")?.value ??
+          browseForm.verifyQuote ??
+          ""
+        ).trim();
+        const pageRaw = (
+          document.getElementById("lib-verify-page")?.value ??
+          browseForm.verifyPage ??
+          ""
+        ).trim();
+        const page = pageRaw ? Number(pageRaw) : null;
+        state.selectedLibraryDoc = { ...state.selectedLibraryDoc, doc_id };
+        browseForm.verifyQuote = quote;
+        browseForm.verifyPage = pageRaw;
         actBtn.disabled = true;
         try {
-          const res = await api.verifyLibraryQuote({ doc_id, quote });
+          const payload = page !== null ? { doc_id, quote, page } : { doc_id, quote };
+          const res = await api.verifyLibraryQuote(payload);
           lastVerifyOutput = res.verification || {
             match_type: "exact",
             doc_id,
             detail: res.text,
           };
-          renderBrowseLibraryTab();
+          const slot = document.getElementById("lib-verify-output-slot");
+          if (slot) slot.innerHTML = renderVerifyOutputHtml();
+          else renderBrowseLibraryTab();
         } finally {
           actBtn.disabled = false;
         }

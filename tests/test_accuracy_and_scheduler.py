@@ -258,6 +258,135 @@ class AccuracyAndSchedulerTests(unittest.TestCase):
             finally:
                 scheduler.stop()
 
+    def test_force_regrade_and_graceful_degradation_when_library_unreachable_and_overlapping_sweeps(
+        self,
+    ) -> None:
+        paper = self.db.create_paper("Resilience Paper", init_structure=True)
+        part_id = paper["sections"][0]["paragraphs"][0]["parts"][0]["id"]
+        self.db.update_part(
+            part_id,
+            draft_text=(
+                'Earman writes that "Diffeomorphic models represent the same physical situation." '
+                "Substantivalism rejects this identification."
+            ),
+        )
+        self.db.create_reading(
+            paper_id=paper["id"],
+            scope_type="paper",
+            scope_id=paper["id"],
+            doc_id="earman-norton-1987",
+            doc_title="Earman & Norton (1987)",
+            kind="pages",
+            locator="p. 518",
+            content_text="--- page 12 (printed 518) ---\nDiffeomorphic models represent the same physical situation.",
+        )
+
+        # Configure library_url to a closed local port after shutting down MockLibraryServer
+        with MockLibraryServer(password="offline-pw") as temp_lib:
+            closed_lib_url = temp_lib.base_url
+
+        prompts_seen: list[str] = []
+
+        def responder(provider: str, model: str, headers: dict[str, str], body: dict[str, Any]) -> str:
+            user_msg = body["messages"][1]["content"]
+            prompts_seen.append(user_msg)
+            return json.dumps(
+                {
+                    "status": "yellow",
+                    "summary": "Graded using cached extract while Library offline.",
+                    "rationale": "Cached extract supports quote even though live verify_quote errored.",
+                    "citations": [{"source": "Earman & Norton (1987)", "locator": "p. 518"}],
+                }
+            )
+
+        with MockLLMServer(responder=responder) as llm_srv:
+            self.config.update_settings(
+                {
+                    "frontier": {"provider": "openai", "model": "gpt-4.1", "base_url": llm_srv.base_url},
+                    "api_keys": {"openai": "oai-offline-lib-key"},
+                    "library_url": closed_lib_url,
+                    "library_password": "offline-pw",
+                }
+            )
+
+            # 1. Library is unreachable during verify_quote -> degrades to match_type="error" without failing
+            first = self.accuracy.sweep_paper(paper["id"], force=False)
+            self.assertEqual(first["evaluated_count"], 1)
+            graded_part = self.db.get_part(part_id)
+            self.assertEqual(graded_part["accuracy_status"], "yellow")
+            self.assertEqual(len(graded_part["quote_verifications"]), 1)
+            self.assertEqual(graded_part["quote_verifications"][0]["best_match"], "error")
+            self.assertIn("Best verification result: ERROR", prompts_seen[0])
+
+            # 2. Unchanged sweep with force=False skips; sweep with force=True re-grades and logs a 2nd run
+            skipped = self.accuracy.sweep_paper(paper["id"], force=False)
+            self.assertEqual(skipped["evaluated_count"], 0)
+            self.assertEqual(skipped["skipped_unchanged_count"], 1)
+
+            forced = self.accuracy.sweep_paper(paper["id"], force=True)
+            self.assertEqual(forced["evaluated_count"], 1)
+            self.assertEqual(len(self.db.list_part_evaluations(part_id)), 2)
+
+        # 3. Overlapping scheduler sweeps keep scheduler.get_status()["running"] == True until all finish
+        call_count = 0
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        second_entered = threading.Event()
+        release_second = threading.Event()
+
+        def blocking_responder(
+            provider: str,
+            model: str,
+            headers: dict[str, str],
+            body: dict[str, Any],
+        ) -> str:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                first_entered.set()
+                release_first.wait(timeout=5.0)
+            else:
+                second_entered.set()
+                release_second.wait(timeout=5.0)
+            return json.dumps(
+                {
+                    "status": "green",
+                    "summary": f"Run {call_count}",
+                    "rationale": "Concurrent sweep test.",
+                    "citations": [],
+                }
+            )
+
+        with MockLLMServer(responder=blocking_responder) as llm_srv2:
+            self.config.update_settings(
+                {
+                    "frontier": {"provider": "openai", "model": "gpt-4.1", "base_url": llm_srv2.base_url},
+                    "library_url": "",
+                    "library_password": "",
+                    "scheduler_enabled": False,
+                }
+            )
+            scheduler = AccuracyScheduler(self.config, self.accuracy, autostart=False)
+            t1 = threading.Thread(target=lambda: scheduler.run_now(force=True))
+            t2 = threading.Thread(target=lambda: scheduler.run_now(force=True))
+            t1.start()
+            self.assertTrue(first_entered.wait(timeout=5.0))
+
+            # Start second overlapping run_now while first is still active
+            t2.start()
+            time.sleep(0.05)
+            self.assertTrue(scheduler.get_status()["running"])
+
+            # Finish first sweep; second sweep now enters LLM — running MUST still be True!
+            release_first.set()
+            t1.join(timeout=5.0)
+            self.assertTrue(second_entered.wait(timeout=5.0))
+            self.assertTrue(scheduler.get_status()["running"])
+
+            release_second.set()
+            t2.join(timeout=5.0)
+            self.assertFalse(scheduler.get_status()["running"])
+
 
 if __name__ == "__main__":
     unittest.main()

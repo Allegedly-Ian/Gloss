@@ -293,6 +293,57 @@ function renderCritiqueDrawerInner(part) {
   `;
 }
 
+function isCritiqueOpen(part) {
+  const st = part.accuracy_status || "ungraded";
+  if (st === "red") {
+    return !state.dismissedRedCritiques.has(part.id);
+  }
+  return state.openCritiques.has(part.id);
+}
+
+function mergePartFromServer(partId, serverPart, { overwriteExample = false } = {}) {
+  if (!serverPart) return;
+  const liveFound = findPartInPaper(state.currentPaper, partId);
+  if (!liveFound) {
+    replacePartInState(serverPart);
+    return;
+  }
+  const live = liveFound.part;
+  const latestJob = live.job;
+  const latestExample = overwriteExample ? serverPart.example_text : live.example_text;
+  const latestDraft = live.draft_text;
+  const latestSentCount = countAcademicSentences(latestDraft);
+
+  const merged = {
+    ...serverPart,
+    job: latestJob,
+    example_text: latestExample,
+    draft_text: latestDraft,
+    sentence_count: latestSentCount,
+  };
+
+  if (!latestDraft.trim()) {
+    merged.accuracy_status = "ungraded";
+    merged.accuracy_stale = false;
+    if ((serverPart.draft_text || "").trim()) {
+      merged.coach_feedback = null;
+    }
+  } else {
+    if (
+      (latestDraft !== serverPart.draft_text || latestJob !== serverPart.job) &&
+      merged.accuracy_status !== "ungraded"
+    ) {
+      merged.accuracy_stale = true;
+    }
+    if ((live.coach_seq || 0) > (serverPart.coach_seq || 0)) {
+      merged.coach_seq = live.coach_seq;
+      merged.coach_feedback = live.coach_feedback;
+    }
+  }
+
+  replacePartInState(merged);
+}
+
 function renderPartCardHtml(part, code) {
   const sentCount =
     typeof part.sentence_count === "number"
@@ -301,7 +352,8 @@ function renderPartCardHtml(part, code) {
   const meter = formatSentenceMeter(sentCount);
   const st = part.accuracy_status || "ungraded";
   const exampleExpanded = state.openExamples.has(part.id);
-  const critiqueExpanded = state.openCritiques.has(part.id) || st === "red";
+  const critiqueExpanded = isCritiqueOpen(part);
+  const hasExample = Boolean((part.example_text || "").trim());
 
   return `
     <div class="part-card status-${escapeHtml(st)}" id="part-card-${part.id}" data-part-id="${
@@ -362,16 +414,16 @@ function renderPartCardHtml(part, code) {
         <div class="example-toggle-bar">
           <button class="example-toggle-btn" type="button" data-action="toggle-example" data-part-id="${
             part.id
-          }">
-            <span>${exampleExpanded ? "&#9662;" : "&#9656;"}</span>
-            <span>Example: what this might sound like${
-              (part.example_text || "").trim() ? "" : " (none yet)"
+          }" aria-expanded="${exampleExpanded ? "true" : "false"}">
+            <span data-example-chevron="${part.id}">${exampleExpanded ? "&#9662;" : "&#9656;"}</span>
+            <span data-example-label="${part.id}">Example: what this might sound like${
+              hasExample ? "" : " (none yet)"
             }</span>
           </button>
           <button class="btn btn-ghost" type="button" data-action="generate-part-example" data-part-id="${
             part.id
-          }">
-            ${(part.example_text || "").trim() ? "Regenerate Example" : "Generate Example"}
+          }" data-example-gen-btn="${part.id}">
+            ${hasExample ? "Regenerate Example" : "Generate Example"}
           </button>
         </div>
         <div class="example-drawer ${exampleExpanded ? "" : "hidden"}" data-example-drawer="${
@@ -630,18 +682,37 @@ export function patchPartSubviews(partId, { updateExampleValue = false } = {}) {
 
   const critiqueEl = document.querySelector(`[data-critique-drawer="${partId}"]`);
   if (critiqueEl) {
-    if (st === "red") state.openCritiques.add(partId);
-    const open = state.openCritiques.has(partId);
+    if (st !== "red") {
+      state.dismissedRedCritiques.delete(partId);
+    }
+    const open = isCritiqueOpen(part);
     critiqueEl.className = `part-critique-drawer ${st} ${open ? "" : "hidden"}`;
     critiqueEl.innerHTML = renderCritiqueDrawerInner(part);
   }
 
   if (updateExampleValue) {
     state.openExamples.add(partId);
-    const drawer = document.querySelector(`[data-example-drawer="${partId}"]`);
-    if (drawer) drawer.classList.remove("hidden");
     const exArea = document.querySelector(`[data-field="part-example"][data-part-id="${partId}"]`);
     if (exArea) exArea.value = part.example_text || "";
+  }
+
+  const exampleOpen = state.openExamples.has(partId);
+  const exDrawer = document.querySelector(`[data-example-drawer="${partId}"]`);
+  if (exDrawer) exDrawer.classList.toggle("hidden", !exampleOpen);
+  const exChevron = document.querySelector(`[data-example-chevron="${partId}"]`);
+  if (exChevron) exChevron.innerHTML = exampleOpen ? "&#9662;" : "&#9656;";
+  const exToggleBtn = document.querySelector(
+    `[data-action="toggle-example"][data-part-id="${partId}"]`
+  );
+  if (exToggleBtn) exToggleBtn.setAttribute("aria-expanded", exampleOpen ? "true" : "false");
+  const hasExample = Boolean((part.example_text || "").trim());
+  const exLabel = document.querySelector(`[data-example-label="${partId}"]`);
+  if (exLabel) {
+    exLabel.textContent = `Example: what this might sound like${hasExample ? "" : " (none yet)"}`;
+  }
+  const exGenBtn = document.querySelector(`[data-example-gen-btn="${partId}"]`);
+  if (exGenBtn && !exGenBtn.disabled) {
+    exGenBtn.textContent = hasExample ? "Regenerate Example" : "Generate Example";
   }
 
   const navDot = document.querySelector(`[data-nav-dot="${partId}"]`);
@@ -706,16 +777,10 @@ export async function triggerPartCoach(partId, draftText) {
       return;
     }
     if (res.part) {
-      // Preserve live local draft_text if user kept typing while request ran.
-      const latestFound = findPartInPaper(state.currentPaper, partId);
-      const localDraft = latestFound ? latestFound.part.draft_text : res.part.draft_text;
-      replacePartInState({
-        ...res.part,
-        draft_text: localDraft,
-        sentence_count: countAcademicSentences(localDraft),
-      });
+      mergePartFromServer(partId, res.part);
     } else if (res.coach_feedback) {
-      found.part.coach_feedback = res.coach_feedback;
+      const latestFound = findPartInPaper(state.currentPaper, partId);
+      if (latestFound) latestFound.part.coach_feedback = res.coach_feedback;
     }
   } catch (err) {
     if (err.name === "AbortError") return;
@@ -734,23 +799,38 @@ export async function triggerPartCoach(partId, draftText) {
   }
 }
 
+function cancelInFlightCoach(partId) {
+  let hadActive = false;
+  if (state.partCoachAbort.has(partId)) {
+    state.partCoachAbort.get(partId).abort();
+    state.partCoachAbort.delete(partId);
+    hadActive = true;
+  }
+  if (state.partCoachLoading.has(partId)) {
+    state.partCoachLoading.delete(partId);
+    hadActive = true;
+  }
+  const found = findPartInPaper(state.currentPaper, partId);
+  nextCoachSeqForPart(partId, found?.part?.coach_seq || 0);
+  return hadActive;
+}
+
 function scheduleDebouncedCoach(partId, draftText, immediate = false) {
   if (state.partCoachTimers.has(partId)) {
     window.clearTimeout(state.partCoachTimers.get(partId));
     state.partCoachTimers.delete(partId);
   }
   if (!draftText.trim()) {
-    if (state.partCoachAbort.has(partId)) {
-      state.partCoachAbort.get(partId).abort();
-      state.partCoachAbort.delete(partId);
-    }
-    state.partCoachLoading.delete(partId);
+    cancelInFlightCoach(partId);
     patchPartSubviews(partId);
     return;
   }
   if (immediate) {
     triggerPartCoach(partId, draftText);
     return;
+  }
+  if (cancelInFlightCoach(partId)) {
+    patchPartSubviews(partId);
   }
   const timer = window.setTimeout(() => {
     state.partCoachTimers.delete(partId);
@@ -859,16 +939,18 @@ export function attachEditorEvents() {
           found.part.accuracy_stale = true;
         }
         renderNavigatorRail();
-        patchPartSubviews(partId);
       } else {
         found.part.example_text = target.value;
       }
+      patchPartSubviews(partId);
       scheduleAutosave(`part-meta-${partId}`, async () => {
+        const cur = findPartInPaper(state.currentPaper, partId);
+        if (!cur) return;
         const updated = await api.updatePart(partId, {
-          job: found.part.job,
-          example_text: found.part.example_text,
+          job: cur.part.job,
+          example_text: cur.part.example_text,
         });
-        replacePartInState(updated);
+        mergePartFromServer(partId, updated);
         patchPartSubviews(partId);
       });
       return;
@@ -893,13 +975,10 @@ export function attachEditorEvents() {
 
       // Schedule non-blocking draft persistence
       scheduleAutosave(`part-draft-${partId}`, async () => {
-        const updated = await api.updatePart(partId, { draft_text: found.part.draft_text });
-        // Keep latest keystrokes in DOM if user typed more during save
-        replacePartInState({
-          ...updated,
-          draft_text: found.part.draft_text,
-          sentence_count: countAcademicSentences(found.part.draft_text),
-        });
+        const cur = findPartInPaper(state.currentPaper, partId);
+        if (!cur) return;
+        const updated = await api.updatePart(partId, { draft_text: cur.part.draft_text });
+        mergePartFromServer(partId, updated);
         patchPartSubviews(partId);
       });
 
@@ -924,17 +1003,36 @@ export function attachEditorEvents() {
 
       if (action === "toggle-example") {
         const partId = Number(btn.dataset.partId);
-        if (state.openExamples.has(partId)) state.openExamples.delete(partId);
-        else state.openExamples.add(partId);
+        const willOpen = !state.openExamples.has(partId);
+        if (willOpen) state.openExamples.add(partId);
+        else state.openExamples.delete(partId);
         const drawer = document.querySelector(`[data-example-drawer="${partId}"]`);
-        if (drawer) drawer.classList.toggle("hidden");
+        if (drawer) drawer.classList.toggle("hidden", !willOpen);
+        const chevron = document.querySelector(`[data-example-chevron="${partId}"]`);
+        if (chevron) chevron.innerHTML = willOpen ? "&#9662;" : "&#9656;";
+        btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
         return;
       }
 
       if (action === "toggle-critique") {
         const partId = Number(btn.dataset.partId);
-        if (state.openCritiques.has(partId)) state.openCritiques.delete(partId);
-        else state.openCritiques.add(partId);
+        const found = findPartInPaper(state.currentPaper, partId);
+        if (!found) return;
+        const currentlyOpen = isCritiqueOpen(found.part);
+        const isRed = (found.part.accuracy_status || "ungraded") === "red";
+        if (isRed) {
+          if (currentlyOpen) {
+            state.dismissedRedCritiques.add(partId);
+            state.openCritiques.delete(partId);
+          } else {
+            state.dismissedRedCritiques.delete(partId);
+            state.openCritiques.add(partId);
+          }
+        } else if (currentlyOpen) {
+          state.openCritiques.delete(partId);
+        } else {
+          state.openCritiques.add(partId);
+        }
         patchPartSubviews(partId);
         return;
       }
@@ -952,12 +1050,14 @@ export function attachEditorEvents() {
         btn.textContent = "Generating…";
         try {
           const res = await api.generatePartExample(partId);
-          replacePartInState(res.part);
+          mergePartFromServer(partId, res.part, { overwriteExample: true });
           patchPartSubviews(partId, { updateExampleValue: true });
           showToast("Generated Part example.", "success");
         } finally {
           btn.disabled = false;
-          btn.textContent = "Regenerate Example";
+          const latest = findPartInPaper(state.currentPaper, partId);
+          const hasExample = Boolean((latest?.part?.example_text || "").trim());
+          btn.textContent = hasExample ? "Regenerate Example" : "Generate Example";
         }
         return;
       }
@@ -1000,7 +1100,8 @@ export function attachEditorEvents() {
         try {
           const res = await api.checkPartAccuracy(partId, true);
           if (res.part) {
-            replacePartInState(res.part);
+            mergePartFromServer(partId, res.part);
+            state.dismissedRedCritiques.delete(partId);
             state.openCritiques.add(partId);
             patchPartSubviews(partId);
             showToast(

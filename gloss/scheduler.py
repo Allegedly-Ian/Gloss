@@ -29,7 +29,7 @@ class AccuracyScheduler:
         self._wake_event = threading.Event()
         self._state_lock = threading.Lock()
         self._stopped = False
-        self._running = False
+        self._active_sweeps = 0
         self._last_run_at: str | None = None
         self._next_run_at: str | None = None
         self._last_run_summary: dict[str, Any] | None = None
@@ -85,7 +85,7 @@ class AccuracyScheduler:
             return {
                 "enabled": enabled,
                 "interval_seconds": interval,
-                "running": self._running,
+                "running": self._active_sweeps > 0,
                 "last_run_at": self._last_run_at,
                 "next_run_at": self._next_run_at if enabled and not self._stopped else None,
                 "last_run_summary": self._last_run_summary,
@@ -98,7 +98,7 @@ class AccuracyScheduler:
 
     def _execute_sweep(self, *, force: bool, trigger_source: str) -> dict[str, Any]:
         with self._state_lock:
-            self._running = True
+            self._active_sweeps += 1
         try:
             if not self._config.is_slot_configured("frontier") and trigger_source == "scheduler":
                 summary: dict[str, Any] = {
@@ -118,7 +118,7 @@ class AccuracyScheduler:
             return summary
         finally:
             with self._state_lock:
-                self._running = False
+                self._active_sweeps = max(0, self._active_sweeps - 1)
 
     def _loop(self) -> None:
         while True:

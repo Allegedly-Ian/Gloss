@@ -301,6 +301,7 @@ export async function openSettingsModal() {
       await modalCallbacks.onSettingsUpdated();
       showToast(`Connected to PDF Library (${conn.library_url}).`, "success");
     } catch (err) {
+      await modalCallbacks.onSettingsUpdated();
       showToast(`Library connection failed: ${err.message}`, "error");
     } finally {
       btn.disabled = false;

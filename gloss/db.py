@@ -1309,6 +1309,8 @@ class Database:
                         accuracy_checked_at = NULL,
                         last_graded_hash = '',
                         coach_feedback = NULL,
+                        coach_seq = coach_seq + 1,
+                        coach_checked_at = NULL,
                         updated_at = ?
                     WHERE id = ?
                     """,

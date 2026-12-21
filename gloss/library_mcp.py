@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import http.cookiejar
 import itertools
 import json
@@ -196,7 +197,16 @@ def interpret_verify_quote_result(
         elif parsed.get("exact") is True:
             match_type = "exact"
         elif parsed.get("found") is True or parsed.get("matched") is True:
-            match_type = "near" if parsed.get("similarity", 1.0) < 0.999 else "exact"
+            raw_sim = parsed.get("similarity")
+            sim_val = 1.0
+            if isinstance(raw_sim, (int, float)) and not isinstance(raw_sim, bool):
+                sim_val = float(raw_sim)
+            elif isinstance(raw_sim, str):
+                try:
+                    sim_val = float(raw_sim.strip())
+                except ValueError:
+                    sim_val = 1.0
+            match_type = "near" if sim_val < 0.999 else "exact"
 
         raw_page = parsed.get("printed_page") or parsed.get("page") or parsed.get("locator")
         if raw_page is not None and str(raw_page).strip():
@@ -269,7 +279,7 @@ class LibraryMCPClient:
                 f"OAuth metadata discovery failed at {meta_url} (HTTP {code}).",
                 status_code=502,
             ) from exc
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, http.client.HTTPException, OSError) as exc:
             raise LibraryAuthError(
                 f"Could not fetch OAuth metadata from {meta_url}: {exc}",
                 status_code=502,
@@ -321,7 +331,7 @@ class LibraryMCPClient:
                 f"Dynamic client registration failed (HTTP {code}).",
                 status_code=502,
             ) from exc
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, http.client.HTTPException, OSError) as exc:
             raise LibraryAuthError(f"Dynamic client registration error: {exc}", status_code=502) from exc
 
         client_id = str(reg_data.get("client_id") or "").strip()
@@ -417,7 +427,7 @@ class LibraryMCPClient:
                 f"OAuth /authorize request failed (HTTP {code}).",
                 status_code=502,
             ) from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
             raise LibraryAuthError(f"Could not reach OAuth /authorize endpoint: {exc}", status_code=502) from exc
 
         if auth_status not in (301, 302, 303, 307, 308) or not auth_location:
@@ -465,7 +475,7 @@ class LibraryMCPClient:
                 f"PDF Library /login failed (HTTP {code}).",
                 status_code=502,
             ) from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
             raise LibraryAuthError(f"Could not submit PDF Library /login: {exc}", status_code=502) from exc
 
         if login_status not in (301, 302, 303, 307, 308) or not callback_location:
@@ -575,7 +585,7 @@ class LibraryMCPClient:
                 f"OAuth token exchange failed (HTTP {code}).",
                 status_code=401 if code in (400, 401) else 502,
             ) from exc
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, http.client.HTTPException, OSError) as exc:
             raise LibraryAuthError(f"OAuth token request failed: {exc}", status_code=502) from exc
 
         if not isinstance(data, dict) or not str(data.get("access_token") or "").strip():
@@ -694,6 +704,9 @@ class LibraryMCPClient:
             raise LibraryMCPError(f"Could not reach PDF Library MCP endpoint: {safe_reason}") from exc
         except TimeoutError as exc:
             raise LibraryMCPError("Timed out waiting for PDF Library MCP response.") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            safe_err = redact_secret(str(exc), access_token)
+            raise LibraryMCPError(f"PDF Library MCP connection error: {safe_err}") from exc
 
     @staticmethod
     def _decode_mcp_rpc_body(
@@ -806,8 +819,18 @@ class LibraryMCPClient:
             if force_reauth:
                 creds = self._config.get_library_credentials()
                 base_url = normalize_library_url(creds["library_url"])
-                if base_url and not creds["library_bearer_token"] and creds["library_password"]:
-                    self._authenticate_with_pkce_unlocked(base_url, creds["library_password"])
+                if base_url and not creds["library_bearer_token"]:
+                    self._config.update_oauth_session(
+                        base_url,
+                        {
+                            "access_token": None,
+                            "refresh_token": None,
+                            "expires_at": None,
+                            "expires_in": None,
+                        },
+                    )
+                    if creds["library_password"]:
+                        self._authenticate_with_pkce_unlocked(base_url, creds["library_password"])
             self.reset_mcp_session()
             preview = self.list_documents(limit=5)
             creds_after = self._config.get_library_credentials()

@@ -7,6 +7,7 @@ export const state = {
   currentPaper: null, // Full hydrated paper tree
   settings: null,
   schedulerStatus: null,
+  pendingSweepReload: false,
 
   viewMode: "outline", // "outline" | "split" | "manuscript"
   includePlaceholders: false,
@@ -20,6 +21,7 @@ export const state = {
 
   openExamples: new Set(), // partIds whose Example strip is expanded
   openCritiques: new Set(), // partIds whose Critique drawer is expanded
+  dismissedRedCritiques: new Set(), // Red partIds explicitly collapsed by the author
 
   partCoachSeq: new Map(), // partId -> monotonic integer sequence number
   partCoachAbort: new Map(), // partId -> AbortController
