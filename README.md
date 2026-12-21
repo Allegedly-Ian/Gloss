@@ -4,10 +4,11 @@ Outline-driven academic philosophy writing environment.
 
 Gloss turns a structured three-tier philosophical outline — **Sections** (each with an explicit argumentative job), **Paragraphs** (each with an explicit argumentative job and live job rollup), and **Parts** (1–3 sentence writing boxes, each with an explicit job and a concrete generated example) — directly into a live manuscript editor, paired with:
 
-- **PDF Library MCP integration** (OAuth 2.1 + PKCE + Streamable HTTP `/mcp`) to browse, search, read pages, inspect concordances, verify direct quotations, and attach reading extracts scoped to the Paper, Section, Paragraph, or Part.
-- **Real-time Part coaching** via a fast BYOK model over Server-Sent Events (SSE) as each sentence or clause is written, showing what else the Part needs to accomplish its job.
-- **Hourly frontier accuracy checks** grading each drafted Part **Red**, **Yellow**, or **Green** against cascaded reading materials, with content-hash deduplication and persistent evaluation history.
-- **Non-destructive Part Revision Snapshots** automatically capturing prior `draft_text` before Split, Merge, AI example adoption, and accuracy sweeps, with one-click non-destructive restore.
+- **PDF Library MCP integration** (OAuth 2.1 + PKCE + Streamable HTTP `/mcp`) to browse, search, read pages, inspect concordances, auto-suggest passages (`POST /api/parts/{id}/suggest-readings`), verify direct quotations (`POST /api/parts/{id}/verify-quotes`), and attach reading extracts scoped to the Paper, Section, Paragraph, or Part.
+- **Real-time Part coaching & Paragraph rollup** via a fast BYOK model over Server-Sent Events (`POST /api/parts/{id}/coach/stream`, with automatic JSON fallback to `/coach`) as each sentence or clause is written, paired with Paragraph job-fulfillment rollup (`POST /api/paragraphs/{id}/rollup`).
+- **Hourly frontier accuracy checks & Sweep Preview** grading each drafted Part **Red**, **Yellow**, or **Green** against cascaded reading materials, with content-hash deduplication, zero-LLM dirty/cached Sweep Preview (`GET /api/papers/{id}/accuracy-preview`), and persistent evaluation history (`GET /api/parts/{id}/evaluations`).
+- **Split-Screen Writing Workbench & Focus Mode** pairing outline boxes side-by-side (`Alt+S`) with a live synchronized manuscript or Pinned PDF Library Reading (`Alt+R`) for one-click page-aware quote insertion, plus Readiness Filters and distraction-free Focus Mode (`Alt+F`).
+- **Structured Outline Tooling & Non-Destructive Revisions**: 3 built-in physics-to-metaphysics templates (`Templates`), Markdown/JSON import, Raw-Outline Parser (`Parse Notes`, `POST /api/papers/{id}/parse-outline`), atomic Split/Merge/Bridge & cross-paragraph Move, Paper duplication, and automatic `part_revisions` snapshots with non-destructive restore.
 - **Coherent Section & Paper Batch Example Generation** passing sibling Part jobs/examples and enclosing Section paragraph structure so generated 1–3 sentence examples flow cleanly across each paragraph and section.
 - **Paper Argument-Chain Diagnostics** auditing a paper deterministically (zero LLM calls) for Parts over 3 sentences, dirty/ungraded drafted Parts, unverified direct quotations, Red/Yellow accuracy blockers, and Paragraphs with incomplete rollup.
 - **Zero-dependency architecture**: Python 3.11+ standard library backend (SQLite + `http.server`) and zero-build ES2022 browser frontend, with Clean & Annotated Markdown, standalone LaTeX (`.tex`), and JSON export.
@@ -66,20 +67,20 @@ Gloss integrates natively with a Streamable HTTP PDF Library MCP server (protoco
 
 ### Configuring in Settings
 
-1. Click **Settings** in the top bar and scroll to **PDF Library (MCP + OAuth 2.1)**.
-2. Enter your **PDF Library Base URL** (for example `https://library.example.org` — trailing slashes and `/mcp` suffixes are normalized automatically).
+1. Click **Settings** in the top bar and scroll to **PDF Library MCP Server (OAuth 2.1 + PKCE)**.
+2. Enter your **Library Server Base URL** (for example `https://library.example.org` — trailing slashes and `/mcp` suffixes are normalized automatically).
 3. Provide **either**:
    - **Library Password** (recommended for OAuth 2.1 PKCE): Gloss automatically runs OAuth 2.1 authorization server metadata discovery (`/.well-known/oauth-authorization-server`), Dynamic Client Registration (`/register`) with redirect URI `http://127.0.0.1/gloss/oauth/callback`, PKCE `S256` authorization and `/login` submission, and `/token` exchange. Access and refresh tokens are stored in `secrets.json` (`0600`) and refreshed automatically when expiring.
-   - **Bearer Token Override** (optional): If your MCP gateway expects a static Bearer token instead of OAuth 2.1 login, paste it into the Bearer Token field.
-4. Click **Save Settings**, then **Connect & Verify** (`POST /api/library/connect`) to verify OAuth/MCP handshake and list available documents.
+   - **Direct Bearer Access Token Override** (optional): If your MCP gateway expects a static Bearer token instead of OAuth 2.1 login, paste it into the Direct Bearer Access Token Override field.
+4. Click **Save & Test PDF Library Connection** (`POST /api/library/connect`) to save credentials and verify the OAuth/MCP handshake (or **Save Settings** to save without probing immediately).
 
-> **Security note**: Changing the PDF Library Base URL automatically clears stale credentials from the previous host, and OAuth redirects are strictly validated against same-origin / non-downgrade rules so tokens and passwords are never forwarded cross-origin.
+> **Security note**: Changing the Library Server Base URL automatically clears stale credentials from the previous host, and OAuth redirects are strictly validated against same-origin / non-downgrade rules so tokens and passwords are never forwarded cross-origin.
 
 ### MCP Tools & Scoped Reading Extracts
 
 Once connected, open the **Readings** drawer (or use **Suggest Readings** / **Verify Quotes** directly on any Part card) to use:
 
-- `list_documents` & `get_document_info` — Browse indexed PDFs and page counts.
+- `list_documents` & `document_info` — Browse indexed PDFs, metadata, and page counts.
 - `search` & `concordance` — Search across the library or find exact occurrences within a document.
 - `read_pages` — Pull printed or PDF page ranges and attach them as extracts.
 - `verify_quote` — Check direct quotations (`>= 20` characters) against attached documents with zero LLM calls, displaying inline **Exact**, **Near**, or **Not Found** badges.
@@ -109,14 +110,20 @@ Open **Settings** (or `PUT /api/settings`) to configure:
 | `openai` | OpenAI / Compatible | `https://api.openai.com` | `gpt-4.1`, `o3` | `gpt-4.1-mini`, `gpt-4.1-nano` |
 
 - **Custom Base URLs**: Each slot accepts an optional `http://` or `https://` `base_url` override (for OpenAI-compatible gateways or proxies; trailing `/v1` or `/v1beta` segments are normalized automatically).
-- **Hourly Scheduler Controls**: Toggle `scheduler_enabled` and set `scheduler_interval_seconds` (default `3600`, minimum `60`, maximum `86400`) in Settings. Saving unrelated settings does not reset the hourly countdown timer. Only drafted Parts whose content/job/readings hash has changed since `last_graded_hash` are re-graded.
+- **Hourly Scheduler Controls**: Toggle `scheduler_enabled` and set `scheduler_interval_seconds` (default `3600`, minimum `1`) in Settings. Saving unrelated settings does not reset the hourly countdown timer or tear down an active MCP session. Only drafted Parts whose content/job/readings hash has changed since `last_graded_hash` are re-graded.
 - **Secret Handling**: Leaving an API key or masked placeholder (`••••••••1234`) unchanged preserves the stored key; submitting an explicit empty string clears it.
 
 ---
 
-## Core Wave-3 Writing & Verification Features
+## Core Writing, Verification & Workbench Features
 
-### 1. Non-Destructive Part Revision Snapshots
+### 1. Split-Screen Writing Workbench, Pinned Reading & Structural Editing
+
+- **Split View (`Alt+S`) & Pinned Reading (`Alt+R`)**: Draft Parts on the left while viewing either a synchronized **Live Manuscript** (active-Part highlight and click-to-focus reverse sync) or a **Pinned Reading** extract on the right with one-click page-aware quote insertion (selected span or whole passage).
+- **Templates, Import & Raw-Outline Parser**: Choose from 3 built-in physics-to-metaphysics templates (`Templates`), import Markdown/JSON outlines (`Import`), or paste unstructured notes into **Parse Notes** (`POST /api/papers/{id}/parse-outline`) for deterministic or AI preview-and-apply conversion into Sections, Paragraphs, and Parts.
+- **Part Structural Edits, Readiness Filters & Focus Mode**: Split a Part at cursor or sentence boundary (`POST /api/parts/{id}/split`), merge adjacent Parts (`POST /api/parts/{id}/merge`) while preserving readings/evaluations/revisions, insert bridge Parts (`POST /api/parts/{id}/insert-bridge`), filter & jump by readiness state, or enter distraction-free **Focus Mode** (`Alt+F`) with a pinned Paragraph context header.
+
+### 2. Non-Destructive Part Revision Snapshots
 
 Gloss maintains a `part_revisions` table (additive SQLite migration to schema version `4`) that automatically snapshots a Part's prior `draft_text` and `job_snapshot` before destructive or automated changes:
 
@@ -124,12 +131,12 @@ Gloss maintains a `part_revisions` table (additive SQLite migration to schema ve
 - Open the **Revisions** drawer on any Part card to save a manual snapshot, inspect timestamps/sentence counts/reason badges, or click **Restore** (`POST /api/parts/{id}/revisions/{rev_id}/restore`) — restoring automatically snapshots the current live draft first so nothing is ever lost.
 - Click **Adopt Example** (`POST /api/parts/{id}/adopt-example`) inside a Part's Example panel to snapshot the current draft and copy the generated example into the draft box.
 
-### 2. Coherent Section & Paper Batch Example Generation
+### 3. Coherent Section & Paper Batch Example Generation
 
 - Use **Gen Examples** (missing only, `only_missing=true` by default) or **Regen All** (`only_missing=false`) at the Section header (`POST /api/sections/{id}/generate-examples`) or Paper header (`POST /api/papers/{id}/generate-examples`).
 - Each generated 1–3 sentence example receives the paper thesis, section job, enclosing section paragraph structure, and sibling Part jobs and examples so examples maintain argumentative continuity across paragraphs and sections without duplicating neighboring Parts.
 
-### 3. Paper Argument-Chain Diagnostics
+### 4. Paper Argument-Chain Diagnostics
 
 - Click **Diagnostics** in the top bar or press `Alt+D` (`GET /api/papers/{id}/diagnostics`) for an instant zero-LLM structural audit reporting overall `health` (`clean`, `warning`, or `blocked`), `ready_to_export`, and five actionable categories with direct **Jump** links to each Part:
   1. **Over 3-Sentence Budget**: Parts exceeding the 1–3 sentence limit.
@@ -138,7 +145,7 @@ Gloss maintains a `part_revisions` table (additive SQLite migration to schema ve
   4. **Red / Yellow Accuracy Blockers**: Parts flagged `red` or `yellow` by frontier grading (Red sorted first).
   5. **Incomplete Paragraph Rollups**: Paragraphs whose `job_rollup` state is not yet `satisfied`.
 
-### 4. Accuracy Sweep Preview, Cross-Paragraph Part Reparenting & Paper Duplication
+### 5. Accuracy Sweep Preview, Cross-Paragraph Part Reparenting & Paper Duplication
 
 - **Accuracy Sweep Preview (`GET /api/papers/{id}/accuracy-preview`)**: Read-only (zero-LLM, zero-MCP, zero-write) inspection partitioning every Part in a paper disjointly into `dirty_parts` (`modified_since_last_grade` vs `never_graded`), `cached_parts`, and `empty_parts` using the exact predicate of `AccuracyService.evaluate_part()`, returning exact counts, `status_counts`, frontier provider/model/configured state (no secrets), and scheduler status. Hydrated Parts also expose `modified_since_last_grade` directly.
 - **Cross-Paragraph Part Reparenting (`POST /api/parts/{id}/move`)**: Accepts optional `paragraph_id` (or `target_paragraph_id` alias) alongside `position` (or `direction` for same-paragraph moves) inside a single atomic transaction. Moving a Part across paragraphs within the same paper preserves its `part_id`, `part_revisions`, `evaluation_runs`, and Part-scoped readings, bumps `coach_seq`, renumbers both source and target siblings contiguously `0..N-1`, and atomically recomputes both `source_paragraph` and `target_paragraph` rollups and `rollup_stale`.
@@ -180,8 +187,8 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 If Node.js is installed in your environment, you can also run an ES2022 syntax check on all frontend modules and execute the built-in `node:test` frontend unit suite (Python `unittest` continues to pass without Node.js installed):
 
 ```bash
-# 3. ES2022 frontend syntax check
-for f in gloss/static/js/*.js; do node --check "$f"; done
+# 3. ES2022 frontend syntax check (works with or without package.json)
+for f in gloss/static/js/*.js; do node --input-type=module --check < "$f" || exit 1; done
 
 # 4. Zero-dependency Node ES-module frontend unit tests
 node --test tests/js/*.test.mjs

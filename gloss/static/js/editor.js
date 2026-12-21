@@ -1319,6 +1319,7 @@ function renderHistoryDrawerInner(part) {
 }
 
 export async function loadPartEvaluationHistory(partId, force = false) {
+  const ownerPaperId = state.currentPaper?.id;
   const existing = state.partEvaluations.get(partId);
   if (!force && existing && existing.loaded && !existing.loading) {
     return;
@@ -1332,6 +1333,7 @@ export async function loadPartEvaluationHistory(partId, force = false) {
   patchPartSubviews(partId);
   try {
     const res = await api.listPartEvaluations(partId);
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
     const evals = Array.isArray(res.evaluations) ? res.evaluations : [];
     state.partEvaluations.set(partId, {
       loading: false,
@@ -1344,6 +1346,7 @@ export async function loadPartEvaluationHistory(partId, force = false) {
       found.part.evaluation_count = evals.length;
     }
   } catch (err) {
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
     state.partEvaluations.set(partId, {
       loading: false,
       loaded: false,
@@ -1405,6 +1408,7 @@ function renderRevisionsDrawerInner(part) {
   const reasonLabels = {
     split: "Before Split",
     merge: "Before Merge",
+    merge_absorbed: "Before Merge (Absorbed)",
     example_adoption: "Before Example Adopt",
     accuracy_sweep: "Before Accuracy Sweep",
     accuracy_check: "Before Accuracy Check",
@@ -1505,17 +1509,20 @@ async function togglePartRevisions(partId) {
 }
 
 async function runPartQuoteVerification(partId) {
+  const ownerPaperId = state.currentPaper?.id;
   const found = findPartInPaper(state.currentPaper, partId);
-  if (!found) return;
+  if (!found || !ownerPaperId) return;
   if (state.partQuoteChecking.has(partId)) return;
 
   state.partQuoteChecking.add(partId);
   patchPartSubviews(partId);
   try {
     await flushPendingAutosaves();
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
     const preLive = findPartInPaper(state.currentPaper, partId);
     const sentDraft = preLive ? preLive.part.draft_text || "" : "";
     const res = await api.verifyPartQuotes(partId);
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
     const live = findPartInPaper(state.currentPaper, partId);
     const clientStale = !live || (live.part.draft_text || "") !== sentDraft;
     if (live && !res.stale && !clientStale) {
@@ -1540,6 +1547,7 @@ async function runPartQuoteVerification(partId) {
       );
     }
   } catch (err) {
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
     if (err.code === "library_not_configured") {
       showToast("Configure PDF Library in Settings to verify direct quotes.", "error");
     } else {
@@ -1547,13 +1555,16 @@ async function runPartQuoteVerification(partId) {
     }
   } finally {
     state.partQuoteChecking.delete(partId);
-    patchPartSubviews(partId);
+    if (state.currentPaper?.id === ownerPaperId) {
+      patchPartSubviews(partId);
+    }
   }
 }
 
 async function runPartSuggestReadings(partId) {
+  const ownerPaperId = state.currentPaper?.id;
   const found = findPartInPaper(state.currentPaper, partId);
-  if (!found) return;
+  if (!found || !ownerPaperId) return;
   const prev = state.partSuggestedReadings.get(partId) || {};
   state.partSuggestedReadings.set(partId, {
     ...prev,
@@ -1565,7 +1576,9 @@ async function runPartSuggestReadings(partId) {
 
   try {
     await flushPendingAutosaves();
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
     const res = await api.suggestPartReadings(partId);
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
     state.partSuggestedReadings.set(partId, {
       loading: false,
       open: true,
@@ -1582,6 +1595,7 @@ async function runPartSuggestReadings(partId) {
       showToast(`Found ${count} relevant PDF Library passage(s).`, "success");
     }
   } catch (err) {
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
     state.partSuggestedReadings.set(partId, {
       loading: false,
       open: true,
@@ -1594,7 +1608,9 @@ async function runPartSuggestReadings(partId) {
       showToast(`Suggest readings failed: ${err.message}`, "error");
     }
   } finally {
-    patchPartSubviews(partId);
+    if (state.currentPaper?.id === ownerPaperId) {
+      patchPartSubviews(partId);
+    }
   }
 }
 
@@ -2761,15 +2777,16 @@ function scheduleDebouncedCoach(partId, draftText, immediate = false) {
 async function runParagraphRollupEvaluation(paragraphId, triggerBtn = null) {
   const paper = state.currentPaper;
   if (!paper) return;
-  let targetPara = null;
-  for (const sec of paper.sections || []) {
-    const found = (sec.paragraphs || []).find((p) => p.id === paragraphId);
-    if (found) {
-      targetPara = found;
-      break;
+  const ownerPaperId = paper.id;
+  const findParaIn = (p) => {
+    for (const sec of p?.sections || []) {
+      const found = (sec.paragraphs || []).find((para) => para.id === paragraphId);
+      if (found) return found;
     }
-  }
-  if (!targetPara) return;
+    return null;
+  };
+  const initialPara = findParaIn(paper);
+  if (!initialPara) return;
 
   if (triggerBtn) {
     triggerBtn.disabled = true;
@@ -2777,7 +2794,10 @@ async function runParagraphRollupEvaluation(paragraphId, triggerBtn = null) {
   }
   try {
     await flushPendingAutosaves();
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
     const res = await api.evaluateParagraphRollup(paragraphId, { mode: "auto" });
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
+    const targetPara = findParaIn(state.currentPaper) || initialPara;
     if (res.rollup || res.job_rollup) {
       updateParagraphRollupInState(paragraphId, res.rollup || res.job_rollup);
     }
@@ -2808,6 +2828,8 @@ async function runParagraphRollupEvaluation(paragraphId, triggerBtn = null) {
       showToast("Updated Paragraph job-fulfillment rollup.", "success");
     }
   } catch (err) {
+    if (!state.currentPaper || state.currentPaper.id !== ownerPaperId) return;
+    const targetPara = findParaIn(state.currentPaper) || initialPara;
     showToast(`Paragraph rollup failed: ${err.message}`, "error");
     const rollupEl = document.querySelector(`[data-paragraph-rollup="${paragraphId}"]`);
     if (rollupEl) rollupEl.innerHTML = renderParagraphRollupInner(targetPara);
@@ -3233,13 +3255,17 @@ export function attachEditorEvents() {
         btn.disabled = true;
         try {
           await flushPendingAutosaves();
-          await api.createPartRevision(partId, "manual");
+          const res = await api.createPartRevision(partId, "manual");
           if (!state.currentPaper || state.currentPaper.id !== paperId) return;
           state.openRevisions.add(partId);
           await loadPartRevisions(partId, true);
-          showToast("Saved Part revision snapshot.", "success");
+          if (res?.revision) {
+            showToast("Saved Part revision snapshot.", "success");
+          } else {
+            showToast("Draft is empty — write prose before saving a snapshot.", "info");
+          }
         } finally {
-          btn.disabled = false;
+          if (document.contains(btn)) btn.disabled = false;
         }
         return;
       }
@@ -3353,8 +3379,9 @@ export function attachEditorEvents() {
           await flushPendingAutosaves();
           const res = await api.mergePart(partId, { direction });
           if (state.currentPaper?.id === paperId) {
-            if (res.merged_part?.id) {
-              state.focusedPartId = res.merged_part.id;
+            const survivingId = res.part?.id ?? res.surviving_part_id;
+            if (survivingId) {
+              state.focusedPartId = survivingId;
             }
             await callbacks.onReloadPaper(paperId);
             const preservedBits = [];
@@ -3364,12 +3391,15 @@ export function attachEditorEvents() {
             if (res.rebound_evaluations_count > 0) {
               preservedBits.push(`${res.rebound_evaluations_count} evaluation(s)`);
             }
+            if (res.rebound_revisions_count > 0) {
+              preservedBits.push(`${res.rebound_revisions_count} revision(s)`);
+            }
             const reboundMsg =
-              preservedBits.length > 0 ? ` (${preservedBits.join(" & ")} preserved)` : "";
+              preservedBits.length > 0 ? ` (${preservedBits.join(", ")} preserved)` : "";
             showToast(`Merged adjacent Parts${reboundMsg}.`, "success");
           }
         } finally {
-          btn.disabled = false;
+          if (document.contains(btn)) btn.disabled = false;
         }
         return;
       }
@@ -3510,10 +3540,12 @@ export function attachEditorEvents() {
           if (!sugg.attached_scopes.includes(scopeType)) {
             sugg.attached_scopes.push(scopeType);
           }
-          await callbacks.onReloadPaper(paperId);
-          showToast(`Attached suggested passage to ${scopeType}.`, "success");
+          if (state.currentPaper?.id === paperId) {
+            await callbacks.onReloadPaper(paperId);
+            showToast(`Attached suggested passage to ${scopeType}.`, "success");
+          }
         } finally {
-          btn.disabled = false;
+          if (document.contains(btn)) btn.disabled = false;
         }
         return;
       }
@@ -3555,15 +3587,19 @@ export function attachEditorEvents() {
         btn.textContent = "Generating…";
         try {
           await flushPendingAutosaves();
+          if (!state.currentPaper || state.currentPaper.id !== paperId) return;
           const res = await api.generatePartExample(partId);
+          if (!state.currentPaper || state.currentPaper.id !== paperId) return;
           mergePartFromServer(partId, res.part, { overwriteExample: true });
           patchPartSubviews(partId, { updateExampleValue: true });
           showToast("Generated Part example.", "success");
         } finally {
-          btn.disabled = false;
-          const latest = findPartInPaper(state.currentPaper, partId);
-          const hasExample = Boolean((latest?.part?.example_text || "").trim());
-          btn.textContent = hasExample ? "Regenerate Example" : "Generate Example";
+          if (document.contains(btn)) {
+            btn.disabled = false;
+            const latest = findPartInPaper(state.currentPaper, partId);
+            const hasExample = Boolean((latest?.part?.example_text || "").trim());
+            btn.textContent = hasExample ? "Regenerate Example" : "Generate Example";
+          }
         }
         return;
       }

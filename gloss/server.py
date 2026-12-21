@@ -688,8 +688,13 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 return
             if method == "PUT":
                 body = self._read_json_body(allow_empty=False)
+                prev_lib = app.config.get_library_credentials()
                 updated = app.config.update_settings(body)
-                if any(k in body for k in ("library_url", "library_password", "library_bearer_token")):
+                next_lib = app.config.get_library_credentials()
+                if (
+                    next_lib["library_url"] != prev_lib["library_url"]
+                    or next_lib["creds_epoch"] != prev_lib["creds_epoch"]
+                ):
                     app.library.reset_mcp_session()
                 if any(k in body for k in ("scheduler_enabled", "scheduler_interval_seconds")):
                     app.scheduler.notify_settings_changed()

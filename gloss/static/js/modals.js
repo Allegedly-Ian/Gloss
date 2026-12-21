@@ -109,7 +109,7 @@ export async function openSettingsModal() {
       : "Not configured";
     return `
       <div class="form-field">
-        <label>${label} API Key &mdash; <span style="font-weight: 500; color: var(--ink-muted);">${statusLabel}</span></label>
+        <label for="set-key-${prov}">${label} API Key &mdash; <span style="font-weight: 500; color: var(--ink-muted);">${statusLabel}</span></label>
         <div style="display: flex; gap: 8px; align-items: center;">
           <input
             type="password"

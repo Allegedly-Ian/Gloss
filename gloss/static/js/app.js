@@ -627,7 +627,11 @@ async function initApp() {
     },
     onSettingsUpdated: async () => {
       state.settings = await api.getSettings();
+      state.sweepPreviewData = null;
       await pollSchedulerStatus();
+      if (state.sweepPreviewOpen && state.currentPaper) {
+        await loadSweepPreview({ skipFlush: true });
+      }
       if (state.libraryDrawerOpen) {
         await renderLibraryDrawer();
       }
@@ -703,6 +707,7 @@ async function initApp() {
   });
   attachTablistArrowNav(".view-mode-group", "[data-view-mode]");
   attachTablistArrowNav(".companion-tabs", "[data-companion-mode]");
+  attachTablistArrowNav(".drawer-tabs", "[data-lib-tab]");
 
   document.querySelectorAll("[data-export-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {

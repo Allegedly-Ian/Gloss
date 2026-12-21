@@ -301,9 +301,18 @@ export function openLibraryDrawer(scope = null, filterPartId = null, tab = null)
 }
 
 export function closeLibraryDrawer() {
-  state.libraryDrawerOpen = false;
   const drawer = document.getElementById("library-drawer");
+  const hadFocus = Boolean(
+    drawer && document.activeElement && drawer.contains(document.activeElement)
+  );
+  state.libraryDrawerOpen = false;
   if (drawer) drawer.classList.add("hidden");
+  if (hadFocus) {
+    const toggleBtn = document.getElementById("toggle-library-btn");
+    if (toggleBtn && typeof toggleBtn.focus === "function") {
+      toggleBtn.focus();
+    }
+  }
 }
 
 export async function openLibrarySuggestionsForPart(partId, preloadedData = null) {
@@ -378,7 +387,9 @@ async function runSuggestReadingsInDrawer(partId) {
 
 function syncLibraryTabsUi() {
   document.querySelectorAll("[data-lib-tab]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.libTab === state.libraryTab);
+    const active = btn.dataset.libTab === state.libraryTab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
   });
   const attachedBody = document.getElementById("library-tab-attached");
   const browseBody = document.getElementById("library-tab-browse");
@@ -536,8 +547,8 @@ async function renderAttachedReadingsTab() {
           </div>
 
           <div class="form-field" style="margin: 6px 0;">
-            <label>Bound Scope (${escapeHtml(describeScope(paper, r.scope_type, r.scope_id))})</label>
-            <select class="form-select" data-lib-action="rebind-scope" data-reading-id="${r.id}">
+            <label for="lib-rebind-scope-${r.id}">Bound Scope (${escapeHtml(describeScope(paper, r.scope_type, r.scope_id))})</label>
+            <select id="lib-rebind-scope-${r.id}" class="form-select" data-lib-action="rebind-scope" data-reading-id="${r.id}">
               ${scopeOptions}
             </select>
           </div>
@@ -608,7 +619,7 @@ function renderBrowseLibraryTab() {
   if (sub === "documents") {
     toolFormHtml = `
       <div class="form-field">
-        <label>Filter Documents (title / author / folder)</label>
+        <label for="lib-doc-query">Filter Documents (title / author / folder)</label>
         <div style="display: flex; gap: 6px;">
           <input type="text" id="lib-doc-query" class="form-input" style="flex: 1;" value="${escapeHtml(
             browseForm.docQuery
@@ -617,7 +628,7 @@ function renderBrowseLibraryTab() {
         </div>
       </div>
       <div class="form-field">
-        <label>Inspect Document Info / TOC by <code>doc_id</code></label>
+        <label for="lib-info-doc-id">Inspect Document Info / TOC by <code>doc_id</code></label>
         <div style="display: flex; gap: 6px;">
           <input type="text" id="lib-info-doc-id" class="form-input" style="flex: 1;" value="${docIdVal}" placeholder="doc_id" />
           <button class="btn btn-light" type="button" data-lib-action="run-doc-info">Info</button>
@@ -628,22 +639,22 @@ function renderBrowseLibraryTab() {
   } else if (sub === "pages") {
     toolFormHtml = `
       <div class="form-field">
-        <label>Document ID (<code>doc_id</code>)</label>
+        <label for="lib-pages-doc-id">Document ID (<code>doc_id</code>)</label>
         <input type="text" id="lib-pages-doc-id" class="form-input" value="${docIdVal}" placeholder="e.g. earman-norton-1987" />
       </div>
       <div class="form-field">
-        <label>Citation / Display Title</label>
+        <label for="lib-pages-doc-title">Citation / Display Title</label>
         <input type="text" id="lib-pages-doc-title" class="form-input" value="${docTitleVal}" placeholder="e.g. Earman & Norton (1987)" />
       </div>
       <div class="form-grid">
         <div class="form-field">
-          <label>Start Page</label>
+          <label for="lib-pages-start">Start Page</label>
           <input type="number" id="lib-pages-start" class="form-input" value="${escapeHtml(
             browseForm.pagesStart || "1"
           )}" min="1" />
         </div>
         <div class="form-field">
-          <label>End Page (optional)</label>
+          <label for="lib-pages-end">End Page (optional)</label>
           <input type="number" id="lib-pages-end" class="form-input" value="${escapeHtml(
             browseForm.pagesEnd
           )}" placeholder="e.g. 5" min="1" />
@@ -657,28 +668,28 @@ function renderBrowseLibraryTab() {
   } else if (sub === "concordance") {
     toolFormHtml = `
       <div class="form-field">
-        <label>Document ID (<code>doc_id</code>)</label>
+        <label for="lib-conc-doc-id">Document ID (<code>doc_id</code>)</label>
         <input type="text" id="lib-conc-doc-id" class="form-input" value="${docIdVal}" placeholder="e.g. maudlin-1988" />
       </div>
       <div class="form-field">
-        <label>Citation / Display Title</label>
+        <label for="lib-conc-doc-title">Citation / Display Title</label>
         <input type="text" id="lib-conc-doc-title" class="form-input" value="${docTitleVal}" placeholder="e.g. Maudlin (1988)" />
       </div>
       <div class="form-field">
-        <label>Terms</label>
+        <label for="lib-conc-terms">Terms</label>
         <input type="text" id="lib-conc-terms" class="form-input" value="${escapeHtml(
           browseForm.concTerms
         )}" placeholder="e.g. metric essentialism diffeomorphism" />
       </div>
       <div class="form-grid">
         <div class="form-field">
-          <label>Surrounding Sentences</label>
+          <label for="lib-conc-context">Surrounding Sentences</label>
           <input type="number" id="lib-conc-context" class="form-input" value="${escapeHtml(
             browseForm.concContext || "1"
           )}" min="0" max="5" />
         </div>
         <div class="form-field">
-          <label>Page Filter (optional)</label>
+          <label for="lib-conc-pages">Page Filter (optional)</label>
           <input type="text" id="lib-conc-pages" class="form-input" value="${escapeHtml(
             browseForm.concPages
           )}" placeholder="e.g. 82-95" />
@@ -692,18 +703,18 @@ function renderBrowseLibraryTab() {
   } else if (sub === "search") {
     toolFormHtml = `
       <div class="form-field">
-        <label>Full-Text Query</label>
+        <label for="lib-search-query">Full-Text Query</label>
         <input type="text" id="lib-search-query" class="form-input" value="${escapeHtml(
           browseForm.searchQuery
         )}" placeholder='e.g. "Leibniz equivalence" substantivalism' />
       </div>
       <div class="form-grid">
         <div class="form-field">
-          <label>Restrict to <code>doc_id</code> (optional)</label>
+          <label for="lib-search-doc-id">Restrict to <code>doc_id</code> (optional)</label>
           <input type="text" id="lib-search-doc-id" class="form-input" value="${searchDocIdVal}" placeholder="All documents" />
         </div>
         <div class="form-field">
-          <label>Folder (optional)</label>
+          <label for="lib-search-folder">Folder (optional)</label>
           <input type="text" id="lib-search-folder" class="form-input" value="${escapeHtml(
             browseForm.searchFolder
           )}" placeholder="e.g. spacetime" />
@@ -717,17 +728,17 @@ function renderBrowseLibraryTab() {
   } else if (sub === "verify") {
     toolFormHtml = `
       <div class="form-field">
-        <label>Document ID (<code>doc_id</code>)</label>
+        <label for="lib-verify-doc-id">Document ID (<code>doc_id</code>)</label>
         <input type="text" id="lib-verify-doc-id" class="form-input" value="${docIdVal}" placeholder="e.g. earman-norton-1987" />
       </div>
       <div class="form-field">
-        <label>Direct Quotation to Verify</label>
+        <label for="lib-verify-quote">Direct Quotation to Verify</label>
         <textarea id="lib-verify-quote" class="form-textarea" style="min-height: 76px; font-family: var(--font-serif);" placeholder="Paste exact quotation...">${escapeHtml(
           browseForm.verifyQuote
         )}</textarea>
       </div>
       <div class="form-field">
-        <label>Page Hint (optional)</label>
+        <label for="lib-verify-page">Page Hint (optional)</label>
         <input type="number" id="lib-verify-page" class="form-input" value="${escapeHtml(
           browseForm.verifyPage
         )}" placeholder="Optional PDF/printed page" min="1" />
