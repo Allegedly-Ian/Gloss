@@ -1,0 +1,502 @@
+"""Academic prose sentence metrics, direct-quote extraction, and content hashing."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import Any, Iterable
+
+# Single-letter scholarly abbreviations that are strictly lowercase ("p. 86", "c. 1700",
+# "v. Jones", "n. 4") so uppercase mathematical/logical variables ("Consider point P. It...")
+# are not swallowed as page/note abbreviations.
+LOWERCASE_SINGLE_LETTER_ABBREVS: frozenset[str] = frozenset({"p", "c", "v", "n"})
+
+# Abbreviations that introduce or qualify following material and never end a sentence
+# when followed by another token (even a capitalized name, number, or citation).
+NEVER_TERMINAL_ABBREVS: frozenset[str] = frozenset(
+    {
+        "e.g",
+        "i.e",
+        "cf",
+        "viz",
+        "vs",
+        "sc",
+        "s.v",
+        "q.v",
+        "n.b",
+        "ca",
+        "fl",
+        "approx",
+        "pp",
+        "sec",
+        "secs",
+        "sect",
+        "sects",
+        "ch",
+        "chs",
+        "chap",
+        "chaps",
+        "pt",
+        "pts",
+        "vol",
+        "vols",
+        "no",
+        "nos",
+        "art",
+        "arts",
+        "fig",
+        "figs",
+        "eq",
+        "eqs",
+        "fn",
+        "fns",
+        "nn",
+        "ed",
+        "eds",
+        "trans",
+        "tr",
+        "rev",
+        "repr",
+        "supp",
+        "suppl",
+        "app",
+        "ms",
+        "mss",
+        "bk",
+        "bks",
+        "par",
+        "paras",
+        "dr",
+        "prof",
+        "mr",
+        "mrs",
+        "mx",
+        "st",
+        "mt",
+        "op",
+        "loc",
+        "dept",
+        "univ",
+    }
+)
+
+# Abbreviations that normally appear mid-sentence ("Earman et al. argue...", "points, etc., are...")
+# but CAN end a sentence if followed by whitespace + an uppercase sentence starter ("... Earman et al. However, ...").
+CONTEXTUAL_ABBREVS: frozenset[str] = frozenset(
+    {
+        "etc",
+        "al",
+        "ibid",
+        "cit",
+        "id",
+        "ead",
+        "jr",
+        "sr",
+        "inc",
+        "ltd",
+        "co",
+        "corp",
+        "ph.d",
+        "d.phil",
+        "b.a",
+        "m.a",
+    }
+)
+
+# Words preceding a single capital initial ("by T. Maudlin", "see J. Earman") that indicate an author initial.
+INITIAL_PRECEDING_CUES: frozenset[str] = frozenset(
+    {
+        "by",
+        "see",
+        "cf",
+        "and",
+        "or",
+        "with",
+        "from",
+        "for",
+        "against",
+        "after",
+        "following",
+        "pace",
+        "contra",
+        "in",
+        "as",
+        "unlike",
+        "like",
+    }
+)
+
+# Common sentence-opening function words that distinguish "Consider point P. It lies on M."
+# from "W. V. O. Quine argues..."
+SENTENCE_STARTER_WORDS: frozenset[str] = frozenset(
+    {
+        "A",
+        "An",
+        "The",
+        "This",
+        "That",
+        "These",
+        "Those",
+        "It",
+        "Its",
+        "They",
+        "Their",
+        "Them",
+        "We",
+        "Our",
+        "He",
+        "His",
+        "She",
+        "Her",
+        "One",
+        "Each",
+        "Every",
+        "All",
+        "Some",
+        "No",
+        "None",
+        "Any",
+        "Such",
+        "Both",
+        "Neither",
+        "Either",
+        "However",
+        "Moreover",
+        "Furthermore",
+        "Therefore",
+        "Thus",
+        "Hence",
+        "Yet",
+        "But",
+        "And",
+        "Or",
+        "Nor",
+        "So",
+        "For",
+        "If",
+        "Unless",
+        "When",
+        "Whenever",
+        "Where",
+        "Whereas",
+        "While",
+        "Whilst",
+        "Although",
+        "Though",
+        "Even",
+        "Because",
+        "Since",
+        "Once",
+        "In",
+        "On",
+        "At",
+        "By",
+        "To",
+        "From",
+        "With",
+        "Without",
+        "Within",
+        "Under",
+        "Over",
+        "Across",
+        "Through",
+        "Against",
+        "Despite",
+        "Given",
+        "According",
+        "Suppose",
+        "Assume",
+        "Consider",
+        "Let",
+        "Note",
+        "Notice",
+        "Recall",
+        "Indeed",
+        "Instead",
+        "Rather",
+        "Nevertheless",
+        "Nonetheless",
+        "Consequently",
+        "Accordingly",
+        "Specifically",
+        "Particularly",
+        "First",
+        "Second",
+        "Third",
+        "Finally",
+        "Here",
+        "There",
+        "Now",
+        "Then",
+        "Still",
+    }
+)
+
+CLOSING_TRAILERS: frozenset[str] = frozenset({'"', "'", "\u201d", "\u2019", ")", "]", "}"})
+OPENING_LEADERS: frozenset[str] = frozenset({'"', "'", "\u201c", "\u2018", "(", "[", "{"})
+
+_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_NEXT_WORD_RE = re.compile(r"([A-Za-z]+(?:\.[A-Za-z]+)*\.?)")
+_STRAIGHT_QUOTE_RE = re.compile(r'"([^"]+)"')
+_CURLY_QUOTE_RE = re.compile(r"\u201c([^\u201c\u201d]+)\u201d")
+
+
+def _extract_word_before_dot(text: str, dot_idx: int) -> tuple[str, int]:
+    """Return the dotted/alphabetic token ending right before dot_idx and its start index."""
+    j = dot_idx - 1
+    while j >= 0 and (text[j].isalpha() or text[j] == "."):
+        j -= 1
+    start = j + 1
+    token = text[start:dot_idx].strip(".")
+    return token, start
+
+
+def _previous_word_before(text: str, pos: int) -> str:
+    """Return the immediately preceding word before index pos, stripped of punctuation."""
+    j = pos - 1
+    while j >= 0 and text[j].isspace():
+        j -= 1
+    end = j + 1
+    while j >= 0 and (text[j].isalpha() or text[j] == "."):
+        j -= 1
+    return text[j + 1 : end]
+
+
+def count_academic_sentences(text: str) -> int:
+    """Count sentences in academic philosophical prose accurately.
+
+    Handles scholarly abbreviations (e.g., i.e., cf., p., pp., sec., et al., ibid.),
+    chained and single author initials (W. V. O. Quine, T. Maudlin), decimals/section
+    numbers (2.1, 3.14), parenthetical citations, embedded quoted questions/exclamations
+    followed by lowercase attribution ("Is spacetime substantival?" asks Earman.),
+    and trailing unpunctuated sentences currently being drafted.
+    """
+    if not text or not text.strip():
+        return 0
+
+    src = text.strip()
+    n = len(src)
+    sentences = 0
+    seg_start = 0
+    paren_depth = 0
+    i = 0
+
+    while i < n:
+        ch = src[i]
+
+        if ch in ("(", "["):
+            paren_depth += 1
+            i += 1
+            continue
+        if ch in (")", "]"):
+            if paren_depth > 0:
+                paren_depth -= 1
+            i += 1
+            continue
+
+        if ch in (".", "?", "!", "\u2026"):
+            # Collapse ellipsis runs ("..." or "\u2026") to their final character.
+            is_ellipsis = ch == "\u2026"
+            dot_start = i
+            if ch == ".":
+                k = i
+                dot_count = 0
+                while k < n and (src[k] == "." or (src[k] == " " and k + 1 < n and src[k + 1] == "." and dot_count >= 1)):
+                    if src[k] == ".":
+                        dot_count += 1
+                    k += 1
+                if dot_count >= 3:
+                    is_ellipsis = True
+                    # Advance i to the final dot of the ellipsis run.
+                    last_dot = dot_start
+                    for pos in range(dot_start, k):
+                        if src[pos] == ".":
+                            last_dot = pos
+                    i = last_dot
+
+            # Decimal or section number like 3.14 or 2.1: never a sentence boundary.
+            if ch == "." and not is_ellipsis and i + 1 < n and src[i + 1].isdigit():
+                i += 1
+                continue
+
+            # Consume any trailing closing quotes / brackets / parens attached to this punctuation,
+            # updating paren_depth along the way unless this whole segment opened with '(' at seg_start.
+            end_idx = i + 1
+            temp_depth = paren_depth
+            while end_idx < n and src[end_idx] in CLOSING_TRAILERS:
+                if src[end_idx] in (")", "]") and temp_depth > 0:
+                    temp_depth -= 1
+                end_idx += 1
+
+            # Check whether we are still trapped inside an unclosed parenthetical citation/aside
+            # that started mid-sentence (as opposed to a standalone parenthetical sentence "(This matters.)").
+            seg_prefix = src[seg_start:dot_start].lstrip()
+            standalone_paren_sentence = bool(seg_prefix) and seg_prefix[0] in ("(", "[")
+            if temp_depth > 0 and not standalone_paren_sentence:
+                paren_depth = temp_depth
+                i = end_idx
+                continue
+
+            # Look ahead past whitespace to inspect the next character / word.
+            look = end_idx
+            while look < n and src[look].isspace():
+                look += 1
+
+            # Check abbreviation / initial suppression for single periods.
+            if ch == "." and not is_ellipsis:
+                token, token_start = _extract_word_before_dot(src, dot_start)
+                token_lower = token.lower()
+
+                if (
+                    token in LOWERCASE_SINGLE_LETTER_ABBREVS
+                    or token_lower in NEVER_TERMINAL_ABBREVS
+                ) and look < n:
+                    paren_depth = temp_depth
+                    i = end_idx
+                    continue
+
+                if token_lower in CONTEXTUAL_ABBREVS and look < n:
+                    # Mid-sentence if followed by punctuation (, ; : )) or lowercase/digit.
+                    next_ch = src[look]
+                    if next_ch in (",", ";", ":", "\u2014", "-") or next_ch.islower() or next_ch.isdigit():
+                        paren_depth = temp_depth
+                        i = end_idx
+                        continue
+
+                # Dotted initialism without spaces like "U.S." or "Ph.D." or "e.g."
+                if "." in token and len(token) <= 6 and look < n:
+                    # Split only when followed by a clear sentence-starter word; keep mid-sentence otherwise.
+                    m_next = _NEXT_WORD_RE.match(src[look:].lstrip("(\"'[\u201c\u2018"))
+                    next_word = m_next.group(1).rstrip(".") if m_next else ""
+                    if next_word not in SENTENCE_STARTER_WORDS:
+                        paren_depth = temp_depth
+                        i = end_idx
+                        continue
+
+                # Single uppercase initial like "W." in "W. V. O. Quine" or "T. Maudlin".
+                if len(token) == 1 and token.isupper() and look < n:
+                    rest = src[look:]
+                    # 1. Chained initial: followed immediately by another "[A-Z]."
+                    if len(rest) >= 2 and rest[0].isupper() and rest[1] == ".":
+                        paren_depth = temp_depth
+                        i = end_idx
+                        continue
+
+                    prev_word = _previous_word_before(src[seg_start:n], token_start - seg_start)
+                    prev_clean = prev_word.strip(".")
+                    m_next = _NEXT_WORD_RE.match(rest)
+                    next_word = m_next.group(1).rstrip(".") if m_next else ""
+
+                    # 2. First token in the sentence ("T. Maudlin argues..."): an initial alone isn't a sentence.
+                    seg_words_before = _ALNUM_RE.findall(src[seg_start:token_start])
+                    if not seg_words_before:
+                        paren_depth = temp_depth
+                        i = end_idx
+                        continue
+
+                    # 3. Preceded by another initial ("W. V. O. Quine") or citation cue ("by T. Maudlin"):
+                    is_after_initial = (
+                        prev_word.endswith(".")
+                        and len(prev_clean) >= 1
+                        and prev_clean.split(".")[-1].isupper()
+                        and len(prev_clean.split(".")[-1]) == 1
+                    )
+                    if (is_after_initial or prev_clean.lower() in INITIAL_PRECEDING_CUES) and (
+                        next_word not in SENTENCE_STARTER_WORDS
+                    ):
+                        paren_depth = temp_depth
+                        i = end_idx
+                        continue
+
+            # Embedded quoted question/exclamation or ellipsis followed by lowercase continuation:
+            # e.g. '"Is spacetime substantival?" asks Earman.' or 'spacetime is ... relational'
+            if look < n:
+                next_visible = src[look]
+                if next_visible.islower() or next_visible in (",", ";", ":"):
+                    paren_depth = temp_depth
+                    i = end_idx
+                    continue
+
+            # Ensure the segment being closed actually contains alphanumeric text.
+            if _ALNUM_RE.search(src[seg_start:end_idx]):
+                sentences += 1
+            paren_depth = temp_depth
+            seg_start = look
+            i = look
+            continue
+
+        i += 1
+
+    # Count any trailing unpunctuated sentence currently being written.
+    if seg_start < n and _ALNUM_RE.search(src[seg_start:]):
+        sentences += 1
+
+    return sentences
+
+
+def extract_direct_quotes(text: str, min_length: int = 20) -> list[str]:
+    """Extract unique double-quoted strings (straight or curly) with length >= min_length."""
+    if not text:
+        return []
+
+    matches: list[tuple[int, str]] = []
+    for m in _STRAIGHT_QUOTE_RE.finditer(text):
+        matches.append((m.start(), m.group(1)))
+    for m in _CURLY_QUOTE_RE.finditer(text):
+        matches.append((m.start(), m.group(1)))
+
+    matches.sort(key=lambda item: item[0])
+    seen: set[str] = set()
+    quotes: list[str] = []
+    for _, raw in matches:
+        normalized = " ".join(raw.split()).strip()
+        if len(normalized) >= min_length and normalized not in seen:
+            seen.add(normalized)
+            quotes.append(normalized)
+    return quotes
+
+
+def compute_readings_digest(readings: Iterable[dict[str, Any]]) -> str:
+    """Compute a deterministic SHA-256 hex digest over effective cascaded reading extracts."""
+    entries: list[str] = []
+    for r in readings:
+        content_hash = hashlib.sha256(str(r.get("content_text") or "").encode("utf-8")).hexdigest()
+        entry = json.dumps(
+            [
+                str(r.get("doc_id") or ""),
+                str(r.get("kind") or ""),
+                str(r.get("locator") or ""),
+                content_hash,
+            ],
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+        entries.append(entry)
+    entries.sort()
+    payload = "\n".join(entries).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def compute_part_grade_hash(
+    draft_text: str,
+    job: str,
+    readings: Iterable[dict[str, Any]],
+) -> str:
+    """Compute SHA-256 over normalized draft_text, Part job, and cascaded reading digest."""
+    normalized_draft = " ".join((draft_text or "").split())
+    if not normalized_draft:
+        return ""
+    normalized_job = " ".join((job or "").split())
+    readings_digest = compute_readings_digest(readings)
+    payload = json.dumps(
+        {
+            "draft": normalized_draft,
+            "job": normalized_job,
+            "readings_digest": readings_digest,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()

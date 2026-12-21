@@ -1,0 +1,187 @@
+"""End-to-end tests for PDF Library OAuth 2.1 + PKCE, token rotation, and Streamable HTTP `/mcp`."""
+
+from __future__ import annotations
+
+import tempfile
+import time
+import unittest
+
+from gloss.config import ConfigStore, normalize_library_url, resolve_data_paths
+from gloss.db import Database
+from gloss.library_mcp import (
+    LibraryAuthError,
+    LibraryMCPClient,
+    LibraryToolError,
+    parse_sse_jsonrpc_response,
+)
+from tests.helpers import MockLibraryServer
+
+
+class LibraryMCPClientTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="gloss-lib-test-")
+        _, db_path, secrets_path = resolve_data_paths(data_dir=self._tmp.name)
+        self.db = Database(db_path)
+        self.config = ConfigStore(self.db, secrets_path)
+        self.client = LibraryMCPClient(self.config, timeout_seconds=10.0)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_normalize_library_url_strips_trailing_slashes_and_mcp(self) -> None:
+        self.assertEqual(
+            normalize_library_url("https://library.example.com/mcp/"),
+            "https://library.example.com",
+        )
+        self.assertEqual(
+            normalize_library_url("  http://127.0.0.1:9100/  "),
+            "http://127.0.0.1:9100",
+        )
+
+    def test_full_oauth21_pkce_flow_all_six_tools_json_and_sse_and_session_expiry(self) -> None:
+        with MockLibraryServer(password="correct-horse-battery") as srv:
+            self.config.update_settings(
+                {
+                    "library_url": f"{srv.base_url}/mcp/",
+                    "library_password": "correct-horse-battery",
+                }
+            )
+
+            # 1. list_documents over application/json triggers discovery + registration + PKCE + MCP init
+            docs = self.client.list_documents(query="Earman")
+            self.assertIn("earman-norton-1987", docs["text"])
+            self.assertEqual(len(srv.register_calls), 1)
+            self.assertEqual(len(srv.authorize_calls), 1)
+            self.assertEqual(len(srv.login_calls), 1)
+            self.assertEqual(len(srv.token_calls), 1)
+
+            # 2. Switch server to multi-event SSE (`text/event-stream`) and exercise remaining 5 tools
+            srv.response_mode = "sse"
+
+            info = self.client.document_info("earman-norton-1987")
+            self.assertIn("What Price Spacetime Substantivalism?", info["text"])
+
+            pages = self.client.read_pages("earman-norton-1987", start_page=12, end_page=13)
+            self.assertIn("--- page 12 (printed 518) ---", pages["text"])
+            self.assertIn("--- page 13 (printed 524) ---", pages["text"])
+
+            conc = self.client.concordance("earman-norton-1987", terms="Leibniz Equivalence")
+            self.assertIn("Diffeomorphic models", conc["text"])
+
+            search_res = self.client.search("substantivalism", doc_id="earman-norton-1987")
+            self.assertIn("Search hits", search_res["text"])
+
+            vq = self.client.verify_quote(
+                "earman-norton-1987",
+                "Diffeomorphic models represent the same physical situation.",
+            )
+            self.assertEqual(vq["parsed"]["status"], "exact")
+
+            # Cached tokens reused: still only 1 registration and 1 login
+            self.assertEqual(len(srv.register_calls), 1)
+            self.assertEqual(len(srv.login_calls), 1)
+
+            # 3. Expire MCP session on server -> client transparently re-initializes on 404
+            srv.expire_mcp_sessions()
+            after_expiry = self.client.document_info("maudlin-1988")
+            self.assertIn("Tim Maudlin", after_expiry["text"])
+
+            # 4. MCP tool `isError: true` surfaces LibraryToolError
+            srv.force_tool_is_error = True
+            with self.assertRaises(LibraryToolError):
+                self.client.list_documents()
+
+    def test_login_401_wrong_password_429_throttled_and_state_mismatch(self) -> None:
+        with MockLibraryServer(password="expected-pw") as srv:
+            # Wrong password -> HTTP 401
+            self.config.update_settings(
+                {"library_url": srv.base_url, "library_password": "wrong-pw"}
+            )
+            with self.assertRaises(LibraryAuthError) as ctx_401:
+                self.client.list_documents()
+            self.assertEqual(ctx_401.exception.status_code, 401)
+
+            # Rate-limited -> HTTP 429
+            self.config.update_settings({"library_password": "expected-pw"})
+            srv.throttled = True
+            with self.assertRaises(LibraryAuthError) as ctx_429:
+                self.client.list_documents()
+            self.assertEqual(ctx_429.exception.status_code, 429)
+            srv.throttled = False
+
+            # Tampered OAuth state parameter -> rejected
+            srv.tamper_state = True
+            with self.assertRaises(LibraryAuthError) as ctx_state:
+                self.client.list_documents()
+            self.assertIn("state", str(ctx_state.exception).lower())
+
+    def test_proactive_and_reactive_refresh_rotation_and_reauth_fallback(self) -> None:
+        with MockLibraryServer(password="rotate-pw") as srv:
+            srv.token_ttl_seconds = 0.35
+            self.config.update_settings(
+                {"library_url": srv.base_url, "library_password": "rotate-pw"}
+            )
+
+            self.client.list_documents()
+            creds_1 = self.config.get_library_credentials()["oauth_session"]
+            first_at = creds_1["access_token"]
+            first_rt = creds_1["refresh_token"]
+
+            # Wait past TTL so proactive expiry check rotates both access_token and refresh_token
+            time.sleep(0.45)
+            srv.token_ttl_seconds = 3600.0
+            self.client.list_documents()
+            creds_2 = self.config.get_library_credentials()["oauth_session"]
+            self.assertNotEqual(creds_2["access_token"], first_at)
+            self.assertNotEqual(creds_2["refresh_token"], first_rt)
+            self.assertTrue(creds_2["access_token"].startswith("at-rot-"))
+            self.assertTrue(creds_2["refresh_token"].startswith("rt-rot-"))
+
+            # Reactive 401 from /mcp triggers another refresh rotation
+            srv.invalidate_access_tokens()
+            self.client.list_documents()
+            creds_3 = self.config.get_library_credentials()["oauth_session"]
+            self.assertNotEqual(creds_3["access_token"], creds_2["access_token"])
+            self.assertNotEqual(creds_3["refresh_token"], creds_2["refresh_token"])
+
+            # If refresh token itself fails, client transparently re-authenticates via PKCE password login
+            # while reusing the cached dynamic client_id!
+            srv.fail_refresh = True
+            srv.invalidate_access_tokens()
+            docs = self.client.list_documents()
+            self.assertIn("maudlin-1988", docs["text"])
+            self.assertEqual(len(srv.register_calls), 1)
+            self.assertEqual(len(srv.login_calls), 2)
+
+    def test_direct_bearer_token_override_skips_oauth_flow(self) -> None:
+        with MockLibraryServer() as srv:
+            self.config.update_settings(
+                {
+                    "library_url": srv.base_url,
+                    "library_bearer_token": "direct-override-token-xyz",
+                }
+            )
+            docs = self.client.list_documents()
+            self.assertIn("earman-norton-1987", docs["text"])
+            self.assertEqual(len(srv.register_calls), 0)
+            self.assertEqual(len(srv.login_calls), 0)
+
+    def test_multiline_sse_jsonrpc_parsing_matches_target_id(self) -> None:
+        sse_stream = (
+            ": heartbeat\r\n"
+            "event: message\r\n"
+            'data: {"jsonrpc": "2.0", "id": 99, "result": {"wrong": true}}\r\n\r\n'
+            "event: message\r\n"
+            'data: {\r\n'
+            'data:   "jsonrpc": "2.0",\r\n'
+            'data:   "id": 7,\r\n'
+            'data:   "result": {"content": [{"type": "text", "text": "Multiline SSE OK"}]}\r\n'
+            "data: }\r\n\r\n"
+        )
+        matched = parse_sse_jsonrpc_response(sse_stream, expected_id=7)
+        self.assertEqual(matched["id"], 7)
+        self.assertEqual(matched["result"]["content"][0]["text"], "Multiline SSE OK")
+
+
+if __name__ == "__main__":
+    unittest.main()

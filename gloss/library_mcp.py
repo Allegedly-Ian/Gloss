@@ -1,0 +1,1018 @@
+"""PDF Library OAuth 2.1 + PKCE + Streamable HTTP MCP client (`Allegedly-Ian/Library`)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import http.cookiejar
+import itertools
+import json
+import secrets
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import TYPE_CHECKING, Any
+
+from . import __version__
+from .config import normalize_library_url
+from .llm import redact_secret
+
+if TYPE_CHECKING:
+    from .config import ConfigStore
+
+OAUTH_REDIRECT_URI = "http://127.0.0.1/gloss/oauth/callback"
+MCP_PROTOCOL_VERSION = "2025-03-26"
+
+
+class LibraryError(RuntimeError):
+    """Base error for PDF Library OAuth / MCP operations."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 502,
+        code: str = "library_error",
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+
+
+class LibraryConfigError(LibraryError):
+    """Raised when Library URL or credentials are not configured."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=400, code="library_not_configured")
+
+
+class LibraryAuthError(LibraryError):
+    """Raised on OAuth 2.1 / PKCE / password login or token exchange failures."""
+
+    def __init__(self, message: str, *, status_code: int = 401) -> None:
+        super().__init__(message, status_code=status_code, code="library_auth_error")
+
+
+class LibraryMCPError(LibraryError):
+    """Raised on Streamable HTTP MCP protocol or transport errors."""
+
+    def __init__(self, message: str, *, status_code: int = 502) -> None:
+        super().__init__(message, status_code=status_code, code="library_mcp_error")
+
+
+class LibraryToolError(LibraryMCPError):
+    """Raised when an MCP tool call returns `isError: true`."""
+
+    def __init__(self, message: str, *, tool_name: str = "") -> None:
+        super().__init__(message, status_code=502)
+        self.code = "library_tool_error"
+        self.tool_name = tool_name
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Return 3xx responses directly without following Location headers."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+    def http_error_301(self, req: Any, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return fp
+
+    def http_error_302(self, req: Any, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return fp
+
+    def http_error_303(self, req: Any, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return fp
+
+    def http_error_307(self, req: Any, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return fp
+
+    def http_error_308(self, req: Any, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return fp
+
+
+def generate_pkce_pair() -> tuple[str, str]:
+    """Generate RFC 7636 PKCE `(verifier, S256_challenge)`."""
+    verifier = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    return verifier, challenge
+
+
+def parse_sse_jsonrpc_response(raw_text: str, expected_id: int | str | None) -> dict[str, Any]:
+    """Parse `text/event-stream` payload and extract the JSON-RPC object matching `expected_id`."""
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    blocks = normalized.split("\n\n")
+    parsed_events: list[dict[str, Any]] = []
+
+    for block in blocks:
+        data_lines: list[str] = []
+        for line in block.split("\n"):
+            stripped = line.strip()
+            if not stripped or stripped.startswith(":"):
+                continue
+            if line.startswith("data:"):
+                payload_line = line[5:]
+                if payload_line.startswith(" "):
+                    payload_line = payload_line[1:]
+                data_lines.append(payload_line)
+        if not data_lines:
+            continue
+        joined = "\n".join(data_lines).strip()
+        if not joined or joined == "[DONE]":
+            continue
+        try:
+            obj = json.loads(joined)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            if expected_id is not None and obj.get("id") == expected_id:
+                return obj
+            parsed_events.append(obj)
+
+    # Fallback: check line-by-line `data:` if the server omitted blank lines between SSE frames.
+    for line in normalized.split("\n"):
+        if line.startswith("data:"):
+            candidate = line[5:].strip()
+            if not candidate or candidate == "[DONE]":
+                continue
+            try:
+                obj = json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                if expected_id is not None and obj.get("id") == expected_id:
+                    return obj
+                if obj not in parsed_events:
+                    parsed_events.append(obj)
+
+    for obj in parsed_events:
+        if "result" in obj or "error" in obj:
+            if expected_id is None or obj.get("id") in (expected_id, None):
+                return obj
+
+    raise LibraryMCPError("SSE stream ended without a matching JSON-RPC response object.")
+
+
+def _try_parse_json(text: str) -> Any:
+    if not text or not text.strip():
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def interpret_verify_quote_result(
+    *,
+    quote: str,
+    doc_id: str,
+    doc_title: str,
+    tool_output: dict[str, Any],
+) -> dict[str, Any]:
+    """Normalize `verify_quote` MCP output into `{quote, doc_id, doc_title, match_type, page, detail}`."""
+    raw_text = str(tool_output.get("text") or "").strip()
+    parsed = tool_output.get("parsed")
+    match_type = "not_found"
+    page_info = ""
+
+    if isinstance(parsed, dict):
+        raw_status = str(
+            parsed.get("match_type")
+            or parsed.get("status")
+            or parsed.get("verdict")
+            or parsed.get("match")
+            or ""
+        ).strip().lower()
+        if raw_status in ("exact", "exact_match", "verified"):
+            match_type = "exact"
+        elif raw_status in ("near", "near_match", "approximate", "fuzzy", "partial"):
+            match_type = "near"
+        elif raw_status in ("not_found", "none", "no_match", "missing", "false"):
+            match_type = "not_found"
+        elif parsed.get("exact") is True:
+            match_type = "exact"
+        elif parsed.get("found") is True or parsed.get("matched") is True:
+            match_type = "near" if parsed.get("similarity", 1.0) < 0.999 else "exact"
+
+        raw_page = parsed.get("printed_page") or parsed.get("page") or parsed.get("locator")
+        if raw_page is not None and str(raw_page).strip():
+            page_info = str(raw_page).strip()
+    else:
+        lower = raw_text.lower()
+        if "not found" in lower or "no match" in lower or "not_found" in lower:
+            match_type = "not_found"
+        elif "near" in lower or "approximate" in lower or "partial" in lower or "fuzzy" in lower:
+            match_type = "near"
+        elif "exact" in lower or "verified" in lower or "found" in lower or "match" in lower:
+            match_type = "exact"
+
+    return {
+        "quote": quote,
+        "doc_id": doc_id,
+        "doc_title": doc_title,
+        "match_type": match_type,
+        "page": page_info,
+        "detail": raw_text,
+    }
+
+
+class LibraryMCPClient:
+    """Thread-safe OAuth 2.1 + PKCE + Streamable HTTP MCP client for PDF Library."""
+
+    def __init__(self, config: "ConfigStore", timeout_seconds: float = 30.0) -> None:
+        self._config = config
+        self.timeout_seconds = timeout_seconds
+        self._lock = threading.RLock()
+        self._id_counter = itertools.count(1)
+        self._mcp_session_id: str | None = None
+        self._mcp_session_base_url: str | None = None
+        self._mcp_initialized = False
+
+    def is_configured(self) -> bool:
+        creds = self._config.get_library_credentials()
+        base_url = creds["library_url"]
+        if not base_url:
+            return False
+        if creds["library_bearer_token"] or creds["library_password"]:
+            return True
+        session = creds["oauth_session"]
+        return bool(session.get("access_token") or session.get("refresh_token"))
+
+    def reset_mcp_session(self) -> None:
+        with self._lock:
+            self._mcp_session_id = None
+            self._mcp_session_base_url = None
+            self._mcp_initialized = False
+
+    # ------------------------------------------------------------------
+    # OAuth 2.1 Discovery, Dynamic Registration, PKCE Login & Refresh
+    # ------------------------------------------------------------------
+
+    def _discover_metadata(self, base_url: str) -> dict[str, str]:
+        meta_url = f"{base_url}/.well-known/oauth-authorization-server"
+        req = urllib.request.Request(
+            meta_url,
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            raise LibraryAuthError(
+                f"OAuth metadata discovery failed at {meta_url} (HTTP {code}).",
+                status_code=502,
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise LibraryAuthError(
+                f"Could not fetch OAuth metadata from {meta_url}: {exc}",
+                status_code=502,
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise LibraryAuthError("OAuth authorization server metadata must be a JSON object.", status_code=502)
+
+        reg_ep = str(data.get("registration_endpoint") or "").strip()
+        auth_ep = str(data.get("authorization_endpoint") or "").strip()
+        tok_ep = str(data.get("token_endpoint") or "").strip()
+        if not (reg_ep and auth_ep and tok_ep):
+            raise LibraryAuthError(
+                "OAuth metadata missing registration_endpoint, authorization_endpoint, or token_endpoint.",
+                status_code=502,
+            )
+        return {
+            "registration_endpoint": urllib.parse.urljoin(f"{base_url}/", reg_ep),
+            "authorization_endpoint": urllib.parse.urljoin(f"{base_url}/", auth_ep),
+            "token_endpoint": urllib.parse.urljoin(f"{base_url}/", tok_ep),
+        }
+
+    def _register_client(self, base_url: str, registration_endpoint: str) -> dict[str, Any]:
+        payload = {
+            "client_name": "Gloss",
+            "redirect_uris": [OAUTH_REDIRECT_URI],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        }
+        req = urllib.request.Request(
+            registration_endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                if resp.status not in (200, 201):
+                    raise LibraryAuthError(
+                        f"Dynamic client registration returned unexpected status {resp.status}.",
+                        status_code=502,
+                    )
+                reg_data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            raise LibraryAuthError(
+                f"Dynamic client registration failed (HTTP {code}).",
+                status_code=502,
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise LibraryAuthError(f"Dynamic client registration error: {exc}", status_code=502) from exc
+
+        client_id = str(reg_data.get("client_id") or "").strip()
+        if not client_id:
+            raise LibraryAuthError("Dynamic client registration did not return a client_id.", status_code=502)
+        client_secret = str(reg_data.get("client_secret") or "").strip()
+        patch: dict[str, Any] = {"client_id": client_id}
+        if client_secret:
+            patch["client_secret"] = client_secret
+        self._config.update_oauth_session(base_url, patch)
+        return patch
+
+    def _authenticate_with_pkce_unlocked(self, base_url: str, password: str) -> str:
+        if not password:
+            raise LibraryConfigError("PDF Library password is not configured in Settings.")
+
+        creds = self._config.get_library_credentials()
+        session = dict(creds["oauth_session"])
+
+        metadata = self._discover_metadata(base_url)
+        self._config.update_oauth_session(base_url, metadata)
+
+        client_id = str(session.get("client_id") or "").strip()
+        client_secret = str(session.get("client_secret") or "").strip()
+        if not client_id:
+            reg = self._register_client(base_url, metadata["registration_endpoint"])
+            client_id = reg["client_id"]
+            client_secret = str(reg.get("client_secret") or "")
+
+        return self._execute_pkce_flow_unlocked(
+            base_url=base_url,
+            metadata=metadata,
+            client_id=client_id,
+            client_secret=client_secret,
+            password=password,
+            allow_reregister=True,
+        )
+
+    def _execute_pkce_flow_unlocked(
+        self,
+        *,
+        base_url: str,
+        metadata: dict[str, str],
+        client_id: str,
+        client_secret: str,
+        password: str,
+        allow_reregister: bool,
+    ) -> str:
+        verifier, challenge = generate_pkce_pair()
+        state = secrets.token_urlsafe(24)
+        resource = f"{base_url}/mcp"
+
+        cookie_jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(
+            _NoRedirectHandler(),
+            urllib.request.HTTPCookieProcessor(cookie_jar),
+        )
+
+        auth_query = urllib.parse.urlencode(
+            {
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": OAUTH_REDIRECT_URI,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": state,
+                "resource": resource,
+            }
+        )
+        sep = "&" if "?" in metadata["authorization_endpoint"] else "?"
+        authorize_url = f"{metadata['authorization_endpoint']}{sep}{auth_query}"
+
+        auth_req = urllib.request.Request(authorize_url, method="GET")
+        try:
+            with opener.open(auth_req, timeout=self.timeout_seconds) as resp:
+                auth_status = resp.getcode()
+                auth_location = resp.headers.get("Location") or ""
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code in (400, 401) and allow_reregister:
+                # Server may have restarted and dropped dynamic client registrations; re-register once.
+                reg = self._register_client(base_url, metadata["registration_endpoint"])
+                return self._execute_pkce_flow_unlocked(
+                    base_url=base_url,
+                    metadata=metadata,
+                    client_id=reg["client_id"],
+                    client_secret=str(reg.get("client_secret") or ""),
+                    password=password,
+                    allow_reregister=False,
+                )
+            raise LibraryAuthError(
+                f"OAuth /authorize request failed (HTTP {code}).",
+                status_code=502,
+            ) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise LibraryAuthError(f"Could not reach OAuth /authorize endpoint: {exc}", status_code=502) from exc
+
+        if auth_status not in (301, 302, 303, 307, 308) or not auth_location:
+            raise LibraryAuthError(
+                f"Expected 302 redirect from /authorize to /login, got HTTP {auth_status}.",
+                status_code=502,
+            )
+
+        resolved_login = urllib.parse.urljoin(metadata["authorization_endpoint"], auth_location)
+        parsed_login = urllib.parse.urlsplit(resolved_login)
+        login_qs = urllib.parse.parse_qs(parsed_login.query)
+        txn_list = login_qs.get("txn")
+        if not txn_list or not txn_list[0]:
+            raise LibraryAuthError("OAuth /authorize redirect did not include a 'txn' transaction parameter.", status_code=502)
+        txn = txn_list[0]
+
+        login_post_url = urllib.parse.urlunsplit(
+            (parsed_login.scheme, parsed_login.netloc, parsed_login.path or "/login", "", "")
+        )
+        login_form = urllib.parse.urlencode({"txn": txn, "password": password}).encode("utf-8")
+        login_req = urllib.request.Request(
+            login_post_url,
+            data=login_form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        try:
+            with opener.open(login_req, timeout=self.timeout_seconds) as resp:
+                login_status = resp.getcode()
+                callback_location = resp.headers.get("Location") or ""
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code == 401:
+                raise LibraryAuthError(
+                    "PDF Library rejected the password (HTTP 401 Unauthorized).",
+                    status_code=401,
+                ) from exc
+            if code == 429:
+                raise LibraryAuthError(
+                    "PDF Library login is rate-limited / throttled (HTTP 429 Too Many Requests).",
+                    status_code=429,
+                ) from exc
+            raise LibraryAuthError(
+                f"PDF Library /login failed (HTTP {code}).",
+                status_code=502,
+            ) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise LibraryAuthError(f"Could not submit PDF Library /login: {exc}", status_code=502) from exc
+
+        if login_status not in (301, 302, 303, 307, 308) or not callback_location:
+            raise LibraryAuthError(
+                f"Expected 302 redirect from /login to callback URI, got HTTP {login_status} (verify library password).",
+                status_code=401 if login_status == 200 else 502,
+            )
+
+        parsed_cb = urllib.parse.urlsplit(callback_location)
+        cb_qs = urllib.parse.parse_qs(parsed_cb.query)
+        if "error" in cb_qs:
+            err_code = cb_qs["error"][0]
+            raise LibraryAuthError(f"OAuth authorization error: {err_code}", status_code=401)
+
+        returned_state = (cb_qs.get("state") or [""])[0]
+        if not returned_state or not hmac.compare_digest(returned_state, state):
+            raise LibraryAuthError("OAuth state mismatch on /login callback.", status_code=401)
+
+        code = (cb_qs.get("code") or [""])[0]
+        if not code:
+            raise LibraryAuthError("OAuth /login callback did not include an authorization code.", status_code=502)
+
+        token_params: dict[str, str] = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": OAUTH_REDIRECT_URI,
+            "client_id": client_id,
+            "code_verifier": verifier,
+            "resource": resource,
+        }
+        if client_secret:
+            token_params["client_secret"] = client_secret
+
+        token_data = self._post_token_endpoint_unlocked(metadata["token_endpoint"], token_params)
+        return self._persist_token_response_unlocked(base_url, token_data, fallback_refresh="")
+
+    def _refresh_tokens_unlocked(
+        self,
+        *,
+        base_url: str,
+        session: dict[str, Any],
+        password: str,
+    ) -> str:
+        refresh_token = str(session.get("refresh_token") or "").strip()
+        client_id = str(session.get("client_id") or "").strip()
+        token_endpoint = str(session.get("token_endpoint") or "").strip()
+        if not token_endpoint:
+            metadata = self._discover_metadata(base_url)
+            self._config.update_oauth_session(base_url, metadata)
+            token_endpoint = metadata["token_endpoint"]
+
+        if not (refresh_token and client_id):
+            if password:
+                return self._authenticate_with_pkce_unlocked(base_url, password)
+            raise LibraryAuthError("No valid OAuth refresh token or password available.", status_code=401)
+
+        params: dict[str, str] = {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": client_id,
+            "resource": f"{base_url}/mcp",
+        }
+        client_secret = str(session.get("client_secret") or "").strip()
+        if client_secret:
+            params["client_secret"] = client_secret
+
+        try:
+            token_data = self._post_token_endpoint_unlocked(token_endpoint, params)
+            return self._persist_token_response_unlocked(
+                base_url,
+                token_data,
+                fallback_refresh=refresh_token,
+            )
+        except LibraryError:
+            # Clear stale tokens and transparently re-authenticate with stored password if available.
+            self._config.update_oauth_session(
+                base_url,
+                {"access_token": None, "refresh_token": None, "expires_at": None, "expires_in": None},
+            )
+            self.reset_mcp_session()
+            if password:
+                return self._authenticate_with_pkce_unlocked(base_url, password)
+            raise
+
+    def _post_token_endpoint_unlocked(
+        self,
+        token_endpoint: str,
+        form_params: dict[str, str],
+    ) -> dict[str, Any]:
+        encoded = urllib.parse.urlencode(form_params).encode("utf-8")
+        req = urllib.request.Request(
+            token_endpoint,
+            data=encoded,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            raise LibraryAuthError(
+                f"OAuth token exchange failed (HTTP {code}).",
+                status_code=401 if code in (400, 401) else 502,
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise LibraryAuthError(f"OAuth token request failed: {exc}", status_code=502) from exc
+
+        if not isinstance(data, dict) or not str(data.get("access_token") or "").strip():
+            raise LibraryAuthError("OAuth token endpoint did not return an access_token.", status_code=502)
+        return data
+
+    def _persist_token_response_unlocked(
+        self,
+        base_url: str,
+        token_data: dict[str, Any],
+        *,
+        fallback_refresh: str,
+    ) -> str:
+        access_token = str(token_data["access_token"]).strip()
+        new_refresh = str(token_data.get("refresh_token") or fallback_refresh or "").strip()
+        raw_expires_in = token_data.get("expires_in")
+        expires_in = float(raw_expires_in) if isinstance(raw_expires_in, (int, float)) else 3600.0
+        expires_at = time.time() + max(0.0, expires_in)
+
+        self._config.update_oauth_session(
+            base_url,
+            {
+                "access_token": access_token,
+                "refresh_token": new_refresh or None,
+                "expires_in": expires_in,
+                "expires_at": expires_at,
+                "token_type": str(token_data.get("token_type") or "Bearer"),
+            },
+        )
+        self.reset_mcp_session()
+        return access_token
+
+    def get_valid_access_token(self, *, force_refresh: bool = False) -> tuple[str, str, bool]:
+        """Return `(base_url, bearer_access_token, using_static_override)`."""
+        with self._lock:
+            creds = self._config.get_library_credentials()
+            base_url = normalize_library_url(creds["library_url"])
+            if not base_url:
+                raise LibraryConfigError("PDF Library URL is not configured in Settings.")
+
+            static_bearer = creds["library_bearer_token"]
+            if static_bearer:
+                return base_url, static_bearer, True
+
+            session = creds["oauth_session"]
+            password = creds["library_password"]
+            access_token = str(session.get("access_token") or "").strip()
+            expires_at = float(session.get("expires_at") or 0.0)
+            expires_in = float(session.get("expires_in") or 3600.0)
+            margin = min(60.0, max(0.0, expires_in * 0.2))
+            now = time.time()
+
+            if not force_refresh and access_token and (expires_at <= 0.0 or now < (expires_at - margin)):
+                return base_url, access_token, False
+
+            if session.get("refresh_token"):
+                refreshed = self._refresh_tokens_unlocked(
+                    base_url=base_url,
+                    session=session,
+                    password=password,
+                )
+                return base_url, refreshed, False
+
+            if password:
+                fresh = self._authenticate_with_pkce_unlocked(base_url, password)
+                return base_url, fresh, False
+
+            raise LibraryConfigError(
+                "Configure a PDF Library password or Bearer token override in Settings."
+            )
+
+    # ------------------------------------------------------------------
+    # Streamable HTTP MCP Session & Tool Execution (`POST {BASE}/mcp`)
+    # ------------------------------------------------------------------
+
+    def _send_mcp_post_unlocked(
+        self,
+        *,
+        base_url: str,
+        access_token: str,
+        payload: dict[str, Any],
+        session_id: str | None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        mcp_url = f"{base_url}/mcp"
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if session_id:
+            headers["Mcp-Session-Id"] = session_id
+
+        req = urllib.request.Request(
+            mcp_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.getcode(), resp_headers, resp.read()
+        except urllib.error.HTTPError as exc:
+            err_body = b""
+            try:
+                err_body = exc.read()
+            except Exception:
+                pass
+            finally:
+                resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+                code = exc.code
+                exc.close()
+            return code, resp_headers, err_body
+        except urllib.error.URLError as exc:
+            safe_reason = redact_secret(str(exc.reason), access_token)
+            raise LibraryMCPError(f"Could not reach PDF Library MCP endpoint: {safe_reason}") from exc
+        except TimeoutError as exc:
+            raise LibraryMCPError("Timed out waiting for PDF Library MCP response.") from exc
+
+    @staticmethod
+    def _decode_mcp_rpc_body(
+        content_type: str,
+        raw_body: bytes,
+        expected_id: int | str | None,
+    ) -> dict[str, Any]:
+        text = raw_body.decode("utf-8", errors="replace").strip()
+        if not text:
+            raise LibraryMCPError("PDF Library MCP endpoint returned an empty body.")
+        ct_lower = (content_type or "").lower()
+        if "text/event-stream" in ct_lower or text.startswith("event:") or text.startswith("data:"):
+            msg = parse_sse_jsonrpc_response(text, expected_id)
+        else:
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise LibraryMCPError("PDF Library MCP endpoint returned malformed JSON.") from exc
+            if isinstance(parsed, list):
+                matched = next(
+                    (
+                        item
+                        for item in parsed
+                        if isinstance(item, dict) and item.get("id") == expected_id
+                    ),
+                    None,
+                )
+                if matched is None:
+                    raise LibraryMCPError("JSON-RPC batch response did not contain matching request id.")
+                msg = matched
+            elif isinstance(parsed, dict):
+                msg = parsed
+            else:
+                raise LibraryMCPError("Unexpected JSON-RPC response structure from MCP server.")
+
+        if "error" in msg and msg["error"] is not None:
+            err = msg["error"]
+            if isinstance(err, dict):
+                err_msg = str(err.get("message") or err)
+            else:
+                err_msg = str(err)
+            raise LibraryMCPError(f"MCP JSON-RPC error: {err_msg}")
+        return msg
+
+    def _ensure_mcp_session_unlocked(self, base_url: str, access_token: str) -> str | None:
+        if self._mcp_initialized and self._mcp_session_base_url == base_url:
+            return self._mcp_session_id
+
+        init_id = next(self._id_counter)
+        init_payload = {
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "gloss",
+                    "version": __version__,
+                },
+            },
+        }
+        status, headers, body = self._send_mcp_post_unlocked(
+            base_url=base_url,
+            access_token=access_token,
+            payload=init_payload,
+            session_id=None,
+        )
+        if status == 401:
+            raise LibraryAuthError("PDF Library MCP rejected Bearer token (HTTP 401).", status_code=401)
+        if status not in (200, 201, 202):
+            detail = redact_secret(body.decode("utf-8", errors="replace")[:300], access_token)
+            raise LibraryMCPError(
+                f"MCP initialize failed with HTTP {status}: {detail}".rstrip(": "),
+                status_code=502,
+            )
+
+        self._decode_mcp_rpc_body(headers.get("content-type", ""), body, init_id)
+        session_id = (headers.get("mcp-session-id") or "").strip() or None
+
+        notif_payload = {
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+        }
+        n_status, n_headers, n_body = self._send_mcp_post_unlocked(
+            base_url=base_url,
+            access_token=access_token,
+            payload=notif_payload,
+            session_id=session_id,
+        )
+        if n_status == 401:
+            raise LibraryAuthError("PDF Library MCP rejected Bearer token (HTTP 401).", status_code=401)
+        if n_status not in (200, 202, 204):
+            detail = redact_secret(n_body.decode("utf-8", errors="replace")[:300], access_token)
+            raise LibraryMCPError(
+                f"MCP notifications/initialized failed with HTTP {n_status}: {detail}".rstrip(": "),
+                status_code=502,
+            )
+        if not session_id and n_headers.get("mcp-session-id"):
+            session_id = n_headers["mcp-session-id"].strip() or None
+
+        self._mcp_session_id = session_id
+        self._mcp_session_base_url = base_url
+        self._mcp_initialized = True
+        return session_id
+
+    def connect_and_verify(self, *, force_reauth: bool = False) -> dict[str, Any]:
+        """Verify OAuth 2.1 / Bearer credentials, initialize MCP session, and run a test call."""
+        with self._lock:
+            if force_reauth:
+                creds = self._config.get_library_credentials()
+                base_url = normalize_library_url(creds["library_url"])
+                if base_url and not creds["library_bearer_token"] and creds["library_password"]:
+                    self._authenticate_with_pkce_unlocked(base_url, creds["library_password"])
+            self.reset_mcp_session()
+            preview = self.list_documents(limit=5)
+            creds_after = self._config.get_library_credentials()
+            return {
+                "connected": True,
+                "library_url": creds_after["library_url"],
+                "session_id_present": bool(self._mcp_session_id),
+                "preview": preview["text"],
+            }
+
+    def call_tool(self, tool_name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Call a PDF Library MCP tool with automatic 401 token refresh and 400/404 session re-init."""
+        clean_args = {k: v for k, v in (arguments or {}).items() if v is not None}
+
+        with self._lock:
+            base_url, access_token, static_override = self.get_valid_access_token(force_refresh=False)
+            retried_auth = False
+            retried_session = False
+
+            while True:
+                try:
+                    session_id = self._ensure_mcp_session_unlocked(base_url, access_token)
+                except LibraryAuthError:
+                    if static_override or retried_auth:
+                        raise
+                    retried_auth = True
+                    self.reset_mcp_session()
+                    base_url, access_token, static_override = self.get_valid_access_token(force_refresh=True)
+                    continue
+
+                req_id = next(self._id_counter)
+                rpc_payload = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool_name,
+                        "arguments": clean_args,
+                    },
+                }
+                status, headers, body = self._send_mcp_post_unlocked(
+                    base_url=base_url,
+                    access_token=access_token,
+                    payload=rpc_payload,
+                    session_id=session_id,
+                )
+
+                if status == 401:
+                    if static_override or retried_auth:
+                        raise LibraryAuthError(
+                            "PDF Library MCP rejected Bearer token (HTTP 401 Unauthorized).",
+                            status_code=401,
+                        )
+                    retried_auth = True
+                    self.reset_mcp_session()
+                    base_url, access_token, static_override = self.get_valid_access_token(force_refresh=True)
+                    continue
+
+                if status in (400, 404) and not retried_session and session_id is not None:
+                    # MCP session expired or invalidated; re-initialize once cleanly.
+                    retried_session = True
+                    self.reset_mcp_session()
+                    continue
+
+                if status not in (200, 201, 202):
+                    detail = redact_secret(body.decode("utf-8", errors="replace")[:400], access_token)
+                    raise LibraryMCPError(
+                        f"MCP tools/call '{tool_name}' failed with HTTP {status}: {detail}".rstrip(": "),
+                        status_code=502,
+                    )
+
+                msg = self._decode_mcp_rpc_body(headers.get("content-type", ""), body, req_id)
+                result = msg.get("result")
+                if not isinstance(result, dict):
+                    raise LibraryMCPError(f"MCP tool '{tool_name}' returned non-object result.")
+
+                content_items = result.get("content")
+                texts: list[str] = []
+                if isinstance(content_items, list):
+                    for item in content_items:
+                        if isinstance(item, dict) and isinstance(item.get("text"), str):
+                            texts.append(item["text"])
+                combined_text = "\n".join(texts) if texts else ""
+
+                if result.get("isError"):
+                    raise LibraryToolError(
+                        combined_text or f"PDF Library tool '{tool_name}' reported an error.",
+                        tool_name=tool_name,
+                    )
+
+                return {
+                    "tool": tool_name,
+                    "text": combined_text,
+                    "parsed": _try_parse_json(combined_text),
+                    "content": content_items if isinstance(content_items, list) else [],
+                }
+
+    # ------------------------------------------------------------------
+    # Supported PDF Library MCP Tools
+    # ------------------------------------------------------------------
+
+    def list_documents(
+        self,
+        query: str = "",
+        limit: int = 60,
+        offset: int = 0,
+        verbose: bool = False,
+    ) -> dict[str, Any]:
+        return self.call_tool(
+            "list_documents",
+            {
+                "query": query,
+                "limit": int(limit),
+                "offset": int(offset),
+                "verbose": bool(verbose),
+            },
+        )
+
+    def document_info(self, doc_id: str) -> dict[str, Any]:
+        clean_id = (doc_id or "").strip()
+        if not clean_id:
+            raise LibraryConfigError("doc_id is required.")
+        return self.call_tool("document_info", {"doc_id": clean_id})
+
+    def search(
+        self,
+        query: str,
+        doc_id: str | None = None,
+        folder: str = "",
+        limit: int = 20,
+        offset: int = 0,
+        by_work: bool = False,
+    ) -> dict[str, Any]:
+        clean_q = (query or "").strip()
+        if not clean_q:
+            raise LibraryConfigError("Search query cannot be empty.")
+        args: dict[str, Any] = {
+            "query": clean_q,
+            "folder": folder or "",
+            "limit": int(limit),
+            "offset": int(offset),
+            "by_work": bool(by_work),
+        }
+        if doc_id is not None and str(doc_id).strip():
+            args["doc_id"] = str(doc_id).strip()
+        return self.call_tool("search", args)
+
+    def concordance(
+        self,
+        doc_id: str,
+        terms: str,
+        context: int = 1,
+        limit: int = 40,
+        offset: int = 0,
+        pages: str = "",
+    ) -> dict[str, Any]:
+        clean_id = (doc_id or "").strip()
+        clean_terms = (terms or "").strip()
+        if not clean_id or not clean_terms:
+            raise LibraryConfigError("Both doc_id and terms are required for concordance.")
+        return self.call_tool(
+            "concordance",
+            {
+                "doc_id": clean_id,
+                "terms": clean_terms,
+                "context": int(context),
+                "limit": int(limit),
+                "offset": int(offset),
+                "pages": pages or "",
+            },
+        )
+
+    def read_pages(
+        self,
+        doc_id: str,
+        start_page: int,
+        end_page: int | None = None,
+        raw: bool = False,
+    ) -> dict[str, Any]:
+        clean_id = (doc_id or "").strip()
+        if not clean_id:
+            raise LibraryConfigError("doc_id is required for read_pages.")
+        args: dict[str, Any] = {
+            "doc_id": clean_id,
+            "start_page": int(start_page),
+            "raw": bool(raw),
+        }
+        if end_page is not None:
+            args["end_page"] = int(end_page)
+        return self.call_tool("read_pages", args)
+
+    def verify_quote(
+        self,
+        doc_id: str,
+        quote: str,
+        page: int | None = None,
+    ) -> dict[str, Any]:
+        clean_id = (doc_id or "").strip()
+        clean_quote = (quote or "").strip()
+        if not clean_id or not clean_quote:
+            raise LibraryConfigError("Both doc_id and quote are required for verify_quote.")
+        args: dict[str, Any] = {
+            "doc_id": clean_id,
+            "quote": clean_quote,
+        }
+        if page is not None:
+            args["page"] = int(page)
+        return self.call_tool("verify_quote", args)

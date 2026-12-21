@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gloss — Outline-Driven Academic Philosophy Writing</title>
+  <link rel="stylesheet" href="/static/css/app.css" />
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- Top Editorial Command Bar -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <button id="toggle-nav-btn" class="icon-btn" type="button" title="Toggle Outline Navigator">
+          <span aria-hidden="true">&#9776;</span>
+        </button>
+        <div class="brand">
+          <span class="brand-mark">&#167;</span>
+          <span class="brand-name">Gloss</span>
+        </div>
+
+        <div class="paper-switcher-group">
+          <label for="paper-select" class="sr-only">Active Paper</label>
+          <select id="paper-select" class="paper-select" aria-label="Select paper"></select>
+          <button id="new-paper-btn" class="btn btn-subtle" type="button" title="Create a new paper">+ New</button>
+          <button id="import-outline-btn" class="btn btn-subtle" type="button" title="Import Markdown or JSON outline">Import</button>
+          <button id="load-sample-btn" class="btn btn-subtle" type="button" title="Create a fresh copy of the sample philosophy outline">Sample</button>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="view-mode-group" role="tablist" aria-label="Workspace view mode">
+          <button class="view-tab active" data-view-mode="outline" role="tab" aria-selected="true" type="button">
+            Outline Boxes
+          </button>
+          <button class="view-tab" data-view-mode="split" role="tab" aria-selected="false" type="button">
+            Split View
+          </button>
+          <button class="view-tab" data-view-mode="manuscript" role="tab" aria-selected="false" type="button">
+            Manuscript
+          </button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="export-dropdown-wrap">
+          <button id="export-md-btn" class="btn btn-subtle" type="button" title="Export assembled Markdown manuscript">.md</button>
+          <button id="export-tex-btn" class="btn btn-subtle" type="button" title="Export standalone LaTeX manuscript">.tex</button>
+          <button id="export-json-btn" class="btn btn-subtle" type="button" title="Export structured JSON outline">.json</button>
+        </div>
+
+        <button id="toggle-library-btn" class="btn btn-outline" type="button" title="Open PDF Library &amp; Reading Extracts">
+          <span>Readings</span>
+          <span id="readings-count-badge" class="pill-count">0</span>
+        </button>
+
+        <button id="run-sweep-btn" class="btn btn-primary" type="button" title="Run frontier Red/Yellow/Green accuracy check on changed parts">
+          Grade Accuracy
+        </button>
+
+        <button id="open-settings-btn" class="btn btn-subtle" type="button" title="Configure LLM providers, API keys, PDF Library, and hourly scheduler">
+          Settings
+        </button>
+      </div>
+    </header>
+
+    <!-- Status Sub-bar -->
+    <div class="statusbar" role="status" aria-live="polite">
+      <div id="paper-stats-strip" class="statusbar-left">Loading outline&hellip;</div>
+      <div class="statusbar-right">
+        <span id="autosave-indicator" class="status-indicator">Saved</span>
+        <span class="status-sep">&middot;</span>
+        <span id="scheduler-status-pill" class="status-indicator">Hourly Accuracy: checking&hellip;</span>
+      </div>
+    </div>
+
+    <!-- Main 3-Column Workspace -->
+    <div id="workspace-grid" class="workspace-grid mode-outline">
+      <!-- Left Navigator Rail -->
+      <aside id="navigator-rail" class="navigator-rail" aria-label="Outline structure navigator">
+        <div class="rail-header">
+          <span class="rail-title">Structure &amp; Grades</span>
+        </div>
+        <div id="navigator-tree" class="navigator-tree"></div>
+      </aside>
+
+      <!-- Center Box-by-Box Outline Editor -->
+      <main id="outline-pane" class="outline-pane" aria-label="3-tier outline editor">
+        <div id="outline-editor-root" class="outline-editor-root"></div>
+      </main>
+
+      <!-- Right Live Assembled Manuscript Preview (visible in Split & Manuscript views) -->
+      <section id="manuscript-pane" class="manuscript-pane" aria-label="Assembled manuscript preview">
+        <div class="manuscript-toolbar">
+          <div class="manuscript-toolbar-left">
+            <h2 class="pane-heading">Assembled Manuscript</h2>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="include-placeholders-toggle" />
+              <span>Show <code>[TODO]</code> placeholders for unwritten parts</span>
+            </label>
+          </div>
+          <div class="manuscript-toolbar-right">
+            <button id="ms-export-md-btn" class="btn btn-subtle" type="button">Download .md</button>
+            <button id="ms-export-tex-btn" class="btn btn-subtle" type="button">Download .tex</button>
+          </div>
+        </div>
+        <article id="manuscript-preview-root" class="manuscript-sheet"></article>
+      </section>
+
+      <!-- Slide-over / Docked Readings & PDF Library Drawer -->
+      <aside id="library-drawer" class="library-drawer hidden" aria-label="PDF Library and attached readings">
+        <div class="drawer-header">
+          <div>
+            <h2 class="drawer-title">Readings &amp; PDF Library</h2>
+            <p id="library-connection-subtitle" class="drawer-subtitle">Cascaded extracts for exegetical grading</p>
+          </div>
+          <button id="close-library-btn" class="icon-btn" type="button" title="Close Readings drawer">&times;</button>
+        </div>
+
+        <div class="drawer-tabs" role="tablist">
+          <button class="drawer-tab active" data-lib-tab="attached" type="button">Attached Extracts</button>
+          <button class="drawer-tab" data-lib-tab="browse" type="button">PDF Library MCP</button>
+        </div>
+
+        <div id="library-tab-attached" class="drawer-body"></div>
+        <div id="library-tab-browse" class="drawer-body hidden"></div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Modal Backdrop & Dynamic Modal Container -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div id="modal-card" class="modal-card"></div>
+  </div>
+
+  <!-- Non-intrusive Toast Stack -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

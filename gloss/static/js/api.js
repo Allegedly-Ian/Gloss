@@ -1,0 +1,136 @@
+/**
+ * REST API client for Gloss with AbortSignal support and structured errors.
+ */
+
+export class ApiError extends Error {
+  constructor(message, status, code = "error") {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function requestJson(method, path, { body = undefined, signal = undefined } = {}) {
+  const headers = { Accept: "application/json" };
+  const init = { method, headers, signal };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  const resp = await fetch(path, init);
+  const text = await resp.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { error: text };
+    }
+  }
+  if (!resp.ok) {
+    const msg = (data && data.error) || `HTTP ${resp.status}`;
+    const code = (data && data.code) || "http_error";
+    throw new ApiError(msg, resp.status, code);
+  }
+  return data;
+}
+
+export const api = {
+  getHealth: () => requestJson("GET", "/api/health"),
+  getSettings: () => requestJson("GET", "/api/settings"),
+  updateSettings: (patch) => requestJson("PUT", "/api/settings", { body: patch }),
+
+  getSchedulerStatus: () => requestJson("GET", "/api/scheduler/status"),
+  runSchedulerNow: (force = false) =>
+    requestJson("POST", "/api/scheduler/run-now", { body: { force } }),
+
+  listPapers: () => requestJson("GET", "/api/papers"),
+  createPaper: (payload) => requestJson("POST", "/api/papers", { body: payload }),
+  createSamplePaper: () => requestJson("POST", "/api/papers/sample"),
+  importOutline: (payload) => requestJson("POST", "/api/papers/import", { body: payload }),
+  getPaper: (paperId) => requestJson("GET", `/api/papers/${paperId}`),
+  updatePaper: (paperId, patch) => requestJson("PATCH", `/api/papers/${paperId}`, { body: patch }),
+  deletePaper: (paperId) => requestJson("DELETE", `/api/papers/${paperId}`),
+
+  createSection: (paperId, payload) =>
+    requestJson("POST", `/api/papers/${paperId}/sections`, { body: payload }),
+  updateSection: (sectionId, patch) =>
+    requestJson("PATCH", `/api/sections/${sectionId}`, { body: patch }),
+  moveSection: (sectionId, direction) =>
+    requestJson("POST", `/api/sections/${sectionId}/move`, { body: { direction } }),
+  deleteSection: (sectionId) => requestJson("DELETE", `/api/sections/${sectionId}`),
+
+  createParagraph: (sectionId, payload = {}) =>
+    requestJson("POST", `/api/sections/${sectionId}/paragraphs`, { body: payload }),
+  updateParagraph: (paragraphId, patch) =>
+    requestJson("PATCH", `/api/paragraphs/${paragraphId}`, { body: patch }),
+  moveParagraph: (paragraphId, direction) =>
+    requestJson("POST", `/api/paragraphs/${paragraphId}/move`, { body: { direction } }),
+  deleteParagraph: (paragraphId) => requestJson("DELETE", `/api/paragraphs/${paragraphId}`),
+
+  createPart: (paragraphId, payload = {}) =>
+    requestJson("POST", `/api/paragraphs/${paragraphId}/parts`, { body: payload }),
+  updatePart: (partId, patch) =>
+    requestJson("PATCH", `/api/parts/${partId}`, { body: patch }),
+  movePart: (partId, direction) =>
+    requestJson("POST", `/api/parts/${partId}/move`, { body: { direction } }),
+  deletePart: (partId) => requestJson("DELETE", `/api/parts/${partId}`),
+
+  coachPart: (partId, { draft_text, seq }, signal) =>
+    requestJson("POST", `/api/parts/${partId}/coach`, {
+      body: { draft_text, seq },
+      signal,
+    }),
+  generatePartExample: (partId, slot = "fast") =>
+    requestJson("POST", `/api/parts/${partId}/generate-example`, { body: { slot } }),
+  generateSectionExamples: (sectionId, onlyMissing = true) =>
+    requestJson("POST", `/api/sections/${sectionId}/generate-examples`, {
+      body: { only_missing: onlyMissing },
+    }),
+  generatePaperExamples: (paperId, onlyMissing = true) =>
+    requestJson("POST", `/api/papers/${paperId}/generate-examples`, {
+      body: { only_missing: onlyMissing },
+    }),
+
+  checkPartAccuracy: (partId, force = true) =>
+    requestJson("POST", `/api/parts/${partId}/accuracy-check`, { body: { force } }),
+  sweepPaperAccuracy: (paperId, force = false) =>
+    requestJson("POST", `/api/papers/${paperId}/accuracy-sweep`, { body: { force } }),
+  listPartEvaluations: (partId) =>
+    requestJson("GET", `/api/parts/${partId}/evaluations`),
+
+  connectLibrary: (forceReauth = false) =>
+    requestJson("POST", "/api/library/connect", { body: { force_reauth: forceReauth } }),
+  listLibraryDocuments: (query = "", limit = 60, offset = 0) =>
+    requestJson(
+      "GET",
+      `/api/library/documents?query=${encodeURIComponent(query)}&limit=${limit}&offset=${offset}`
+    ),
+  getLibraryDocumentInfo: (docId) =>
+    requestJson("GET", `/api/library/documents/${encodeURIComponent(docId)}`),
+  searchLibrary: (payload) => requestJson("POST", "/api/library/search", { body: payload }),
+  concordanceLibrary: (payload) =>
+    requestJson("POST", "/api/library/concordance", { body: payload }),
+  readLibraryPages: (payload) =>
+    requestJson("POST", "/api/library/read-pages", { body: payload }),
+  verifyLibraryQuote: (payload) =>
+    requestJson("POST", "/api/library/verify-quote", { body: payload }),
+
+  listReadings: (paperId, partId = null) => {
+    const qs = partId ? `?part_id=${encodeURIComponent(partId)}` : "";
+    return requestJson("GET", `/api/papers/${paperId}/readings${qs}`);
+  },
+  attachReading: (paperId, payload) =>
+    requestJson("POST", `/api/papers/${paperId}/readings`, { body: payload }),
+  updateReading: (readingId, patch) =>
+    requestJson("PATCH", `/api/readings/${readingId}`, { body: patch }),
+  refreshReading: (readingId) =>
+    requestJson("POST", `/api/readings/${readingId}/refresh`),
+  deleteReading: (readingId) => requestJson("DELETE", `/api/readings/${readingId}`),
+
+  downloadExportUrl: (paperId, format, includePlaceholders = false) =>
+    `/api/papers/${paperId}/export?format=${encodeURIComponent(format)}&include_placeholders=${
+      includePlaceholders ? "1" : "0"
+    }`,
+};

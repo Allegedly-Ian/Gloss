@@ -1,0 +1,262 @@
+/**
+ * Gloss Frontend Application Bootstrap & Workspace Controller.
+ */
+
+import { api } from "./api.js";
+import {
+  attachEditorEvents,
+  configureEditorCallbacks,
+  renderOutlineEditor,
+} from "./editor.js";
+import {
+  attachLibraryEvents,
+  closeLibraryDrawer,
+  configureLibraryCallbacks,
+  openLibraryDrawer,
+  renderLibraryDrawer,
+} from "./library.js";
+import { renderManuscriptPreview, triggerDownloadExport } from "./manuscript.js";
+import {
+  attachModalEvents,
+  configureModalCallbacks,
+  openImportOutlineModal,
+  openNewPaperModal,
+  openSettingsModal,
+} from "./modals.js";
+import { clearAllPartTimers, escapeHtml, showToast, state } from "./state.js";
+
+async function refreshPaperSelect(selectFirstIfMissing = false) {
+  const res = await api.listPapers();
+  state.papers = res.papers || [];
+  const select = document.getElementById("paper-select");
+  if (select) {
+    select.innerHTML = state.papers
+      .map((p) => {
+        const selected = state.currentPaper && state.currentPaper.id === p.id ? "selected" : "";
+        return `<option value="${p.id}" ${selected}>${escapeHtml(p.title)}</option>`;
+      })
+      .join("");
+  }
+
+  if (selectFirstIfMissing) {
+    if (state.papers.length > 0) {
+      await loadPaper(state.papers[0].id);
+    } else {
+      state.currentPaper = null;
+      renderOutlineEditor();
+    }
+  }
+}
+
+async function loadPaper(paperId) {
+  clearAllPartTimers();
+  state.partCoachSeq.clear();
+  state.partCoachLoading.clear();
+  state.partCoachHint.clear();
+
+  const tree = await api.getPaper(paperId);
+  state.currentPaper = tree;
+  state.activeScope = { scope_type: "paper", scope_id: tree.id };
+
+  const select = document.getElementById("paper-select");
+  if (select) select.value = String(tree.id);
+
+  renderOutlineEditor();
+  if (state.libraryDrawerOpen) {
+    await renderLibraryDrawer();
+  }
+}
+
+function setViewMode(mode) {
+  state.viewMode = mode;
+  const grid = document.getElementById("workspace-grid");
+  if (grid) {
+    grid.classList.remove("mode-outline", "mode-split", "mode-manuscript");
+    grid.classList.add(`mode-${mode}`);
+  }
+  document.querySelectorAll("[data-view-mode]").forEach((btn) => {
+    const active = btn.dataset.viewMode === mode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  renderManuscriptPreview();
+}
+
+async function pollSchedulerStatus() {
+  const pill = document.getElementById("scheduler-status-pill");
+  if (!pill) return;
+  try {
+    const prevLastRun = state.schedulerStatus?.last_run_at;
+    const st = await api.getSchedulerStatus();
+    state.schedulerStatus = st;
+
+    if (!st.enabled) {
+      pill.textContent = "Hourly Accuracy: paused";
+    } else if (st.running) {
+      pill.textContent = "Hourly Accuracy: grading…";
+    } else if (!st.frontier_configured) {
+      pill.textContent = "Hourly Accuracy: frontier key needed";
+    } else if (st.next_run_at) {
+      const nextTime = new Date(st.next_run_at).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      pill.textContent = `Hourly Accuracy: next check ${nextTime}`;
+    } else {
+      pill.textContent = `Hourly Accuracy: every ${st.interval_seconds}s`;
+    }
+
+    // Reload paper grades if a background hourly sweep completed since last poll
+    if (
+      st.last_run_at &&
+      prevLastRun &&
+      st.last_run_at !== prevLastRun &&
+      st.last_run_summary?.evaluated_count > 0 &&
+      state.currentPaper &&
+      state.autosaveTimers.size === 0
+    ) {
+      await loadPaper(state.currentPaper.id);
+    }
+  } catch {
+    pill.textContent = "Hourly Accuracy: offline";
+  }
+}
+
+async function initApp() {
+  configureEditorCallbacks({
+    onReloadPaper: async (paperId) => loadPaper(paperId),
+    onReloadPaperList: async (selectFirst = false) => refreshPaperSelect(selectFirst),
+    onOpenLibraryForScope: (scope, filterPartId) => openLibraryDrawer(scope, filterPartId),
+    onOpenSettings: () => openSettingsModal(),
+  });
+
+  configureLibraryCallbacks({
+    onPaperReadingsChanged: async () => {
+      if (state.currentPaper) {
+        await loadPaper(state.currentPaper.id);
+      }
+    },
+    onOpenSettings: () => openSettingsModal(),
+  });
+
+  configureModalCallbacks({
+    onPaperCreated: async (paperId) => {
+      await refreshPaperSelect(false);
+      await loadPaper(paperId);
+    },
+    onSettingsUpdated: async () => {
+      state.settings = await api.getSettings();
+      await pollSchedulerStatus();
+      if (state.libraryDrawerOpen) {
+        await renderLibraryDrawer();
+      }
+    },
+  });
+
+  attachEditorEvents();
+  attachLibraryEvents();
+  attachModalEvents();
+
+  // Topbar bindings
+  document.getElementById("toggle-nav-btn")?.addEventListener("click", () => {
+    document.getElementById("navigator-rail")?.classList.toggle("collapsed");
+  });
+
+  document.getElementById("paper-select")?.addEventListener("change", async (ev) => {
+    const pid = Number(ev.target.value);
+    if (pid) await loadPaper(pid);
+  });
+
+  document.getElementById("new-paper-btn")?.addEventListener("click", () => openNewPaperModal());
+  document
+    .getElementById("import-outline-btn")
+    ?.addEventListener("click", () => openImportOutlineModal());
+
+  document.getElementById("load-sample-btn")?.addEventListener("click", async () => {
+    try {
+      const created = await api.createSamplePaper();
+      await refreshPaperSelect(false);
+      await loadPaper(created.id);
+      showToast("Loaded sample philosophy outline.", "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.querySelectorAll("[data-view-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => setViewMode(btn.dataset.viewMode));
+  });
+
+  document.getElementById("include-placeholders-toggle")?.addEventListener("change", (ev) => {
+    state.includePlaceholders = ev.target.checked;
+    renderManuscriptPreview();
+  });
+
+  document
+    .getElementById("export-md-btn")
+    ?.addEventListener("click", () => triggerDownloadExport("markdown"));
+  document
+    .getElementById("ms-export-md-btn")
+    ?.addEventListener("click", () => triggerDownloadExport("markdown"));
+  document
+    .getElementById("export-tex-btn")
+    ?.addEventListener("click", () => triggerDownloadExport("latex"));
+  document
+    .getElementById("ms-export-tex-btn")
+    ?.addEventListener("click", () => triggerDownloadExport("latex"));
+  document
+    .getElementById("export-json-btn")
+    ?.addEventListener("click", () => triggerDownloadExport("json"));
+
+  document.getElementById("toggle-library-btn")?.addEventListener("click", () => {
+    if (state.libraryDrawerOpen) closeLibraryDrawer();
+    else openLibraryDrawer();
+  });
+
+  document.getElementById("open-settings-btn")?.addEventListener("click", () => {
+    openSettingsModal();
+  });
+
+  document.getElementById("run-sweep-btn")?.addEventListener("click", async (ev) => {
+    if (!state.currentPaper) return;
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    const orig = btn.textContent;
+    btn.textContent = "Grading…";
+    try {
+      const res = await api.sweepPaperAccuracy(state.currentPaper.id, false);
+      await loadPaper(state.currentPaper.id);
+      showToast(
+        `Sweep complete: ${res.evaluated_count} graded, ${res.skipped_unchanged_count} unchanged skipped.`,
+        "success"
+      );
+    } catch (err) {
+      if (err.code === "missing_api_key") {
+        showToast("Configure a Frontier Accuracy API key in Settings first.", "error");
+        openSettingsModal();
+      } else {
+        showToast(err.message, "error");
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
+
+  // Initial data load
+  try {
+    state.settings = await api.getSettings();
+    await refreshPaperSelect(false);
+    if (state.papers.length > 0) {
+      await loadPaper(state.papers[0].id);
+    } else {
+      renderOutlineEditor();
+    }
+    await pollSchedulerStatus();
+    window.setInterval(pollSchedulerStatus, 15000);
+  } catch (err) {
+    showToast(`Failed to initialize Gloss: ${err.message}`, "error");
+  }
+}
+
+window.addEventListener("DOMContentLoaded", initApp);
