@@ -682,6 +682,34 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             self._send_json(201, part)
             return
 
+        m = re.fullmatch(r"/api/paragraphs/(\d+)/rollup", path)
+        if m:
+            paragraph_id = int(m.group(1))
+            if method == "GET":
+                self._send_json(200, app.coach.get_paragraph_rollup_status(paragraph_id))
+                return
+            if method == "POST":
+                body = self._read_json_body(allow_empty=True)
+                raw_use_ai = body.get("use_ai")
+                if raw_use_ai is not None and not isinstance(raw_use_ai, bool):
+                    raise ValidationError("'use_ai' must be a boolean.")
+                raw_force = body.get("force", False)
+                if not isinstance(raw_force, bool):
+                    raise ValidationError("'force' must be a boolean.")
+                mode = _opt_str(body, "mode")
+                slot_name = _opt_str(body, "slot")
+                res = app.coach.evaluate_paragraph_rollup(
+                    paragraph_id,
+                    use_ai=raw_use_ai,
+                    mode=mode,
+                    force=raw_force,
+                    slot_name=slot_name,
+                )
+                self._send_json(200, res)
+                return
+            self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+            return
+
         # Parts & Part AI actions
         m = re.fullmatch(r"/api/parts/(\d+)", path)
         if m:
@@ -795,6 +823,8 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             if draft_text is not None and not isinstance(draft_text, str):
                 raise ValidationError("'draft_text' must be a string or null.")
             raw_seq = body.get("seq")
+            if isinstance(raw_seq, bool):
+                raise ValidationError("'seq' must be an integer.")
             seq = int(raw_seq) if raw_seq is not None else None
             res = app.coach.coach_part(part_id, draft_text=draft_text, seq=seq)
             self._send_json(200, res)
@@ -811,6 +841,8 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             if draft_text is not None and not isinstance(draft_text, str):
                 raise ValidationError("'draft_text' must be a string or null.")
             raw_seq = body.get("seq")
+            if isinstance(raw_seq, bool):
+                raise ValidationError("'seq' must be an integer.")
             seq = int(raw_seq) if raw_seq is not None else None
             # Validates part existence (404) & fast slot config (400) before sending SSE headers.
             stream = app.coach.stream_coach_part(part_id, draft_text=draft_text, seq=seq)

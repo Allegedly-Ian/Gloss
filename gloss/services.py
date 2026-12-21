@@ -19,11 +19,13 @@ from .llm import (
     LLMConfigError,
     LLMError,
     LLMSchemaError,
+    LLMStreamCancelled,
     extract_json_object,
     extract_partial_coach_fields,
     validate_accuracy_payload,
     validate_coach_payload,
     validate_example_payload,
+    validate_paragraph_rollup_payload,
 )
 from .outline_io import (
     parse_raw_outline_deterministic,
@@ -48,6 +50,19 @@ CRITICAL SCOPE RULES:
    - "what_else_to_write": array of 1 to 3 crisp, concrete bullets stating what else needs to be written in the remaining sentence(s) for THIS Part to accomplish its job (empty array [] if "job_state" is "satisfied")
    - "sentence_note": concise guidance on the 1-3 sentence budget and sibling-part scope boundary
 """
+
+PARAGRAPH_ROLLUP_SYSTEM_PROMPT = """You are a rigorous academic philosophy structural coach inside Gloss evaluating whether an entire Paragraph—composed of ordered 1-to-3 sentence atomic Parts—collectively fulfills its stated Paragraph Job.
+
+Review the Section context, the Paragraph's explicit JOB, and every constituent Part (its Part Job, current draft prose, sentence count against the 1-3 sentence budget, and Part-level coaching state).
+
+Return ONLY a JSON object with these fields:
+{
+  "rollup_state": "not_started" | "partial" | "satisfied",
+  "summary": "Crisp 1-2 sentence synthesis of how completely the paragraph fulfills its Paragraph Job",
+  "fulfilled_aspects": ["Aspect of the Paragraph Job already accomplished across the Parts"],
+  "remaining_gaps": ["Concrete inferential step, missing Part coverage, or budget/scope fix still needed (empty array [] if satisfied)"],
+  "coherence_note": "Concise note on cross-Part transitions, redundancy, or scope drift"
+}"""
 
 EXAMPLE_SYSTEM_PROMPT = """You are an expert academic philosopher drafting an illustrative 1-to-3 sentence example ('what this Part might sound like') for a structured paper outline in Gloss.
 Stay strictly within THIS Part's assigned job—do not pre-empt later sibling Parts in the same paragraph.
@@ -248,6 +263,19 @@ class CoachService:
                     "model": slot["model"],
                     "paragraph_id": part["paragraph_id"],
                     "mode": "stale",
+                    "phase": "start",
+                },
+            )
+            yield (
+                "stale",
+                {
+                    "part_id": part_id,
+                    "seq": effective_seq,
+                    "current_seq": part.get("coach_seq"),
+                    "stale": True,
+                    "reason": "superseded_before_stream",
+                    "part": part,
+                    "paragraph_rollup": paragraph_rollup,
                 },
             )
             yield (
@@ -278,6 +306,7 @@ class CoachService:
                 "model": slot["model"],
                 "paragraph_id": paragraph["id"],
                 "mode": "stream",
+                "phase": "start",
             },
         )
 
@@ -287,12 +316,19 @@ class CoachService:
             nonlocal fallback_reason
             fallback_reason = reason
 
+        def _is_superseded() -> bool:
+            return self._db.is_coach_seq_stale(
+                part_id,
+                effective_seq,
+                had_nonempty_draft=had_nonempty_draft,
+            )
+
         chunks: list[str] = []
         total_chars = 0
         raw_stream: Iterator[str] | None = None
 
         try:
-            raw_stream = self._llm.iter_stream_text(
+            raw_stream = self._llm.stream_text(
                 provider=slot["provider"],
                 model=slot["model"],
                 api_key=slot["api_key"],
@@ -300,28 +336,11 @@ class CoachService:
                 system_prompt=COACH_SYSTEM_PROMPT,
                 user_prompt=user_prompt,
                 on_fallback=_on_fallback,
+                should_cancel=_is_superseded,
             )
             for chunk in raw_stream:
-                if self._db.is_coach_seq_stale(
-                    part_id,
-                    effective_seq,
-                    had_nonempty_draft=had_nonempty_draft,
-                ):
-                    latest_part = self._db.get_part(part_id)
-                    paragraph_rollup = self._db.get_paragraph_rollup(latest_part["paragraph_id"])
-                    yield (
-                        "done",
-                        {
-                            "part_id": part_id,
-                            "seq": effective_seq,
-                            "stale": True,
-                            "coach_feedback": latest_part.get("coach_feedback"),
-                            "part": latest_part,
-                            "paragraph_rollup": paragraph_rollup,
-                            "fallback": fallback_reason,
-                        },
-                    )
-                    return
+                if _is_superseded():
+                    raise LLMStreamCancelled("Superseded mid-stream by a newer coach request.")
 
                 if not chunk:
                     continue
@@ -354,6 +373,20 @@ class CoachService:
                 had_nonempty_draft=had_nonempty_draft,
             )
             paragraph_rollup = self._db.get_paragraph_rollup(updated_part["paragraph_id"])
+            if became_stale:
+                yield (
+                    "stale",
+                    {
+                        "part_id": part_id,
+                        "seq": effective_seq,
+                        "current_seq": updated_part.get("coach_seq"),
+                        "stale": True,
+                        "reason": "superseded_before_save",
+                        "part": updated_part,
+                        "paragraph_rollup": paragraph_rollup,
+                        "fallback": fallback_reason,
+                    },
+                )
             yield (
                 "done",
                 {
@@ -362,6 +395,34 @@ class CoachService:
                     "stale": became_stale,
                     "coach_feedback": updated_part.get("coach_feedback") if became_stale else feedback,
                     "part": updated_part,
+                    "paragraph_rollup": paragraph_rollup,
+                    "fallback": fallback_reason,
+                },
+            )
+        except LLMStreamCancelled:
+            latest_part = self._db.get_part(part_id)
+            paragraph_rollup = self._db.get_paragraph_rollup(latest_part["paragraph_id"])
+            yield (
+                "stale",
+                {
+                    "part_id": part_id,
+                    "seq": effective_seq,
+                    "current_seq": latest_part.get("coach_seq"),
+                    "stale": True,
+                    "reason": "superseded_mid_stream",
+                    "part": latest_part,
+                    "paragraph_rollup": paragraph_rollup,
+                    "fallback": fallback_reason,
+                },
+            )
+            yield (
+                "done",
+                {
+                    "part_id": part_id,
+                    "seq": effective_seq,
+                    "stale": True,
+                    "coach_feedback": latest_part.get("coach_feedback"),
+                    "part": latest_part,
                     "paragraph_rollup": paragraph_rollup,
                     "fallback": fallback_reason,
                 },
@@ -405,6 +466,191 @@ class CoachService:
                     raw_stream.close()
                 except Exception:
                     pass
+
+    @staticmethod
+    def _build_paragraph_rollup_prompt(ctx: dict[str, Any]) -> str:
+        paper = ctx["paper"]
+        section = ctx["section"]
+        paragraph = ctx["paragraph"]
+        parts = ctx["parts"]
+        rollup = ctx["rollup"]
+
+        part_lines: list[str] = []
+        for idx, pt in enumerate(parts, start=1):
+            fb = pt.get("coach_feedback")
+            fb_state = "uncoached"
+            if isinstance(fb, dict):
+                fb_state = str(fb.get("job_state") or ("satisfied" if fb.get("complete_for_job") else "partial"))
+            draft = (pt.get("draft_text") or "").strip() or "(empty)"
+            part_lines.append(
+                f"  Part {idx} [sentences={pt['sentence_count']}/3, coach_state={fb_state}]:\n"
+                f"    Job: {pt.get('job') or '(no job stated)'}\n"
+                f"    Draft: {draft}"
+            )
+        parts_block = "\n".join(part_lines) if part_lines else "  (No parts in this paragraph yet.)"
+
+        return (
+            f"PAPER TITLE: {paper['title']}\n"
+            f"PAPER THESIS: {paper['thesis'] or '(not stated)'}\n\n"
+            f"SECTION: {section['title']}\n"
+            f"SECTION JOB: {section['job'] or '(not stated)'}\n\n"
+            f"TARGET PARAGRAPH JOB: {paragraph['job'] or '(not stated)'}\n"
+            f"DETERMINISTIC ROLLUP METRICS: state={rollup['rollup_state']}, "
+            f"satisfied={rollup['satisfied_parts']}/{rollup['total_parts']}, "
+            f"drafted={rollup['drafted_parts']}/{rollup['total_parts']}, "
+            f"over_budget={rollup['over_budget_parts']}, "
+            f"coverage_ratio={rollup['coverage_ratio']}\n\n"
+            f"PARTS IN THIS PARAGRAPH:\n{parts_block}\n"
+        )
+
+    def get_paragraph_rollup_status(self, paragraph_id: int) -> dict[str, Any]:
+        """Return deterministic Paragraph rollup and any persisted AI rollup synthesis (zero LLM calls)."""
+        ctx = self._db.get_paragraph_context(paragraph_id)
+        para = ctx["paragraph"]
+        return {
+            "paragraph_id": paragraph_id,
+            "paragraph_job": para["job"],
+            "rollup": para["job_rollup"],
+            "job_rollup": para["job_rollup"],
+            "rollup_feedback": para["rollup_feedback"],
+            "rollup_hash": para["rollup_hash"],
+            "current_rollup_hash": para["current_rollup_hash"],
+            "rollup_stale": para["rollup_stale"],
+            "rollup_checked_at": para["rollup_checked_at"],
+            "paragraph": para,
+        }
+
+    def evaluate_paragraph_rollup(
+        self,
+        paragraph_id: int,
+        *,
+        use_ai: bool | None = None,
+        mode: str | None = None,
+        force: bool = False,
+        slot_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate Paragraph-level job fulfillment (deterministic + optional hash-deduped AI rollup).
+
+        Never holds SQLite locks during upstream LLM calls, and persists the pre-call
+        `current_rollup_hash` so mid-flight edits keep `rollup_stale=True`.
+        """
+        norm_mode = (mode or "").strip().lower()
+        if norm_mode and norm_mode not in ("auto", "ai", "deterministic"):
+            raise ValidationError(
+                f"Invalid rollup mode '{mode}'. Expected 'auto', 'ai', or 'deterministic'."
+            )
+        if slot_name is not None and slot_name not in ("fast", "frontier"):
+            raise ValidationError("slot must be 'fast' or 'frontier'.")
+
+        ctx = self._db.get_paragraph_context(paragraph_id)
+        para = ctx["paragraph"]
+        pre_call_hash = ctx["current_rollup_hash"]
+
+        if use_ai is False or norm_mode == "deterministic":
+            return {
+                "paragraph_id": paragraph_id,
+                "paragraph_job": para["job"],
+                "source": "deterministic",
+                "evaluated": False,
+                "cached": False,
+                "warning": None,
+                "rollup": para["job_rollup"],
+                "job_rollup": para["job_rollup"],
+                "rollup_feedback": para["rollup_feedback"],
+                "rollup_hash": para["rollup_hash"],
+                "current_rollup_hash": para["current_rollup_hash"],
+                "rollup_stale": para["rollup_stale"],
+                "rollup_checked_at": para["rollup_checked_at"],
+                "paragraph": para,
+            }
+
+        if (
+            not force
+            and para["rollup_feedback"] is not None
+            and para["rollup_hash"] == pre_call_hash
+        ):
+            return {
+                "paragraph_id": paragraph_id,
+                "paragraph_job": para["job"],
+                "source": "cache",
+                "evaluated": False,
+                "cached": True,
+                "warning": None,
+                "rollup": para["job_rollup"],
+                "job_rollup": para["job_rollup"],
+                "rollup_feedback": para["rollup_feedback"],
+                "rollup_hash": para["rollup_hash"],
+                "current_rollup_hash": para["current_rollup_hash"],
+                "rollup_stale": para["rollup_stale"],
+                "rollup_checked_at": para["rollup_checked_at"],
+                "paragraph": para,
+            }
+
+        effective_slot_name = slot_name or "fast"
+        slot = self._config.get_slot_config(effective_slot_name)
+        require_ai = (use_ai is True) or (norm_mode == "ai")
+
+        if not (slot.get("api_key") or "").strip():
+            if require_ai:
+                self._llm.validate_config(
+                    provider=slot["provider"],
+                    model=slot["model"],
+                    api_key=slot["api_key"],
+                    base_url=slot["base_url"],
+                )
+            return {
+                "paragraph_id": paragraph_id,
+                "paragraph_job": para["job"],
+                "source": "deterministic",
+                "evaluated": False,
+                "cached": False,
+                "warning": (
+                    f"No API key configured for '{effective_slot_name}' slot; "
+                    "returned deterministic paragraph rollup."
+                ),
+                "rollup": para["job_rollup"],
+                "job_rollup": para["job_rollup"],
+                "rollup_feedback": para["rollup_feedback"],
+                "rollup_hash": para["rollup_hash"],
+                "current_rollup_hash": para["current_rollup_hash"],
+                "rollup_stale": para["rollup_stale"],
+                "rollup_checked_at": para["rollup_checked_at"],
+                "paragraph": para,
+            }
+
+        user_prompt = self._build_paragraph_rollup_prompt(ctx)
+        raw_json = self._llm.generate_json(
+            provider=slot["provider"],
+            model=slot["model"],
+            api_key=slot["api_key"],
+            base_url=slot["base_url"],
+            system_prompt=PARAGRAPH_ROLLUP_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+        )
+        feedback = validate_paragraph_rollup_payload(raw_json)
+        updated_para = self._db.save_paragraph_rollup(
+            paragraph_id,
+            feedback,
+            pre_call_hash,
+        )
+        return {
+            "paragraph_id": paragraph_id,
+            "paragraph_job": updated_para["job"],
+            "source": "ai",
+            "evaluated": True,
+            "cached": False,
+            "warning": None,
+            "provider": slot["provider"],
+            "model": slot["model"],
+            "rollup": updated_para["job_rollup"],
+            "job_rollup": updated_para["job_rollup"],
+            "rollup_feedback": updated_para["rollup_feedback"],
+            "rollup_hash": updated_para["rollup_hash"],
+            "current_rollup_hash": updated_para["current_rollup_hash"],
+            "rollup_stale": updated_para["rollup_stale"],
+            "rollup_checked_at": updated_para["rollup_checked_at"],
+            "paragraph": updated_para,
+        }
 
 
 class ExampleGeneratorService:
@@ -1856,6 +2102,7 @@ class AccuracyService:
             "checked_doc_ids": list(seen_docs.keys()),
             "quote_verifications": effective_verifications,
             "quote_verified_at": updated_part.get("quote_verified_at"),
+            "quote_checked_at": updated_part.get("quote_checked_at"),
             "stale": stale,
             "persisted": not stale,
             "status_counts": status_counts,

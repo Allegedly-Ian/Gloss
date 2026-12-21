@@ -98,6 +98,10 @@ export const api = {
     requestJson("PATCH", `/api/paragraphs/${paragraphId}`, { body: patch }),
   moveParagraph: (paragraphId, direction) =>
     requestJson("POST", `/api/paragraphs/${paragraphId}/move`, { body: { direction } }),
+  getParagraphRollup: (paragraphId) =>
+    requestJson("GET", `/api/paragraphs/${paragraphId}/rollup`),
+  evaluateParagraphRollup: (paragraphId, payload = {}) =>
+    requestJson("POST", `/api/paragraphs/${paragraphId}/rollup`, { body: payload }),
   deleteParagraph: (paragraphId) => requestJson("DELETE", `/api/paragraphs/${paragraphId}`),
 
   createPart: (paragraphId, payload = {}) =>
@@ -192,10 +196,12 @@ export const api = {
       } catch {
         return;
       }
-      if (parsedFrame.event === "meta") {
+      if (parsedFrame.event === "meta" || parsedFrame.event === "start") {
         if (onMeta) onMeta(payload);
       } else if (parsedFrame.event === "delta") {
         if (onDelta) onDelta(payload);
+      } else if (parsedFrame.event === "stale") {
+        donePayload = { stale: true, ...payload };
       } else if (parsedFrame.event === "done") {
         donePayload = payload;
       } else if (parsedFrame.event === "error") {

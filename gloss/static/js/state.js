@@ -268,9 +268,11 @@ export function computeParagraphJobRollup(parts) {
   let status = "not_started";
   let completion_pct = 0;
   let drafted_pct = 0;
+  let coverage_ratio = 0;
   let summary = "No parts yet.";
 
   if (total_parts > 0) {
+    coverage_ratio = Number((satisfied_parts / total_parts).toFixed(4));
     completion_pct = Math.round((satisfied_parts / total_parts) * 100);
     drafted_pct = Math.round((drafted_parts / total_parts) * 100);
     if (satisfied_parts === total_parts) {
@@ -290,6 +292,7 @@ export function computeParagraphJobRollup(parts) {
 
   return {
     status,
+    rollup_state: status,
     total_parts,
     drafted_parts,
     coached_parts,
@@ -301,8 +304,10 @@ export function computeParagraphJobRollup(parts) {
     total_sentences,
     completion_pct,
     drafted_pct,
+    coverage_ratio,
     accuracy_counts,
     remaining_items,
+    remaining_gaps: [...remaining_items],
     next_part_id,
     summary,
   };

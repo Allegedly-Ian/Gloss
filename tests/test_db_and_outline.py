@@ -588,6 +588,7 @@ Job: Establish frame-relative simultaneity in Minkowski spacetime.
 
             with migrated_db.read_conn() as rconn:
                 paper_cols = {r["name"] for r in rconn.execute("PRAGMA table_info(papers);").fetchall()}
+                para_cols = {r["name"] for r in rconn.execute("PRAGMA table_info(paragraphs);").fetchall()}
                 part_cols = {r["name"] for r in rconn.execute("PRAGMA table_info(parts);").fetchall()}
                 idx_names = {
                     r["name"]
@@ -596,7 +597,11 @@ Job: Establish frame-relative simultaneity in Minkowski spacetime.
                     ).fetchall()
                 }
             self.assertIn("template_id", paper_cols)
+            self.assertIn("rollup_feedback", para_cols)
+            self.assertIn("rollup_hash", para_cols)
+            self.assertIn("rollup_checked_at", para_cols)
             self.assertIn("quote_verified_at", part_cols)
+            self.assertIn("quote_checked_at", part_cols)
             self.assertIn("idx_eval_runs_paper_part", idx_names)
             self.assertIn("idx_parts_accuracy_status", idx_names)
             self.assertIn("idx_papers_template_id", idx_names)
@@ -606,16 +611,24 @@ Job: Establish frame-relative simultaneity in Minkowski spacetime.
             tree = migrated_db.get_paper_tree(1)
             self.assertEqual(tree["title"], "Wave 1 Paper")
             self.assertEqual(tree["template_id"], "")
+            self.assertEqual(tree["over_budget_part_count"], 0)
             self.assertEqual(len(tree["readings"]), 1)
             self.assertEqual(tree["readings"][0]["content_text"], "Legacy extract")
             para = tree["sections"][0]["paragraphs"][0]
             self.assertEqual(para["job_rollup"]["status"], "satisfied")
+            self.assertEqual(para["job_rollup"]["rollup_state"], "satisfied")
+            self.assertEqual(para["job_rollup"]["coverage_ratio"], 1.0)
+            self.assertEqual(para["job_rollup"]["remaining_gaps"], [])
             self.assertEqual(para["job_rollup"]["satisfied_parts"], 1)
+            self.assertIsNone(para["rollup_feedback"])
+            self.assertEqual(para["rollup_hash"], "")
+            self.assertIsNone(para["rollup_checked_at"])
             pt = para["parts"][0]
             self.assertEqual(pt["draft_text"], "Legacy sentence.")
             self.assertEqual(pt["coach_seq"], 3)
             self.assertEqual(pt["evaluation_count"], 1)
             self.assertIsNone(pt["quote_verified_at"])
+            self.assertIsNone(pt["quote_checked_at"])
 
             # Verify PRAGMA table_info idempotency even if user_version is reset to 0 while columns exist
             with migrated_db.write_tx() as wconn:
@@ -1216,6 +1229,161 @@ Putnam (1967, p. 242) leverages tilted hyperplanes to deduce eternalism. Stein (
             render_paper_markdown(tree, mode="invalid_mode")
         with self.assertRaises(ValidationError):
             render_paper_latex(tree, mode="invalid_mode")
+
+    def test_v2_to_v3_migration_and_coach_seq_paragraph_context_save_rollup(self) -> None:
+        """Upgrade a user_version=2 DB cleanly to SCHEMA_VERSION=3 and verify new DB helpers."""
+        v2_sql = """
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE papers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL, thesis TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '',
+            template_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE sections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            title TEXT NOT NULL, job TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE paragraphs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            section_id INTEGER NOT NULL REFERENCES sections(id) ON DELETE CASCADE,
+            job TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE parts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paragraph_id INTEGER NOT NULL REFERENCES paragraphs(id) ON DELETE CASCADE,
+            job TEXT NOT NULL DEFAULT '', example_text TEXT NOT NULL DEFAULT '',
+            draft_text TEXT NOT NULL DEFAULT '', sentence_count INTEGER NOT NULL DEFAULT 0,
+            position INTEGER NOT NULL,
+            accuracy_status TEXT NOT NULL DEFAULT 'ungraded',
+            accuracy_summary TEXT NOT NULL DEFAULT '', accuracy_rationale TEXT NOT NULL DEFAULT '',
+            accuracy_citations TEXT NOT NULL DEFAULT '[]', quote_verifications TEXT NOT NULL DEFAULT '[]',
+            quote_verified_at TEXT, accuracy_checked_at TEXT, last_graded_hash TEXT NOT NULL DEFAULT '',
+            coach_feedback TEXT, coach_seq INTEGER NOT NULL DEFAULT 0, coach_checked_at TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE readings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            scope_type TEXT NOT NULL, scope_id INTEGER NOT NULL, doc_id TEXT NOT NULL,
+            doc_title TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, locator TEXT NOT NULL DEFAULT '',
+            query_params TEXT NOT NULL DEFAULT '{}', content_text TEXT NOT NULL DEFAULT '',
+            fetched_at TEXT NOT NULL
+        );
+        CREATE TABLE evaluation_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            part_id INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE,
+            graded_hash TEXT NOT NULL, draft_snapshot TEXT NOT NULL, job_snapshot TEXT NOT NULL,
+            provider TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL,
+            summary TEXT NOT NULL, rationale TEXT NOT NULL,
+            citations_json TEXT NOT NULL DEFAULT '[]', quote_verifications_json TEXT NOT NULL DEFAULT '[]',
+            trigger_source TEXT NOT NULL DEFAULT 'manual', created_at TEXT NOT NULL
+        );
+        PRAGMA user_version = 2;
+        """
+        with tempfile.TemporaryDirectory(prefix="gloss-v2-mig-") as tmpdir:
+            v2_path = Path(tmpdir) / "v2.db"
+            now = "2026-02-01T12:00:00.000+00:00"
+            conn = sqlite3.connect(str(v2_path))
+            try:
+                conn.executescript(v2_sql)
+                conn.execute(
+                    "INSERT INTO papers (id, title, thesis, author, template_id, created_at, updated_at) VALUES (1, 'V2 Paper', 'T', 'A', 'hole_argument', ?, ?)",
+                    (now, now),
+                )
+                conn.execute(
+                    "INSERT INTO sections (id, paper_id, title, job, position, created_at, updated_at) VALUES (10, 1, '1. Sec', 'Sec job', 0, ?, ?)",
+                    (now, now),
+                )
+                conn.execute(
+                    "INSERT INTO paragraphs (id, section_id, job, position, created_at, updated_at) VALUES (20, 10, 'Para job', 0, ?, ?)",
+                    (now, now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO parts (
+                        id, paragraph_id, job, draft_text, sentence_count, position,
+                        quote_verified_at, coach_seq, created_at, updated_at
+                    ) VALUES (30, 20, 'Part 1 job', 'S1. S2. S3. S4.', 4, 0, ?, 5, ?, ?)
+                    """,
+                    (now, now, now),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            os.chmod(v2_path, 0o600)
+
+            upgraded = Database(v2_path)
+            self.assertEqual(upgraded.get_schema_version(), SCHEMA_VERSION)
+            self.assertEqual(SCHEMA_VERSION, 3)
+            self.assertEqual(stat.S_IMODE(v2_path.stat().st_mode), 0o600)
+
+            # Backfilled quote_checked_at from quote_verified_at, preserved coach_seq & over_budget_part_count
+            self.assertEqual(upgraded.get_part_coach_seq(30), 5)
+            with self.assertRaises(NotFoundError):
+                upgraded.get_part_coach_seq(999999)
+
+            tree = upgraded.get_paper_tree(1)
+            self.assertEqual(tree["over_budget_part_count"], 1)
+            pt = tree["sections"][0]["paragraphs"][0]["parts"][0]
+            self.assertEqual(pt["quote_verified_at"], now)
+            self.assertEqual(pt["quote_checked_at"], now)
+
+            # get_paragraph_context & save_paragraph_rollup lifecycle
+            p2 = upgraded.create_part(20, job="Part 2 job", draft_text="Concise second sentence.")
+            upgraded.save_coach_result(
+                p2["id"],
+                0,
+                {
+                    "job_state": "satisfied",
+                    "complete_for_job": True,
+                    "fulfilled": ["Part 2 complete."],
+                    "what_else_to_write": [],
+                    "sentence_note": "1 of 3 sentences.",
+                },
+            )
+            pctx = upgraded.get_paragraph_context(20)
+            self.assertEqual(pctx["paper"]["id"], 1)
+            self.assertEqual(pctx["section"]["id"], 10)
+            self.assertEqual(len(pctx["parts"]), 2)
+            rollup = pctx["rollup"]
+            self.assertEqual(rollup["rollup_state"], "partial")
+            self.assertEqual(rollup["total_parts"], 2)
+            self.assertEqual(rollup["drafted_parts"], 2)
+            self.assertEqual(rollup["satisfied_parts"], 1)
+            self.assertEqual(rollup["over_budget_parts"], 1)
+            self.assertEqual(rollup["coverage_ratio"], 0.5)
+            self.assertEqual(rollup["remaining_gaps"], ["Part 1 job"])
+            self.assertTrue(pctx["paragraph"]["rollup_stale"])
+
+            # Persist AI rollup feedback with current_rollup_hash -> clears rollup_stale
+            ai_fb = {
+                "rollup_state": "partial",
+                "status": "partial",
+                "summary": "Part 2 is complete; Part 1 exceeds the 3-sentence budget.",
+                "fulfilled_aspects": ["Part 2 complete."],
+                "remaining_gaps": ["Trim Part 1 to 3 sentences."],
+                "coherence_note": "Good link to Part 2.",
+            }
+            saved_para = upgraded.save_paragraph_rollup(20, ai_fb, pctx["current_rollup_hash"])
+            self.assertEqual(saved_para["rollup_feedback"], ai_fb)
+            self.assertEqual(saved_para["rollup_hash"], pctx["current_rollup_hash"])
+            self.assertIsNotNone(saved_para["rollup_checked_at"])
+            self.assertFalse(saved_para["rollup_stale"])
+
+            # Editing Part 1 draft flips rollup_stale back to True automatically
+            upgraded.update_part(30, draft_text="Trimmed to one clean sentence.")
+            refreshed_ctx = upgraded.get_paragraph_context(20)
+            self.assertTrue(refreshed_ctx["paragraph"]["rollup_stale"])
+            self.assertNotEqual(refreshed_ctx["current_rollup_hash"], saved_para["rollup_hash"])
+
+            with self.assertRaises(NotFoundError):
+                upgraded.get_paragraph_context(999999)
+            with self.assertRaises(NotFoundError):
+                upgraded.save_paragraph_rollup(999999, ai_fb, "h")
 
 
 if __name__ == "__main__":

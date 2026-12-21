@@ -291,6 +291,93 @@ def validate_example_payload(payload: dict[str, Any]) -> str:
     return " ".join(example.split()).strip()
 
 
+def validate_paragraph_rollup_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize Paragraph-level job-fulfillment rollup LLM JSON output."""
+    if not isinstance(payload, dict):
+        raise LLMSchemaError("Paragraph rollup payload must be a JSON object.")
+
+    raw_state = (
+        payload.get("rollup_state")
+        if "rollup_state" in payload
+        else (
+            payload.get("status")
+            if "status" in payload
+            else payload.get("job_state")
+        )
+    )
+    if raw_state is not None:
+        if not isinstance(raw_state, str):
+            raise LLMSchemaError("Paragraph rollup field 'rollup_state' must be a string.")
+        norm_state = raw_state.strip().lower().replace(" ", "_").replace("-", "_")
+        aliases = {
+            "not_started": "not_started",
+            "unstarted": "not_started",
+            "empty": "not_started",
+            "partial": "partial",
+            "partially_met": "partial",
+            "in_progress": "partial",
+            "incomplete": "partial",
+            "satisfied": "satisfied",
+            "complete": "satisfied",
+            "completed": "satisfied",
+            "met": "satisfied",
+        }
+        if norm_state not in aliases:
+            raise LLMSchemaError(
+                f"Invalid paragraph rollup_state '{raw_state}'. Expected not_started, partial, or satisfied."
+            )
+        rollup_state = aliases[norm_state]
+    elif isinstance(payload.get("complete_for_job"), bool):
+        rollup_state = "satisfied" if payload["complete_for_job"] else "partial"
+    else:
+        raise LLMSchemaError("Paragraph rollup response is missing 'rollup_state' (or 'status').")
+
+    summary = payload.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        raise LLMSchemaError("Paragraph rollup response is missing non-empty string field 'summary'.")
+
+    raw_fulfilled = (
+        payload["fulfilled_aspects"]
+        if "fulfilled_aspects" in payload
+        else payload.get("fulfilled", [])
+    )
+    fulfilled_aspects = _normalize_string_list(raw_fulfilled, "fulfilled_aspects")
+
+    raw_gaps = (
+        payload["remaining_gaps"]
+        if "remaining_gaps" in payload
+        else (
+            payload["remaining_items"]
+            if "remaining_items" in payload
+            else (
+                payload["what_else_to_write"]
+                if "what_else_to_write" in payload
+                else payload.get("missing_next", [])
+            )
+        )
+    )
+    remaining_gaps = _normalize_string_list(raw_gaps, "remaining_gaps")
+
+    raw_note = (
+        payload["coherence_note"]
+        if "coherence_note" in payload
+        else payload.get("scope_note", payload.get("note", ""))
+    )
+    if raw_note is None:
+        raw_note = ""
+    if not isinstance(raw_note, str):
+        raise LLMSchemaError("Paragraph rollup field 'coherence_note' must be a string.")
+
+    return {
+        "rollup_state": rollup_state,
+        "status": rollup_state,
+        "summary": summary.strip(),
+        "fulfilled_aspects": fulfilled_aspects,
+        "remaining_gaps": remaining_gaps,
+        "coherence_note": raw_note.strip(),
+    }
+
+
 def extract_partial_coach_fields(raw_buffer: str) -> dict[str, Any]:
     """Best-effort progressive extraction of completed top-level coach JSON fields while streaming."""
     if not isinstance(raw_buffer, str) or not raw_buffer.strip():
@@ -529,7 +616,7 @@ class LLMClient:
         )
         return extract_json_object(raw_text)
 
-    def iter_stream_text(
+    def stream_text(
         self,
         *,
         provider: str,
@@ -540,11 +627,14 @@ class LLMClient:
         base_url: str = "",
         timeout_seconds: float | None = None,
         on_fallback: Callable[[str], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> Iterator[str]:
         """Yield incremental text deltas via true line-by-line SSE across Gemini, Anthropic, and OpenAI.
 
-        Automatically falls back to non-streaming JSON when upstream responds with
-        `application/json` or rejects streaming with HTTP 400/404/405/501.
+        Reads upstream frames line-by-line via `resp.readline()`, parses multi-line SSE frames,
+        redacts secrets in all errors, honors `should_cancel` between frames, and automatically
+        falls back to non-streaming JSON when upstream responds with `application/json` or
+        rejects streaming with HTTP 400/404/405/501.
         """
         prov, clean_model, clean_key, effective_base = self.validate_config(
             provider=provider,
@@ -585,6 +675,8 @@ class LLMClient:
             if code in STREAM_FALLBACK_STATUSES:
                 if on_fallback is not None:
                     on_fallback(f"http_{code}")
+                if should_cancel is not None and should_cancel():
+                    raise LLMStreamCancelled("Streaming request cancelled.")
                 fallback_text = self._generate_raw_text(
                     provider=prov,
                     model=clean_model,
@@ -594,6 +686,8 @@ class LLMClient:
                     base_url=effective_base,
                     timeout_seconds=timeout,
                 )
+                if should_cancel is not None and should_cancel():
+                    raise LLMStreamCancelled("Streaming request cancelled.")
                 if fallback_text:
                     yield fallback_text
                 return
@@ -601,18 +695,18 @@ class LLMClient:
             msg = f"Upstream {prov} API returned HTTP {code}"
             if safe_detail:
                 msg = f"{msg}: {safe_detail}"
-            raise LLMUpstreamError(msg, upstream_status=code) from exc
+            raise LLMUpstreamError(redact_secret(msg, clean_key), upstream_status=code) from exc
         except urllib.error.URLError as exc:
             safe_reason = redact_secret(str(exc.reason), clean_key)
             raise LLMUpstreamError(
-                f"Could not reach {prov} API endpoint ({safe_reason})."
+                redact_secret(f"Could not reach {prov} API endpoint ({safe_reason}).", clean_key)
             ) from exc
         except TimeoutError as exc:
             raise LLMUpstreamError(f"Timed out waiting for {prov} API response.") from exc
         except (http.client.HTTPException, OSError) as exc:
             safe_err = redact_secret(str(exc), clean_key)
             raise LLMUpstreamError(
-                f"Connection error communicating with {prov} API ({safe_err})."
+                redact_secret(f"Connection error communicating with {prov} API ({safe_err}).", clean_key)
             ) from exc
 
         try:
@@ -621,6 +715,8 @@ class LLMClient:
                 if on_fallback is not None:
                     on_fallback("json_content_type")
                 raw_bytes = resp.read()
+                if should_cancel is not None and should_cancel():
+                    raise LLMStreamCancelled("Streaming request cancelled.")
                 try:
                     wire_json = json.loads(raw_bytes.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -661,6 +757,8 @@ class LLMClient:
                 raw_line = resp.readline()
                 if not raw_line:
                     delta, _ = dispatch_frame(event_name, data_lines)
+                    if should_cancel is not None and should_cancel():
+                        raise LLMStreamCancelled("Streaming request cancelled.")
                     if delta:
                         yield delta
                     break
@@ -670,6 +768,8 @@ class LLMClient:
                     delta, is_done = dispatch_frame(event_name, data_lines)
                     event_name = ""
                     data_lines = []
+                    if should_cancel is not None and should_cancel():
+                        raise LLMStreamCancelled("Streaming request cancelled.")
                     if delta:
                         yield delta
                     if is_done:
@@ -677,6 +777,8 @@ class LLMClient:
                     continue
 
                 if line.startswith(":"):
+                    if should_cancel is not None and should_cancel():
+                        raise LLMStreamCancelled("Streaming request cancelled.")
                     continue
 
                 field, sep, value = line.partition(":")
@@ -697,13 +799,39 @@ class LLMClient:
         except (http.client.HTTPException, OSError) as exc:
             safe_err = redact_secret(str(exc), clean_key)
             raise LLMUpstreamError(
-                f"Connection error streaming from {prov} API ({safe_err})."
+                redact_secret(f"Connection error streaming from {prov} API ({safe_err}).", clean_key)
             ) from exc
         finally:
             try:
                 resp.close()
             except Exception:
                 pass
+
+    def iter_stream_text(
+        self,
+        *,
+        provider: str,
+        model: str,
+        api_key: str,
+        system_prompt: str,
+        user_prompt: str,
+        base_url: str = "",
+        timeout_seconds: float | None = None,
+        on_fallback: Callable[[str], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> Iterator[str]:
+        """Backward-compatible alias for `stream_text()`."""
+        return self.stream_text(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            base_url=base_url,
+            timeout_seconds=timeout_seconds,
+            on_fallback=on_fallback,
+            should_cancel=should_cancel,
+        )
 
     def stream_generate_json(
         self,
@@ -721,7 +849,7 @@ class LLMClient:
     ) -> dict[str, Any]:
         """Stream JSON generation over SSE (with automatic JSON fallback) and parse the resulting JSON object."""
         chunks: list[str] = []
-        stream_iter = self.iter_stream_text(
+        stream_iter = self.stream_text(
             provider=provider,
             model=model,
             api_key=api_key,
@@ -730,6 +858,7 @@ class LLMClient:
             base_url=base_url,
             timeout_seconds=timeout_seconds,
             on_fallback=on_fallback,
+            should_cancel=should_cancel,
         )
         try:
             for chunk in stream_iter:

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .text_metrics import (
+    compute_paragraph_rollup_hash,
     compute_part_grade_hash,
     count_academic_sentences,
     split_academic_sentences,
@@ -29,7 +30,7 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS settings (
@@ -64,6 +65,9 @@ CREATE TABLE IF NOT EXISTS paragraphs (
     section_id INTEGER NOT NULL REFERENCES sections(id) ON DELETE CASCADE,
     job TEXT NOT NULL DEFAULT '',
     position INTEGER NOT NULL,
+    rollup_feedback TEXT,
+    rollup_hash TEXT NOT NULL DEFAULT '',
+    rollup_checked_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -84,6 +88,7 @@ CREATE TABLE IF NOT EXISTS parts (
     accuracy_citations TEXT NOT NULL DEFAULT '[]',
     quote_verifications TEXT NOT NULL DEFAULT '[]',
     quote_verified_at TEXT,
+    quote_checked_at TEXT,
     accuracy_checked_at TEXT,
     last_graded_hash TEXT NOT NULL DEFAULT '',
     coach_feedback TEXT,
@@ -218,8 +223,10 @@ def compute_paragraph_job_rollup(parts: list[dict[str, Any]]) -> dict[str, Any]:
         status = "not_started"
         completion_pct = 0
         drafted_pct = 0
+        coverage_ratio = 0.0
         summary = "No parts yet."
     else:
+        coverage_ratio = round(satisfied_parts / total_parts, 4)
         completion_pct = int(round((satisfied_parts / total_parts) * 100))
         drafted_pct = int(round((drafted_parts / total_parts) * 100))
         if satisfied_parts == total_parts:
@@ -236,6 +243,7 @@ def compute_paragraph_job_rollup(parts: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "status": status,
+        "rollup_state": status,
         "total_parts": total_parts,
         "drafted_parts": drafted_parts,
         "coached_parts": coached_parts,
@@ -247,8 +255,10 @@ def compute_paragraph_job_rollup(parts: list[dict[str, Any]]) -> dict[str, Any]:
         "total_sentences": total_sentences,
         "completion_pct": completion_pct,
         "drafted_pct": drafted_pct,
+        "coverage_ratio": coverage_ratio,
         "accuracy_counts": accuracy_counts,
         "remaining_items": remaining_items,
+        "remaining_gaps": list(remaining_items),
         "next_part_id": next_part_id,
         "summary": summary,
     }
@@ -413,7 +423,16 @@ class Database:
                     "CREATE INDEX IF NOT EXISTS idx_papers_template_id "
                     "ON papers(template_id);"
                 )
-                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+            if current_version < 3:
+                self._ensure_column_conn(conn, "paragraphs", "rollup_feedback", "TEXT")
+                self._ensure_column_conn(conn, "paragraphs", "rollup_hash", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column_conn(conn, "paragraphs", "rollup_checked_at", "TEXT")
+                self._ensure_column_conn(conn, "parts", "quote_checked_at", "TEXT")
+                conn.execute(
+                    "UPDATE parts SET quote_checked_at = quote_verified_at "
+                    "WHERE quote_checked_at IS NULL AND quote_verified_at IS NOT NULL;"
+                )
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
             conn.execute("COMMIT;")
         except BaseException:
             if conn.in_transaction:
@@ -525,6 +544,12 @@ class Database:
         is_nonempty = bool(draft_text.strip())
         accuracy_stale = is_nonempty and (current_hash != last_graded_hash)
         row_keys = row.keys()
+        quote_verified_at = row["quote_verified_at"] if "quote_verified_at" in row_keys else None
+        quote_checked_at = row["quote_checked_at"] if "quote_checked_at" in row_keys else quote_verified_at
+        if quote_checked_at is None and quote_verified_at is not None:
+            quote_checked_at = quote_verified_at
+        if quote_verified_at is None and quote_checked_at is not None:
+            quote_verified_at = quote_checked_at
         return {
             "id": row["id"],
             "paragraph_id": row["paragraph_id"],
@@ -538,7 +563,8 @@ class Database:
             "accuracy_rationale": row["accuracy_rationale"] or "",
             "accuracy_citations": _safe_json_loads(row["accuracy_citations"], []),
             "quote_verifications": _safe_json_loads(row["quote_verifications"], []),
-            "quote_verified_at": row["quote_verified_at"] if "quote_verified_at" in row_keys else None,
+            "quote_verified_at": quote_verified_at,
+            "quote_checked_at": quote_checked_at,
             "accuracy_checked_at": row["accuracy_checked_at"],
             "last_graded_hash": last_graded_hash,
             "current_grade_hash": current_hash,
@@ -551,6 +577,47 @@ class Database:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+
+    @staticmethod
+    def _hydrate_paragraph_row(
+        row: sqlite3.Row,
+        parts_out: list[dict[str, Any]],
+        *,
+        include_parts: bool = False,
+    ) -> dict[str, Any]:
+        row_keys = row.keys()
+        para_job = row["job"] or ""
+        rollup = compute_paragraph_job_rollup(parts_out)
+        rollup_feedback = (
+            _safe_json_loads(row["rollup_feedback"], None)
+            if "rollup_feedback" in row_keys
+            else None
+        )
+        stored_hash = (row["rollup_hash"] or "") if "rollup_hash" in row_keys else ""
+        checked_at = row["rollup_checked_at"] if "rollup_checked_at" in row_keys else None
+        current_hash = compute_paragraph_rollup_hash(para_job, parts_out)
+        has_drafts = any(bool((pt.get("draft_text") or "").strip()) for pt in parts_out)
+        rollup_stale = (has_drafts and current_hash != stored_hash) or (
+            rollup_feedback is not None and current_hash != stored_hash
+        )
+        result: dict[str, Any] = {
+            "id": row["id"],
+            "section_id": row["section_id"],
+            "job": para_job,
+            "position": row["position"],
+            "job_rollup": rollup,
+            "rollup": rollup,
+            "rollup_feedback": rollup_feedback,
+            "rollup_hash": stored_hash,
+            "current_rollup_hash": current_hash,
+            "rollup_stale": rollup_stale,
+            "rollup_checked_at": checked_at,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        if include_parts:
+            result["parts"] = parts_out
+        return result
 
     def _get_part_ancestry_conn(
         self,
@@ -622,18 +689,19 @@ class Database:
         eval_cnt = int(cnt_row["cnt"]) if cnt_row else 0
         return self._hydrate_part_row(part, readings, evaluation_count=eval_cnt)
 
-    def _get_paragraph_rollup_conn(
+    def _get_paragraph_parts_summary_conn(
         self,
         conn: sqlite3.Connection,
         paragraph_id: int,
-    ) -> dict[str, Any]:
+    ) -> list[dict[str, Any]]:
         part_rows = conn.execute(
             "SELECT * FROM parts WHERE paragraph_id = ? ORDER BY position ASC, id ASC",
             (paragraph_id,),
         ).fetchall()
-        parts_for_rollup = [
+        return [
             {
                 "id": pt["id"],
+                "position": pt["position"],
                 "job": pt["job"] or "",
                 "draft_text": pt["draft_text"] or "",
                 "sentence_count": pt["sentence_count"],
@@ -642,6 +710,13 @@ class Database:
             }
             for pt in part_rows
         ]
+
+    def _get_paragraph_rollup_conn(
+        self,
+        conn: sqlite3.Connection,
+        paragraph_id: int,
+    ) -> dict[str, Any]:
+        parts_for_rollup = self._get_paragraph_parts_summary_conn(conn, paragraph_id)
         return compute_paragraph_job_rollup(parts_for_rollup)
 
     def get_paragraph_rollup(self, paragraph_id: int) -> dict[str, Any]:
@@ -650,6 +725,127 @@ class Database:
             if row is None:
                 raise NotFoundError(f"Paragraph {paragraph_id} not found.")
             return self._get_paragraph_rollup_conn(conn, paragraph_id)
+
+    def get_paragraph_context(self, paragraph_id: int) -> dict[str, Any]:
+        """Return full hierarchical context, hydrated Parts, deterministic rollup, and rollup hash."""
+        with self.read_conn() as conn:
+            paragraph = conn.execute(
+                "SELECT * FROM paragraphs WHERE id = ?",
+                (paragraph_id,),
+            ).fetchone()
+            if paragraph is None:
+                raise NotFoundError(f"Paragraph {paragraph_id} not found.")
+            section = conn.execute(
+                "SELECT * FROM sections WHERE id = ?",
+                (paragraph["section_id"],),
+            ).fetchone()
+            if section is None:
+                raise NotFoundError(f"Section {paragraph['section_id']} not found.")
+            paper = conn.execute(
+                "SELECT * FROM papers WHERE id = ?",
+                (section["paper_id"],),
+            ).fetchone()
+            if paper is None:
+                raise NotFoundError(f"Paper {section['paper_id']} not found.")
+
+            part_rows = conn.execute(
+                "SELECT * FROM parts WHERE paragraph_id = ? ORDER BY position ASC, id ASC",
+                (paragraph_id,),
+            ).fetchall()
+            part_ids = [int(pt["id"]) for pt in part_rows]
+
+            eval_counts: dict[int, int] = {}
+            if part_ids:
+                ph = ",".join("?" for _ in part_ids)
+                for r in conn.execute(
+                    f"SELECT part_id, COUNT(*) AS cnt FROM evaluation_runs WHERE part_id IN ({ph}) GROUP BY part_id",
+                    part_ids,
+                ).fetchall():
+                    eval_counts[int(r["part_id"])] = int(r["cnt"])
+
+            reading_rows = conn.execute(
+                """
+                SELECT * FROM readings
+                WHERE paper_id = ?
+                  AND (
+                        (scope_type = 'paper' AND scope_id = ?)
+                     OR (scope_type = 'section' AND scope_id = ?)
+                     OR (scope_type = 'paragraph' AND scope_id = ?)
+                  )
+                ORDER BY id ASC
+                """,
+                (paper["id"], paper["id"], section["id"], paragraph_id),
+            ).fetchall()
+            para_readings = [self._hydrate_reading_row(r) for r in reading_rows]
+            para_readings.sort(key=lambda item: (SCOPE_ORDER.get(item["scope_type"], 99), item["id"]))
+
+            part_readings_by_id: dict[int, list[dict[str, Any]]] = {}
+            if part_ids:
+                ph = ",".join("?" for _ in part_ids)
+                pr_rows = conn.execute(
+                    f"SELECT * FROM readings WHERE paper_id = ? AND scope_type = 'part' AND scope_id IN ({ph}) ORDER BY id ASC",
+                    [paper["id"], *part_ids],
+                ).fetchall()
+                for r in pr_rows:
+                    hyd = self._hydrate_reading_row(r)
+                    part_readings_by_id.setdefault(int(hyd["scope_id"]), []).append(hyd)
+
+            hydrated_parts = [
+                self._hydrate_part_row(
+                    pt,
+                    para_readings + part_readings_by_id.get(int(pt["id"]), []),
+                    evaluation_count=eval_counts.get(int(pt["id"]), 0),
+                )
+                for pt in part_rows
+            ]
+            hydrated_para = self._hydrate_paragraph_row(paragraph, hydrated_parts, include_parts=False)
+
+        return {
+            "paper": {
+                "id": paper["id"],
+                "title": paper["title"],
+                "thesis": paper["thesis"],
+                "author": paper["author"],
+            },
+            "section": {
+                "id": section["id"],
+                "title": section["title"],
+                "job": section["job"],
+                "position": section["position"],
+            },
+            "paragraph": hydrated_para,
+            "parts": hydrated_parts,
+            "rollup": hydrated_para["job_rollup"],
+            "current_rollup_hash": hydrated_para["current_rollup_hash"],
+            "readings": para_readings,
+        }
+
+    def save_paragraph_rollup(
+        self,
+        paragraph_id: int,
+        rollup_feedback: dict[str, Any] | None,
+        rollup_hash: str,
+    ) -> dict[str, Any]:
+        """Atomically persist AI paragraph rollup feedback, snapshot hash, and checked timestamp."""
+        now = utc_now_iso()
+        fb_json = json.dumps(rollup_feedback) if rollup_feedback is not None else None
+        with self.write_tx() as conn:
+            row = conn.execute("SELECT * FROM paragraphs WHERE id = ?", (paragraph_id,)).fetchone()
+            if row is None:
+                raise NotFoundError(f"Paragraph {paragraph_id} not found.")
+            conn.execute(
+                """
+                UPDATE paragraphs
+                SET rollup_feedback = ?,
+                    rollup_hash = ?,
+                    rollup_checked_at = ?
+                WHERE id = ?
+                """,
+                (fb_json, str(rollup_hash or ""), now, paragraph_id),
+            )
+            updated = conn.execute("SELECT * FROM paragraphs WHERE id = ?", (paragraph_id,)).fetchone()
+            parts_summary = self._get_paragraph_parts_summary_conn(conn, paragraph_id)
+            return self._hydrate_paragraph_row(updated, parts_summary, include_parts=False)
 
     def _verify_scope_belongs_to_paper_conn(
         self,
@@ -1116,18 +1312,7 @@ class Database:
                     if int(hydrated_pt.get("sentence_count") or 0) > 3:
                         over_budget_parts += 1
 
-                paras_out.append(
-                    {
-                        "id": para_id,
-                        "section_id": sec_id,
-                        "job": pr["job"],
-                        "position": pr["position"],
-                        "job_rollup": compute_paragraph_job_rollup(parts_out),
-                        "created_at": pr["created_at"],
-                        "updated_at": pr["updated_at"],
-                        "parts": parts_out,
-                    }
-                )
+                paras_out.append(self._hydrate_paragraph_row(pr, parts_out, include_parts=True))
 
             sections_out.append(
                 {
@@ -1443,16 +1628,8 @@ class Database:
                 )
             self._touch_paper(conn, paper_id, now)
             para_row = conn.execute("SELECT * FROM paragraphs WHERE id = ?", (paragraph_id,)).fetchone()
-            rollup = self._get_paragraph_rollup_conn(conn, paragraph_id)
-        return {
-            "id": para_row["id"],
-            "section_id": para_row["section_id"],
-            "job": para_row["job"],
-            "position": para_row["position"],
-            "job_rollup": rollup,
-            "created_at": para_row["created_at"],
-            "updated_at": para_row["updated_at"],
-        }
+            parts_summary = self._get_paragraph_parts_summary_conn(conn, paragraph_id)
+        return self._hydrate_paragraph_row(para_row, parts_summary, include_parts=False)
 
     def update_paragraph(
         self,
@@ -1488,16 +1665,8 @@ class Database:
                 )
             self._touch_paper(conn, paper_id, now)
             updated = conn.execute("SELECT * FROM paragraphs WHERE id = ?", (paragraph_id,)).fetchone()
-            rollup = self._get_paragraph_rollup_conn(conn, paragraph_id)
-        return {
-            "id": updated["id"],
-            "section_id": updated["section_id"],
-            "job": updated["job"],
-            "position": updated["position"],
-            "job_rollup": rollup,
-            "created_at": updated["created_at"],
-            "updated_at": updated["updated_at"],
-        }
+            parts_summary = self._get_paragraph_parts_summary_conn(conn, paragraph_id)
+        return self._hydrate_paragraph_row(updated, parts_summary, include_parts=False)
 
     def move_paragraph(
         self,
@@ -1527,16 +1696,8 @@ class Database:
             conn.execute("UPDATE paragraphs SET updated_at = ? WHERE id = ?", (now, paragraph_id))
             self._touch_paper(conn, int(sec["paper_id"]), now)
             updated = conn.execute("SELECT * FROM paragraphs WHERE id = ?", (paragraph_id,)).fetchone()
-            rollup = self._get_paragraph_rollup_conn(conn, paragraph_id)
-        return {
-            "id": updated["id"],
-            "section_id": updated["section_id"],
-            "job": updated["job"],
-            "position": updated["position"],
-            "job_rollup": rollup,
-            "created_at": updated["created_at"],
-            "updated_at": updated["updated_at"],
-        }
+            parts_summary = self._get_paragraph_parts_summary_conn(conn, paragraph_id)
+        return self._hydrate_paragraph_row(updated, parts_summary, include_parts=False)
 
     def delete_paragraph(self, paragraph_id: int) -> None:
         now = utc_now_iso()
@@ -1610,7 +1771,11 @@ class Database:
                 cascaded_readings,
                 evaluation_count=eval_cnt,
             )
-            para_rollup = self._get_paragraph_rollup_conn(conn, paragraph["id"])
+            hydrated_para = self._hydrate_paragraph_row(
+                paragraph,
+                self._get_paragraph_parts_summary_conn(conn, paragraph["id"]),
+                include_parts=False,
+            )
             siblings = [
                 {
                     "id": s["id"],
@@ -1634,12 +1799,7 @@ class Database:
                 "job": section["job"],
                 "position": section["position"],
             },
-            "paragraph": {
-                "id": paragraph["id"],
-                "job": paragraph["job"],
-                "position": paragraph["position"],
-                "job_rollup": para_rollup,
-            },
+            "paragraph": hydrated_para,
             "part": hydrated_part,
             "sibling_parts": siblings,
             "readings": cascaded_readings,
@@ -1768,6 +1928,7 @@ class Database:
                         accuracy_citations = '[]',
                         quote_verifications = '[]',
                         quote_verified_at = NULL,
+                        quote_checked_at = NULL,
                         accuracy_checked_at = NULL,
                         last_graded_hash = '',
                         coach_feedback = NULL,
@@ -2035,6 +2196,7 @@ class Database:
                         accuracy_citations = '[]',
                         quote_verifications = '[]',
                         quote_verified_at = NULL,
+                        quote_checked_at = NULL,
                         accuracy_checked_at = NULL,
                         last_graded_hash = '',
                         coach_feedback = NULL,
@@ -2242,6 +2404,7 @@ class Database:
                             accuracy_citations = '[]',
                             quote_verifications = '[]',
                             quote_verified_at = NULL,
+                            quote_checked_at = NULL,
                             accuracy_checked_at = NULL,
                             last_graded_hash = '',
                             coach_seq = ?,
@@ -2271,6 +2434,17 @@ class Database:
 
         context = self.get_part_context(part_id)
         return False, effective_seq, context
+
+    def get_part_coach_seq(self, part_id: int) -> int:
+        """Return the current monotonic `coach_seq` for `part_id` using a short read connection."""
+        with self.read_conn() as conn:
+            row = conn.execute(
+                "SELECT coach_seq FROM parts WHERE id = ?",
+                (part_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"Part {part_id} not found.")
+            return int(row["coach_seq"] or 0)
 
     def is_coach_seq_stale(
         self,
@@ -2399,6 +2573,7 @@ class Database:
                         accuracy_citations = ?,
                         quote_verifications = ?,
                         quote_verified_at = ?,
+                        quote_checked_at = ?,
                         accuracy_checked_at = ?,
                         last_graded_hash = ?,
                         updated_at = ?
@@ -2410,6 +2585,7 @@ class Database:
                         rationale,
                         citations_json,
                         quotes_json,
+                        next_quote_verified_at,
                         next_quote_verified_at,
                         now,
                         graded_hash,
@@ -2452,10 +2628,11 @@ class Database:
                 """
                 UPDATE parts
                 SET quote_verifications = ?,
-                    quote_verified_at = ?
+                    quote_verified_at = ?,
+                    quote_checked_at = ?
                 WHERE id = ?
                 """,
-                (quotes_json if live_draft.strip() else "[]", verified_at, part_id),
+                (quotes_json if live_draft.strip() else "[]", verified_at, verified_at, part_id),
             )
             return False, self._hydrate_part_conn(conn, part_id)
 

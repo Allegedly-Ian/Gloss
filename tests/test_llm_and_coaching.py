@@ -20,6 +20,7 @@ from gloss.llm import (
     extract_partial_coach_fields,
     validate_accuracy_payload,
     validate_coach_payload,
+    validate_paragraph_rollup_payload,
 )
 from gloss.services import CoachService, ExampleGeneratorService
 from tests.helpers import MockLLMServer, RunningGlossServer
@@ -1061,6 +1062,500 @@ class LLMAndCoachingTests(unittest.TestCase):
             self.assertFalse(classic_res["stale"])
             self.assertIn("paragraph_rollup", classic_res)
             self.assertEqual(classic_res["coach_feedback"]["job_state"], "satisfied")
+
+    def test_stream_text_direct_all_providers_fallback_redaction_and_cancel(self) -> None:
+        secret_key = "sk-direct-stream-text-9999"
+        mode = {"kind": "sse", "reject_code": 405}
+
+        def responder(provider: str, model: str, headers: dict[str, str], body: dict[str, Any]) -> Any:
+            if mode["kind"] == "json_ct":
+                return {
+                    "json_body": {
+                        "candidates": [{"content": {"parts": [{"thought": True, "text": "skip"}, {"text": "JSON fallback text"}]}}]
+                    }
+                }
+            if mode["kind"] == "reject_stream":
+                if body.get("stream"):
+                    return mode["reject_code"], json.dumps({"error": "stream rejected"})
+                return "Non-stream fallback text"
+            if mode["kind"] == "bad_sse_json":
+                return {"sse_chunks": [f"data: {{not-json {secret_key}}}\n\n"]}
+            if mode["kind"] == "cancel_on_ping":
+                return {
+                    "sse_chunks": [
+                        ": heartbeat\n",
+                        f'data: {json.dumps({"choices": [{"delta": {"content": "should-not-arrive"}}]})}\n\n',
+                        "data: [DONE]\n\n",
+                    ]
+                }
+
+            if provider == "gemini":
+                pretty = json.dumps({"candidates": [{"content": {"parts": [{"text": "GemA"}]}}]}, indent=2).splitlines()
+                multi = "\n".join(f"data: {ln}" for ln in pretty) + "\n\n"
+                return {
+                    "sse_chunks": [
+                        f'data: {json.dumps({"candidates": [{"content": {"parts": [{"thought": True, "text": "hidden"}, {"text": None}]}}]})}\n\n',
+                        multi,
+                        f'data: {json.dumps({"candidates": [{"content": {"parts": [{"text": "GemB"}]}}]})}\n\n',
+                    ]
+                }
+            if provider == "anthropic":
+                return {
+                    "sse_chunks": [
+                        'event: message_start\ndata: {"type": "message_start"}\n\n',
+                        'event: content_block_delta\ndata: {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "AntA"}}\n\n',
+                        'event: content_block_delta\ndata: {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "AntB"}}\n\n',
+                        'event: message_stop\ndata: {"type": "message_stop"}\n\n',
+                    ]
+                }
+            return {
+                "sse_chunks": [
+                    'data: {"choices": [{"delta": {"content": "OaiA"}}]}\n\n',
+                    'data: {"choices": [{"delta": {"content": "OaiB"}}]}\n\n',
+                    "data: [DONE]\n\n",
+                ]
+            }
+
+        with MockLLMServer(responder=responder) as srv:
+            # 1. Direct LLMClient.stream_text across all 3 providers
+            gem_chunks = list(
+                self.llm.stream_text(
+                    provider="gemini",
+                    model="gemini-2.5-flash",
+                    api_key=secret_key,
+                    base_url=srv.base_url,
+                    system_prompt="S",
+                    user_prompt="U",
+                )
+            )
+            self.assertEqual(gem_chunks, ["GemA", "GemB"])
+
+            ant_chunks = list(
+                self.llm.stream_text(
+                    provider="anthropic",
+                    model="claude-3-5-haiku-latest",
+                    api_key=secret_key,
+                    base_url=srv.base_url,
+                    system_prompt="S",
+                    user_prompt="U",
+                )
+            )
+            self.assertEqual(ant_chunks, ["AntA", "AntB"])
+
+            oai_chunks = list(
+                self.llm.stream_text(
+                    provider="openai",
+                    model="gpt-4.1-mini",
+                    api_key=secret_key,
+                    base_url=srv.base_url,
+                    system_prompt="S",
+                    user_prompt="U",
+                )
+            )
+            self.assertEqual(oai_chunks, ["OaiA", "OaiB"])
+
+            # 2. application/json fallback on Gemini
+            mode["kind"] = "json_ct"
+            reasons: list[str] = []
+            fb_json = list(
+                self.llm.stream_text(
+                    provider="gemini",
+                    model="gemini-2.5-flash",
+                    api_key=secret_key,
+                    base_url=srv.base_url,
+                    system_prompt="S",
+                    user_prompt="U",
+                    on_fallback=reasons.append,
+                )
+            )
+            self.assertEqual(fb_json, ["JSON fallback text"])
+            self.assertEqual(reasons, ["json_content_type"])
+
+            # 3. 404/405/501 fallback on Anthropic
+            mode["kind"] = "reject_stream"
+            for code in (404, 405, 501):
+                mode["reject_code"] = code
+                fb_r: list[str] = []
+                fb_txt = list(
+                    self.llm.stream_text(
+                        provider="anthropic",
+                        model="claude-3-5-haiku-latest",
+                        api_key=secret_key,
+                        base_url=srv.base_url,
+                        system_prompt="S",
+                        user_prompt="U",
+                        on_fallback=fb_r.append,
+                    )
+                )
+                self.assertEqual(fb_txt, ["Non-stream fallback text"])
+                self.assertEqual(fb_r, [f"http_{code}"])
+
+            # 4. Malformed SSE JSON error redacts secret
+            mode["kind"] = "bad_sse_json"
+            with self.assertRaises(LLMUpstreamError) as bad_err:
+                list(
+                    self.llm.stream_text(
+                        provider="openai",
+                        model="gpt-4.1-mini",
+                        api_key=secret_key,
+                        base_url=srv.base_url,
+                        system_prompt="S",
+                        user_prompt="U",
+                    )
+                )
+            self.assertNotIn(secret_key, str(bad_err.exception))
+            self.assertIn("[REDACTED]", str(bad_err.exception))
+
+            # 5. should_cancel aborts immediately on SSE comment heartbeat
+            mode["kind"] = "cancel_on_ping"
+            with self.assertRaises(LLMStreamCancelled):
+                list(
+                    self.llm.stream_text(
+                        provider="openai",
+                        model="gpt-4.1-mini",
+                        api_key=secret_key,
+                        base_url=srv.base_url,
+                        system_prompt="S",
+                        user_prompt="U",
+                        should_cancel=lambda: True,
+                    )
+                )
+
+    def test_stream_coach_zero_db_lock_and_stale_sse_events_end_to_end(self) -> None:
+        chunk1_sent = threading.Event()
+        release_chunk2 = threading.Event()
+
+        def responder(provider: str, model: str, headers: dict[str, str], body: dict[str, Any]) -> Any:
+            user_text = body["messages"][1]["content"]
+            if "CONCURRENT_LOCK_CHECK" in user_text or "MIDSTREAM_STALE_TEST" in user_text:
+                def gated() -> Any:
+                    p1 = '{"job_state": "partial", "fulfilled": ["Opened argument."], '
+                    p2 = '"what_else_to_write": ["Finish premise."], "sentence_note": "1 of 3."}'
+                    yield f'data: {json.dumps({"choices": [{"delta": {"content": p1}}]})}\n\n'
+                    chunk1_sent.set()
+                    release_chunk2.wait(timeout=5.0)
+                    yield f'data: {json.dumps({"choices": [{"delta": {"content": p2}}]})}\n\n'
+                    yield "data: [DONE]\n\n"
+                return {"sse_chunks": gated()}
+            return json.dumps(
+                {
+                    "job_state": "satisfied",
+                    "fulfilled": ["Fresh seq won."],
+                    "what_else_to_write": [],
+                    "sentence_note": "1 of 3 sentences.",
+                }
+            )
+
+        with (
+            MockLLMServer(responder=responder) as llm_srv,
+            RunningGlossServer(enable_scheduler=False, seed_if_empty=True) as srv,
+        ):
+            srv.request_json(
+                "PUT",
+                "/api/settings",
+                {
+                    "fast": {"provider": "openai", "model": "gpt-4.1-mini", "base_url": llm_srv.base_url},
+                    "api_keys": {"openai": "sk-lock-stale-key"},
+                },
+            )
+            _, papers = srv.request_json("GET", "/api/papers")
+            paper_id = papers["papers"][0]["id"]
+            _, paper = srv.request_json("GET", f"/api/papers/{paper_id}")
+            para = paper["sections"][0]["paragraphs"][0]
+            pt0_id = para["parts"][0]["id"]
+            pt1_id = para["parts"][1]["id"]
+
+            # 1. Invalid boolean seq rejected pre-header as JSON 400
+            bad_st, bad_hdrs, _ = srv.open_sse(
+                "POST",
+                f"/api/parts/{pt0_id}/coach/stream",
+                {"draft_text": "Hi.", "seq": True},
+            )
+            self.assertEqual(bad_st, 400)
+            self.assertIn("application/json", bad_hdrs.get("content-type", ""))
+
+            # 2. Prove ZERO SQLite write lock is held while upstream SSE stream is paused mid-flight
+            chunk1_sent.clear()
+            release_chunk2.clear()
+            st, hdrs, resp = srv.open_sse(
+                "POST",
+                f"/api/parts/{pt0_id}/coach/stream",
+                {"draft_text": "CONCURRENT_LOCK_CHECK sentence.", "seq": 1},
+            )
+            try:
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("connection", "").lower(), "close")
+                self.assertIn("no-cache", hdrs.get("cache-control", ""))
+                self.assertIn("no-store", hdrs.get("cache-control", ""))
+                self.assertEqual(hdrs.get("x-accel-buffering"), "no")
+
+                it = srv.iter_sse_events(resp)
+                ev0, d0 = next(it)
+                self.assertEqual(ev0, "meta")
+                self.assertEqual(d0.get("phase"), "start")
+                ev1, _ = next(it)
+                self.assertEqual(ev1, "delta")
+                self.assertTrue(chunk1_sent.wait(timeout=5.0))
+
+                # Concurrent SQLite write on sibling Part while SSE stream is open must succeed immediately!
+                upd_st, upd_pt = srv.request_json(
+                    "PATCH",
+                    f"/api/parts/{pt1_id}",
+                    {"draft_text": "Concurrent write succeeded while streaming."},
+                )
+                self.assertEqual(upd_st, 200)
+                self.assertEqual(upd_pt["draft_text"], "Concurrent write succeeded while streaming.")
+
+                release_chunk2.set()
+                tail = list(it)
+                self.assertEqual(tail[-1][0], "done")
+                self.assertFalse(tail[-1][1]["stale"])
+                self.assertEqual(tail[-1][1]["paragraph_rollup"]["rollup_state"], "partial")
+                self.assertIn("coverage_ratio", tail[-1][1]["paragraph_rollup"])
+                self.assertIn("remaining_gaps", tail[-1][1]["paragraph_rollup"])
+            finally:
+                resp.close()
+
+            # 3. Mid-stream stale seq emits explicit `stale` event before terminal `done` (stale=True)
+            chunk1_sent.clear()
+            release_chunk2.clear()
+            st_m, _, resp_m = srv.open_sse(
+                "POST",
+                f"/api/parts/{pt0_id}/coach/stream",
+                {"draft_text": "MIDSTREAM_STALE_TEST old draft.", "seq": 2},
+            )
+            try:
+                self.assertEqual(st_m, 200)
+                it_m = srv.iter_sse_events(resp_m)
+                self.assertEqual(next(it_m)[0], "meta")
+                self.assertEqual(next(it_m)[0], "delta")
+                self.assertTrue(chunk1_sent.wait(timeout=5.0))
+
+                # Newer seq=3 arrives via classic coach and wins
+                win_st, win_res = srv.request_json(
+                    "POST",
+                    f"/api/parts/{pt0_id}/coach",
+                    {"draft_text": "FRESH_WINNER seq 3.", "seq": 3},
+                )
+                self.assertEqual(win_st, 200)
+                self.assertFalse(win_res["stale"])
+
+                release_chunk2.set()
+                rest_m = list(it_m)
+                ev_names = [ev for ev, _ in rest_m]
+                self.assertIn("stale", ev_names)
+                self.assertEqual(rest_m[-1][0], "done")
+                self.assertTrue(rest_m[-1][1]["stale"])
+            finally:
+                resp_m.close()
+
+            # 4. Pre-stream stale seq (seq=1 <= current coach_seq=3) emits `stale` before `done`
+            st_pre, _, resp_pre = srv.open_sse(
+                "POST",
+                f"/api/parts/{pt0_id}/coach/stream",
+                {"draft_text": "Very old draft.", "seq": 1},
+            )
+            try:
+                self.assertEqual(st_pre, 200)
+                pre_events = list(srv.iter_sse_events(resp_pre))
+                self.assertEqual([ev for ev, _ in pre_events], ["meta", "stale", "done"])
+                self.assertTrue(pre_events[1][1]["stale"])
+                self.assertEqual(pre_events[1][1]["current_seq"], 3)
+                self.assertTrue(pre_events[2][1]["stale"])
+            finally:
+                resp_pre.close()
+
+            # Winner seq=3 remains intact in DB
+            _, live_pt = srv.request_json("GET", f"/api/parts/{pt0_id}")
+            self.assertEqual(live_pt["coach_seq"], 3)
+            self.assertEqual(live_pt["draft_text"], "FRESH_WINNER seq 3.")
+            self.assertEqual(live_pt["coach_feedback"]["job_state"], "satisfied")
+
+    def test_paragraph_rollup_service_and_http_get_post_dedup_stale_and_concurrency(self) -> None:
+        # 1. Direct schema validator checks
+        valid_fb = validate_paragraph_rollup_payload(
+            {
+                "rollup_state": "in-progress",
+                "summary": "Two of three premises drafted.",
+                "fulfilled_aspects": ["Premise 1 defined."],
+                "remaining_gaps": ["Connect to Leibniz Equivalence."],
+                "coherence_note": "Smooth transition between Parts 1 and 2.",
+            }
+        )
+        self.assertEqual(valid_fb["rollup_state"], "partial")
+        self.assertEqual(valid_fb["status"], "partial")
+        with self.assertRaises(LLMSchemaError):
+            validate_paragraph_rollup_payload({"rollup_state": "partial"})  # missing summary
+        with self.assertRaises(LLMSchemaError):
+            validate_paragraph_rollup_payload({"rollup_state": "bogus", "summary": "x"})
+
+        # 2. Full HTTP GET/POST /api/paragraphs/{id}/rollup lifecycle
+        llm_gate_entered = threading.Event()
+        llm_gate_release = threading.Event()
+        llm_opts = {"gate": False, "call_num": 0}
+
+        def responder(provider: str, model: str, headers: dict[str, str], body: dict[str, Any]) -> Any:
+            llm_opts["call_num"] += 1
+            n = llm_opts["call_num"]
+            if llm_opts["gate"]:
+                llm_gate_entered.set()
+                llm_gate_release.wait(timeout=5.0)
+            return json.dumps(
+                {
+                    "rollup_state": "partial",
+                    "summary": f"AI rollup evaluation #{n}: solid opening, needs final link.",
+                    "fulfilled_aspects": ["Introduced manifold M."],
+                    "remaining_gaps": ["Complete Part 3 inference."],
+                    "coherence_note": "Parts stay within sibling scope.",
+                }
+            )
+
+        with (
+            MockLLMServer(responder=responder) as llm_srv,
+            RunningGlossServer(enable_scheduler=False, seed_if_empty=True) as srv,
+        ):
+            _, papers = srv.request_json("GET", "/api/papers")
+            paper_id = papers["papers"][0]["id"]
+            _, paper = srv.request_json("GET", f"/api/papers/{paper_id}")
+            para = paper["sections"][0]["paragraphs"][0]
+            para_id = para["id"]
+            pt0_id = para["parts"][0]["id"]
+            pt1_id = para["parts"][1]["id"]
+
+            # 404 on missing paragraph, 405 on unsupported method
+            st_404, _ = srv.request_json("GET", "/api/paragraphs/999999/rollup")
+            self.assertEqual(st_404, 404)
+            st_405, _ = srv.request_json("DELETE", f"/api/paragraphs/{para_id}/rollup")
+            self.assertEqual(st_405, 405)
+
+            # GET deterministic rollup (zero LLM calls)
+            g_st, g_res = srv.request_json("GET", f"/api/paragraphs/{para_id}/rollup")
+            self.assertEqual(g_st, 200)
+            self.assertEqual(len(llm_srv.requests), 0)
+            self.assertIn("rollup_state", g_res["rollup"])
+            self.assertIn("coverage_ratio", g_res["rollup"])
+            self.assertIn("remaining_gaps", g_res["rollup"])
+            self.assertEqual(g_res["rollup"]["total_parts"], len(para["parts"]))
+            self.assertIsNone(g_res["rollup_feedback"])
+
+            # POST without API key: auto mode gracefully returns deterministic rollup; use_ai=True -> 400
+            p_auto_st, p_auto = srv.request_json("POST", f"/api/paragraphs/{para_id}/rollup", {})
+            self.assertEqual(p_auto_st, 200)
+            self.assertEqual(p_auto["source"], "deterministic")
+            self.assertTrue(p_auto["warning"])
+            self.assertEqual(len(llm_srv.requests), 0)
+
+            p_req_st, p_req = srv.request_json(
+                "POST", f"/api/paragraphs/{para_id}/rollup", {"use_ai": True}
+            )
+            self.assertEqual(p_req_st, 400)
+            self.assertEqual(p_req["code"], "missing_api_key")
+
+            # Validation errors -> 400
+            bad_mode_st, _ = srv.request_json(
+                "POST", f"/api/paragraphs/{para_id}/rollup", {"mode": "invalid"}
+            )
+            self.assertEqual(bad_mode_st, 400)
+            bad_use_ai_st, _ = srv.request_json(
+                "POST", f"/api/paragraphs/{para_id}/rollup", {"use_ai": "yes"}
+            )
+            self.assertEqual(bad_use_ai_st, 400)
+
+            # Configure fast LLM slot and run AI paragraph rollup with gated concurrency check
+            srv.request_json(
+                "PUT",
+                "/api/settings",
+                {
+                    "fast": {"provider": "openai", "model": "gpt-4.1-mini", "base_url": llm_srv.base_url},
+                    "api_keys": {"openai": "sk-para-rollup-key"},
+                },
+            )
+            llm_opts["gate"] = True
+            llm_gate_entered.clear()
+            llm_gate_release.clear()
+            holder: dict[str, Any] = {}
+
+            def run_rollup_post() -> None:
+                holder["resp"] = srv.request_json("POST", f"/api/paragraphs/{para_id}/rollup", {})
+
+            t_roll = threading.Thread(target=run_rollup_post)
+            t_roll.start()
+            self.assertTrue(llm_gate_entered.wait(timeout=5.0))
+
+            # Concurrent DB write on unrelated part while LLM rollup is in flight succeeds immediately
+            other_pt_id = paper["sections"][1]["paragraphs"][0]["parts"][0]["id"]
+            c_st, _ = srv.request_json(
+                "PATCH",
+                f"/api/parts/{other_pt_id}",
+                {"draft_text": "Unblocked write during paragraph rollup."},
+            )
+            self.assertEqual(c_st, 200)
+
+            llm_gate_release.set()
+            t_roll.join(timeout=5.0)
+            ai_st, ai_res = holder["resp"]
+            self.assertEqual(ai_st, 200)
+            self.assertEqual(ai_res["source"], "ai")
+            self.assertTrue(ai_res["evaluated"])
+            self.assertFalse(ai_res["cached"])
+            self.assertFalse(ai_res["rollup_stale"])
+            self.assertIsNotNone(ai_res["rollup_checked_at"])
+            self.assertIn("evaluation #1", ai_res["rollup_feedback"]["summary"])
+            self.assertEqual(len(llm_srv.requests), 1)
+
+            # Persisted rollup appears on GET /api/paragraphs/{id}/rollup AND GET /api/papers/{id}
+            _, g_after = srv.request_json("GET", f"/api/paragraphs/{para_id}/rollup")
+            self.assertEqual(g_after["rollup_feedback"]["summary"], ai_res["rollup_feedback"]["summary"])
+            self.assertFalse(g_after["rollup_stale"])
+            _, tree_after = srv.request_json("GET", f"/api/papers/{paper_id}")
+            para_in_tree = tree_after["sections"][0]["paragraphs"][0]
+            self.assertEqual(para_in_tree["rollup_feedback"]["summary"], ai_res["rollup_feedback"]["summary"])
+            self.assertFalse(para_in_tree["rollup_stale"])
+
+            # Hash deduplication: repeated POST with no changes returns cached=True without calling LLM
+            llm_opts["gate"] = False
+            dedup_st, dedup_res = srv.request_json("POST", f"/api/paragraphs/{para_id}/rollup", {})
+            self.assertEqual(dedup_st, 200)
+            self.assertTrue(dedup_res["cached"])
+            self.assertFalse(dedup_res["evaluated"])
+            self.assertEqual(dedup_res["source"], "cache")
+            self.assertEqual(len(llm_srv.requests), 1)
+
+            # force=True bypasses cache and refreshes rollup
+            frc_st, frc_res = srv.request_json(
+                "POST", f"/api/paragraphs/{para_id}/rollup", {"force": True}
+            )
+            self.assertEqual(frc_st, 200)
+            self.assertTrue(frc_res["evaluated"])
+            self.assertFalse(frc_res["cached"])
+            self.assertEqual(len(llm_srv.requests), 2)
+            self.assertIn("evaluation #2", frc_res["rollup_feedback"]["summary"])
+
+            # Editing a Part draft marks paragraph rollup stale, and mid-flight edit preserves stale via pre-call hash
+            srv.request_json("PATCH", f"/api/parts/{pt0_id}", {"draft_text": "Edited Part 0 draft."})
+            _, g_stale = srv.request_json("GET", f"/api/paragraphs/{para_id}/rollup")
+            self.assertTrue(g_stale["rollup_stale"])
+
+            llm_opts["gate"] = True
+            llm_gate_entered.clear()
+            llm_gate_release.clear()
+            holder2: dict[str, Any] = {}
+
+            def run_midflight_rollup() -> None:
+                holder2["resp"] = srv.request_json("POST", f"/api/paragraphs/{para_id}/rollup", {})
+
+            t_mid = threading.Thread(target=run_midflight_rollup)
+            t_mid.start()
+            self.assertTrue(llm_gate_entered.wait(timeout=5.0))
+            # Edit Part 1 while rollup #3 is in flight -> saved rollup_hash is pre-edit hash, so rollup_stale stays True!
+            srv.request_json("PATCH", f"/api/parts/{pt1_id}", {"draft_text": "Mid-flight edit on Part 1."})
+            llm_gate_release.set()
+            t_mid.join(timeout=5.0)
+            mid_st, mid_res = holder2["resp"]
+            self.assertEqual(mid_st, 200)
+            self.assertTrue(mid_res["evaluated"])
+            self.assertTrue(mid_res["rollup_stale"])
+            self.assertNotEqual(mid_res["rollup_hash"], mid_res["current_rollup_hash"])
 
 
 if __name__ == "__main__":

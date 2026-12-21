@@ -663,3 +663,39 @@ def compute_part_grade_hash(
         ensure_ascii=True,
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def compute_paragraph_rollup_hash(
+    paragraph_job: str,
+    parts: Iterable[dict[str, Any]],
+) -> str:
+    """Compute a deterministic SHA-256 hex digest over a Paragraph's job and ordered Parts."""
+    norm_para_job = " ".join((paragraph_job or "").split())
+    part_entries: list[dict[str, Any]] = []
+    for idx, pt in enumerate(parts):
+        fb = pt.get("coach_feedback")
+        fb_state = ""
+        if isinstance(fb, dict):
+            if isinstance(fb.get("job_state"), str):
+                fb_state = fb["job_state"].strip().lower()
+            elif isinstance(fb.get("complete_for_job"), bool):
+                fb_state = "satisfied" if fb["complete_for_job"] else "partial"
+        part_entries.append(
+            {
+                "pos": int(pt.get("position", idx)),
+                "job": " ".join(str(pt.get("job") or "").split()),
+                "draft": " ".join(str(pt.get("draft_text") or "").split()),
+                "sentences": int(pt.get("sentence_count") or 0),
+                "coach_state": fb_state,
+            }
+        )
+    payload = json.dumps(
+        {
+            "paragraph_job": norm_para_job,
+            "parts": part_entries,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
