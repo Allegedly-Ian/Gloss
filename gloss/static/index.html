@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gloss — Outline-Driven Academic Philosophy Writing</title>
+  <link rel="stylesheet" href="/static/css/app.css" />
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- Top Editorial Command Bar -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <button id="toggle-nav-btn" class="icon-btn" type="button" title="Toggle Outline Navigator">
+          <span aria-hidden="true">&#9776;</span>
+        </button>
+        <div class="brand">
+          <span class="brand-mark">&#167;</span>
+          <span class="brand-name">Gloss</span>
+        </div>
+
+        <div class="paper-switcher-group">
+          <label for="paper-select" class="sr-only">Active Paper</label>
+          <select id="paper-select" class="paper-select" aria-label="Select paper"></select>
+          <button id="new-paper-btn" class="btn btn-subtle" type="button" title="Create a new paper">+ New</button>
+          <button id="duplicate-paper-btn" class="btn btn-subtle" type="button" title="Duplicate active paper (outline, drafts, and readings)">Duplicate</button>
+          <button id="import-outline-btn" class="btn btn-subtle" type="button" title="Import Markdown or JSON outline">Import</button>
+          <button id="parse-outline-btn" class="btn btn-subtle" type="button" title="Parse messy raw notes or outlines into boxes with preview">Parse Notes</button>
+          <button id="load-sample-btn" class="btn btn-subtle" type="button" title="Choose a physics-to-metaphysics philosophy template">Templates</button>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="view-mode-group" role="tablist" aria-label="Workspace view mode">
+          <button class="view-tab active" data-view-mode="outline" role="tab" aria-selected="true" type="button" title="Box-by-box outline editor">
+            Outline Boxes
+          </button>
+          <button class="view-tab" data-view-mode="split" role="tab" aria-selected="false" type="button" title="Side-by-side Split View workbench (Alt+S)">
+            Split View
+          </button>
+          <button class="view-tab" data-view-mode="manuscript" role="tab" aria-selected="false" type="button" title="Full-width assembled manuscript view">
+            Manuscript
+          </button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="export-dropdown-wrap">
+          <button id="export-md-btn" class="btn btn-subtle" type="button" title="Export assembled Markdown manuscript">.md</button>
+          <button id="export-tex-btn" class="btn btn-subtle" type="button" title="Export standalone LaTeX manuscript">.tex</button>
+          <button id="export-json-btn" class="btn btn-subtle" type="button" title="Export structured JSON outline">.json</button>
+        </div>
+
+        <button id="toggle-focus-btn" class="btn btn-outline" type="button" aria-pressed="false" title="Toggle Focus Mode (Alt+F; Esc to exit)">
+          Focus Mode
+        </button>
+
+        <button id="open-diagnostics-btn" class="btn btn-outline" type="button" title="Paper Argument-Chain Diagnostics (Alt+D)">
+          Diagnostics
+        </button>
+
+        <button id="toggle-library-btn" class="btn btn-outline" type="button" title="Open PDF Library &amp; Reading Extracts">
+          <span>Readings</span>
+          <span id="readings-count-badge" class="pill-count">0</span>
+        </button>
+
+        <button id="run-sweep-btn" class="btn btn-primary" type="button" title="Run frontier Red/Yellow/Green accuracy check on changed parts">
+          Grade Accuracy
+        </button>
+
+        <button id="open-settings-btn" class="btn btn-subtle" type="button" title="Configure LLM providers, API keys, PDF Library, and hourly scheduler">
+          Settings
+        </button>
+      </div>
+    </header>
+
+    <!-- Status Sub-bar -->
+    <div class="statusbar" role="status" aria-live="polite">
+      <div id="paper-stats-strip" class="statusbar-left">Loading outline&hellip;</div>
+      <div class="statusbar-right">
+        <span id="autosave-indicator" class="status-indicator">Saved</span>
+        <span class="status-sep">&middot;</span>
+        <span id="scheduler-status-pill" class="status-indicator">Hourly Accuracy: checking&hellip;</span>
+        <span class="status-sep">&middot;</span>
+        <div class="sweep-preview-wrap">
+          <button
+            id="sweep-preview-btn"
+            class="btn btn-light sweep-preview-trigger"
+            type="button"
+            aria-expanded="false"
+            aria-controls="sweep-preview-popover"
+            title="Inspect dirty vs cached Parts before running an Accuracy Sweep"
+          >
+            <span>Sweep Preview</span>
+            <span id="sweep-dirty-badge" class="sweep-dirty-badge">0</span>
+          </button>
+          <div
+            id="sweep-preview-popover"
+            class="sweep-preview-popover hidden"
+            role="dialog"
+            aria-label="Hourly Accuracy Sweep Preview"
+          ></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Main 3-Column Workspace -->
+    <div id="workspace-grid" class="workspace-grid mode-outline">
+      <!-- Left Navigator Rail -->
+      <aside id="navigator-rail" class="navigator-rail" aria-label="Outline structure navigator">
+        <div class="rail-header">
+          <span class="rail-title">Structure &amp; Readiness</span>
+        </div>
+        <div id="readiness-filter-panel" class="readiness-filter-panel" aria-label="Readiness filter and jump controls"></div>
+        <div id="navigator-tree" class="navigator-tree"></div>
+      </aside>
+
+      <!-- Center Box-by-Box Outline Editor -->
+      <main id="outline-pane" class="outline-pane" aria-label="3-tier outline editor">
+        <div id="focus-context-header" class="focus-context-header hidden" aria-label="Focused Part context header"></div>
+        <div id="outline-editor-root" class="outline-editor-root"></div>
+      </main>
+
+      <!-- Right Companion Pane: Live Assembled Manuscript or Pinned PDF Library Reading -->
+      <section id="manuscript-pane" class="manuscript-pane" aria-label="Companion workbench pane">
+        <div class="companion-mode-bar">
+          <div class="companion-tabs" role="tablist" aria-label="Right companion pane mode">
+            <button
+              class="companion-tab active"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              data-companion-mode="manuscript"
+              title="Live synchronized manuscript preview"
+            >Live Manuscript</button>
+            <button
+              class="companion-tab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              data-companion-mode="reading"
+              title="Pinned PDF Library reading workbench (Alt+R)"
+            >Pinned Reading</button>
+          </div>
+          <span id="companion-active-part-badge" class="companion-active-part-badge"></span>
+        </div>
+
+        <div id="companion-manuscript-view" class="companion-panel">
+          <div class="manuscript-toolbar">
+            <div class="manuscript-toolbar-left">
+              <h2 class="pane-heading">Assembled Manuscript</h2>
+              <div class="export-mode-group" role="group" aria-label="Export mode">
+                <button class="export-mode-btn active" data-export-mode="clean" type="button" aria-pressed="true">Clean</button>
+                <button class="export-mode-btn" data-export-mode="annotated" type="button" aria-pressed="false">Annotated</button>
+              </div>
+              <label class="checkbox-inline">
+                <input type="checkbox" id="include-footnotes-toggle" />
+                <span>Library Footnotes</span>
+              </label>
+              <label class="checkbox-inline">
+                <input type="checkbox" id="include-placeholders-toggle" />
+                <span>Show <code>[TODO]</code></span>
+              </label>
+            </div>
+            <div class="manuscript-toolbar-right">
+              <button id="ms-export-md-btn" class="btn btn-subtle" type="button">Download .md</button>
+              <button id="ms-export-tex-btn" class="btn btn-subtle" type="button">Download .tex</button>
+            </div>
+          </div>
+          <article id="manuscript-preview-root" class="manuscript-sheet"></article>
+        </div>
+
+        <div id="companion-reading-view" class="companion-panel hidden" aria-label="Pinned reading workbench">
+          <div id="pinned-reading-root" class="pinned-reading-root"></div>
+        </div>
+      </section>
+
+      <!-- Slide-over / Docked Readings & PDF Library Drawer -->
+      <aside id="library-drawer" class="library-drawer hidden" aria-label="PDF Library and attached readings">
+        <div class="drawer-header">
+          <div>
+            <h2 class="drawer-title">Readings &amp; PDF Library</h2>
+            <p id="library-connection-subtitle" class="drawer-subtitle">Cascaded extracts for exegetical grading</p>
+          </div>
+          <button id="close-library-btn" class="icon-btn" type="button" title="Close Readings drawer">&times;</button>
+        </div>
+
+        <div class="drawer-tabs" role="tablist" aria-label="Readings and PDF Library views">
+          <button class="drawer-tab active" data-lib-tab="attached" role="tab" aria-selected="true" type="button">Attached Extracts</button>
+          <button class="drawer-tab" data-lib-tab="browse" role="tab" aria-selected="false" type="button">PDF Library MCP</button>
+        </div>
+
+        <div id="library-tab-attached" class="drawer-body"></div>
+        <div id="library-tab-browse" class="drawer-body hidden"></div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Modal Backdrop & Dynamic Modal Container -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-dialog-title">
+    <div id="modal-card" class="modal-card" tabindex="-1"></div>
+  </div>
+
+  <!-- Non-intrusive Toast Stack -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>
