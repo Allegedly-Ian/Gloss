@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import http.client
 import json
 import re
@@ -10,7 +11,12 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Iterator
 
-from .config import PROVIDER_PRESETS, VALID_PROVIDERS
+from .config import PROVIDER_PRESETS, VALID_PROVIDERS, validate_http_url
+
+MAX_LLM_ERROR_BYTES = 64 * 1024  # 64 KiB
+MAX_LLM_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_SSE_LINE_CHARS = 2 * 1024 * 1024  # 2 MiB
+_OPENAI_NO_TEMP_MODEL_RE = re.compile(r"^(?:o[134](?:$|[-.])|gpt-5)", re.IGNORECASE)
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 _FENCE_MARKER_RE = re.compile(r"```[^\r\n`]*")
@@ -587,14 +593,42 @@ class LLMClient:
         clean_model = (model or "").strip()
         if not clean_model:
             raise LLMConfigError(f"Model name is empty for provider '{prov}'.", code="missing_model")
-        clean_key = (api_key or "").strip()
+        if not isinstance(api_key, str):
+            raise LLMConfigError(
+                f"API key for provider '{prov}' must be a string.",
+                code="invalid_api_key",
+            )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key):
+            raise LLMConfigError(
+                f"API key for provider '{prov}' contains invalid control characters.",
+                code="invalid_api_key",
+            )
+        clean_key = api_key.strip()
         if not clean_key:
             raise LLMConfigError(
                 f"No API key configured for provider '{prov}'. Add your API key in Settings.",
                 code="missing_api_key",
             )
-        effective_base = (base_url or "").strip().rstrip("/") or PROVIDER_PRESETS[prov]["default_base_url"]
+        raw_base = (base_url or "").strip().rstrip("/") or PROVIDER_PRESETS[prov]["default_base_url"]
+        try:
+            effective_base = validate_http_url(raw_base, field_name="base_url", allow_empty=False).rstrip("/")
+        except ValueError as exc:
+            raise LLMConfigError(str(exc), code="invalid_base_url") from exc
         return prov, clean_model, clean_key, effective_base
+
+    @staticmethod
+    def _read_bounded_bytes(resp: Any, max_bytes: int, provider: str) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = resp.read(min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise LLMUpstreamError(f"Upstream {provider} response exceeded maximum permitted size.")
+            chunks.append(chunk)
+        return b"".join(chunks)
 
     def _generate_raw_text(
         self,
@@ -634,16 +668,16 @@ class LLMClient:
 
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw_bytes = resp.read()
+                raw_bytes = self._read_bounded_bytes(resp, MAX_LLM_RESPONSE_BYTES, prov)
         except urllib.error.HTTPError as exc:
             err_body = ""
             try:
-                err_body = exc.read().decode("utf-8", errors="replace")[:500]
+                err_body = exc.read(MAX_LLM_ERROR_BYTES).decode("utf-8", errors="replace")
             except Exception:
                 err_body = ""
             finally:
                 exc.close()
-            safe_detail = redact_secret(err_body, clean_key).strip()
+            safe_detail = redact_secret(err_body, clean_key).strip()[:500]
             msg = f"Upstream {prov} API returned HTTP {exc.code}"
             if safe_detail:
                 msg = f"{msg}: {safe_detail}"
@@ -703,12 +737,10 @@ class LLMClient:
         on_fallback: Callable[[str], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
     ) -> Iterator[str]:
-        """Yield incremental text deltas via true line-by-line SSE across Gemini, Anthropic, and OpenAI.
+        """Yield incremental text deltas via true incremental SSE across Gemini, Anthropic, and OpenAI.
 
-        Reads upstream frames line-by-line via `resp.readline()`, parses multi-line SSE frames,
-        redacts secrets in all errors, honors `should_cancel` between frames, and automatically
-        falls back to non-streaming JSON when upstream responds with `application/json` or
-        rejects streaming with HTTP 400/404/405/501.
+        Handles UTF-8 multi-byte chunk splits, leading BOM, LF/CRLF/bare-CR line endings, bounded
+        line/error reads, secret redaction before truncation, early cancellation checks, and JSON fallback.
         """
         prov, clean_model, clean_key, effective_base = self.validate_config(
             provider=provider,
@@ -716,6 +748,9 @@ class LLMClient:
             api_key=api_key,
             base_url=base_url,
         )
+        if should_cancel is not None and should_cancel():
+            raise LLMStreamCancelled("Streaming request cancelled.")
+
         timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
 
         url, headers, body = self._build_wire_request(
@@ -741,7 +776,7 @@ class LLMClient:
             code = exc.code
             err_body = ""
             try:
-                err_body = exc.read().decode("utf-8", errors="replace")[:500]
+                err_body = exc.read(MAX_LLM_ERROR_BYTES).decode("utf-8", errors="replace")
             except Exception:
                 err_body = ""
             finally:
@@ -765,7 +800,7 @@ class LLMClient:
                 if fallback_text:
                     yield fallback_text
                 return
-            safe_detail = redact_secret(err_body, clean_key).strip()
+            safe_detail = redact_secret(err_body, clean_key).strip()[:500]
             msg = f"Upstream {prov} API returned HTTP {code}"
             if safe_detail:
                 msg = f"{msg}: {safe_detail}"
@@ -788,7 +823,7 @@ class LLMClient:
             if "text/event-stream" not in content_type:
                 if on_fallback is not None:
                     on_fallback("json_content_type")
-                raw_bytes = resp.read()
+                raw_bytes = self._read_bounded_bytes(resp, MAX_LLM_RESPONSE_BYTES, prov)
                 if should_cancel is not None and should_cancel():
                     raise LLMStreamCancelled("Streaming request cancelled.")
                 try:
@@ -816,7 +851,7 @@ class LLMClient:
                 try:
                     frame_json = json.loads(payload_str)
                 except json.JSONDecodeError as exc:
-                    safe_snippet = redact_secret(payload_str[:200], clean_key)
+                    safe_snippet = redact_secret(payload_str, clean_key)[:200]
                     raise LLMUpstreamError(
                         f"Upstream {prov} SSE frame contained invalid JSON ({safe_snippet})."
                     ) from exc
@@ -827,33 +862,22 @@ class LLMClient:
                     api_key=clean_key,
                 )
 
-            while True:
-                raw_line = resp.readline()
-                if not raw_line:
-                    delta, _ = dispatch_frame(event_name, data_lines)
+            def process_line(line: str) -> tuple[str, bool, bool]:
+                """Process one SSE line; returns `(delta, is_done, dispatched)`."""
+                nonlocal event_name, data_lines
+                if line == "":
                     if should_cancel is not None and should_cancel():
                         raise LLMStreamCancelled("Streaming request cancelled.")
-                    if delta:
-                        yield delta
-                    break
-
-                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                if line == "":
-                    delta, is_done = dispatch_frame(event_name, data_lines)
+                    ev_cur, lines_cur = event_name, data_lines
                     event_name = ""
                     data_lines = []
-                    if should_cancel is not None and should_cancel():
-                        raise LLMStreamCancelled("Streaming request cancelled.")
-                    if delta:
-                        yield delta
-                    if is_done:
-                        break
-                    continue
+                    delta, is_done = dispatch_frame(ev_cur, lines_cur)
+                    return delta, is_done, True
 
                 if line.startswith(":"):
                     if should_cancel is not None and should_cancel():
                         raise LLMStreamCancelled("Streaming request cancelled.")
-                    continue
+                    return "", False, False
 
                 field, sep, value = line.partition(":")
                 if not sep:
@@ -866,6 +890,85 @@ class LLMClient:
                     event_name = value.strip()
                 elif field == "data":
                     data_lines.append(value)
+                return "", False, False
+
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            buf = ""
+            first_text_seen = False
+            pending_cr = False
+            read_fn = getattr(resp, "read1", resp.read)
+
+            while True:
+                if should_cancel is not None and should_cancel():
+                    raise LLMStreamCancelled("Streaming request cancelled.")
+                raw_chunk = read_fn(4096)
+                eof = not raw_chunk
+                text_chunk = decoder.decode(raw_chunk, final=eof)
+                if not first_text_seen and text_chunk:
+                    first_text_seen = True
+                    if text_chunk.startswith("\ufeff"):
+                        text_chunk = text_chunk[1:]
+
+                if pending_cr:
+                    if text_chunk.startswith("\n"):
+                        text_chunk = text_chunk[1:]
+                    pending_cr = False
+
+                if text_chunk:
+                    buf += text_chunk
+                    if len(buf) > MAX_SSE_LINE_CHARS:
+                        raise LLMUpstreamError(f"Upstream {prov} SSE line exceeded maximum size.")
+
+                # Extract complete lines terminated by \r\n, \n, or bare \r (WHATWG SSE spec).
+                stop_stream = False
+                while buf:
+                    idx_n = buf.find("\n")
+                    idx_r = buf.find("\r")
+                    if idx_n == -1 and idx_r == -1:
+                        break
+                    if idx_r != -1 and (idx_n == -1 or idx_r < idx_n):
+                        if idx_r == len(buf) - 1 and not eof:
+                            # Hold trailing \r to check if next chunk starts with \n.
+                            line = buf[:idx_r]
+                            buf = ""
+                            pending_cr = True
+                        else:
+                            line = buf[:idx_r]
+                            if idx_r + 1 < len(buf) and buf[idx_r + 1] == "\n":
+                                buf = buf[idx_r + 2 :]
+                            else:
+                                buf = buf[idx_r + 1 :]
+                    else:
+                        line = buf[:idx_n]
+                        buf = buf[idx_n + 1 :]
+
+                    delta, is_done, _ = process_line(line)
+                    if delta:
+                        yield delta
+                    if is_done:
+                        stop_stream = True
+                        break
+
+                if stop_stream:
+                    break
+
+                if eof:
+                    if buf:
+                        delta, is_done, _ = process_line(buf)
+                        buf = ""
+                        if delta:
+                            yield delta
+                        if is_done:
+                            break
+                    if data_lines:
+                        if should_cancel is not None and should_cancel():
+                            raise LLMStreamCancelled("Streaming request cancelled.")
+                        delta, _ = dispatch_frame(event_name, data_lines)
+                        event_name = ""
+                        data_lines = []
+                        if delta:
+                            yield delta
+                    break
         except LLMError:
             raise
         except TimeoutError as exc:
@@ -957,13 +1060,16 @@ class LLMClient:
         user_prompt: str,
         stream: bool = False,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        clean_base = base_url.rstrip("/")
         if provider == "gemini":
+            if clean_base.lower().endswith("/v1beta"):
+                clean_base = clean_base[: -len("/v1beta")]
             model_id = model[len("models/") :] if model.startswith("models/") else model
             encoded_model = urllib.parse.quote(model_id, safe="-_.")
             if stream:
-                url = f"{base_url}/v1beta/models/{encoded_model}:streamGenerateContent?alt=sse"
+                url = f"{clean_base}/v1beta/models/{encoded_model}:streamGenerateContent?alt=sse"
             else:
-                url = f"{base_url}/v1beta/models/{encoded_model}:generateContent"
+                url = f"{clean_base}/v1beta/models/{encoded_model}:generateContent"
             headers = {
                 "x-goog-api-key": api_key,
                 "Content-Type": "application/json",
@@ -981,7 +1087,9 @@ class LLMClient:
             return url, headers, body
 
         if provider == "anthropic":
-            url = f"{base_url}/v1/messages"
+            if clean_base.lower().endswith("/v1"):
+                clean_base = clean_base[: -len("/v1")]
+            url = f"{clean_base}/v1/messages"
             headers = {
                 "x-api-key": api_key,
                 "anthropic-version": "2023-06-01",
@@ -991,7 +1099,7 @@ class LLMClient:
                 headers["Accept"] = "text/event-stream, application/json"
             body: dict[str, Any] = {
                 "model": model,
-                "max_tokens": 2048,
+                "max_tokens": 4096,
                 "temperature": 0.2,
                 "system": system_prompt,
                 "messages": [{"role": "user", "content": user_prompt}],
@@ -1001,7 +1109,9 @@ class LLMClient:
             return url, headers, body
 
         # OpenAI-compatible
-        url = f"{base_url}/v1/chat/completions"
+        if clean_base.lower().endswith("/v1"):
+            clean_base = clean_base[: -len("/v1")]
+        url = f"{clean_base}/v1/chat/completions"
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -1010,13 +1120,14 @@ class LLMClient:
             headers["Accept"] = "text/event-stream, application/json"
         body = {
             "model": model,
-            "temperature": 0.2,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if not _OPENAI_NO_TEMP_MODEL_RE.match(model.strip()):
+            body["temperature"] = 0.2
         if stream:
             body["stream"] = True
         return url, headers, body
@@ -1030,41 +1141,73 @@ class LLMClient:
         api_key: str = "",
     ) -> tuple[str, bool]:
         """Extract `(text_delta, is_done)` from one parsed upstream SSE JSON frame."""
+        if provider == "gemini" and isinstance(frame_json, list):
+            all_chunks: list[str] = []
+            done_any = False
+            for item in frame_json:
+                ch, dn = LLMClient._extract_stream_delta(provider, event_name, item, api_key=api_key)
+                if ch:
+                    all_chunks.append(ch)
+                if dn:
+                    done_any = True
+            return "".join(all_chunks), done_any
+
         if not isinstance(frame_json, dict):
             return "", False
 
-        # Upstream error payload delivered inside an SSE event
-        if event_name == "error" or frame_json.get("type") == "error" or isinstance(frame_json.get("error"), (dict, str)):
-            err_obj = frame_json.get("error")
-            if isinstance(err_obj, dict):
-                detail = str(err_obj.get("message") or json.dumps(err_obj))
+        # Upstream error payload delivered inside an SSE event (ignore empty error '' or {})
+        raw_err = frame_json.get("error")
+        has_err_obj = (isinstance(raw_err, dict) and bool(raw_err)) or (
+            isinstance(raw_err, str) and bool(raw_err.strip())
+        )
+        if event_name == "error" or frame_json.get("type") == "error" or has_err_obj:
+            if isinstance(raw_err, dict) and raw_err:
+                detail = str(raw_err.get("message") or json.dumps(raw_err))
             else:
-                detail = str(err_obj or json.dumps(frame_json))
-            safe_detail = redact_secret(detail[:500], api_key)
+                detail = str(raw_err or json.dumps(frame_json))
+            safe_detail = redact_secret(detail, api_key)[:500]
             raise LLMUpstreamError(f"Upstream {provider} stream error: {safe_detail}")
 
         if provider == "gemini":
+            prompt_fb = frame_json.get("promptFeedback")
+            if isinstance(prompt_fb, dict) and prompt_fb.get("blockReason"):
+                raise LLMUpstreamError(
+                    f"Gemini blocked prompt: {prompt_fb['blockReason']}."
+                )
             candidates = frame_json.get("candidates")
             if not isinstance(candidates, list) or not candidates:
                 return "", False
             first = candidates[0]
-            content = first.get("content") if isinstance(first, dict) else None
-            parts = content.get("parts") if isinstance(content, dict) else None
-            if not isinstance(parts, list) or not parts:
+            if not isinstance(first, dict):
                 return "", False
-            chunks = [
-                p["text"]
-                for p in parts
-                if isinstance(p, dict)
-                and not p.get("thought")
-                and isinstance(p.get("text"), str)
-            ]
+            finish_reason = str(first.get("finishReason") or "").upper()
+            content = first.get("content")
+            parts = content.get("parts") if isinstance(content, dict) else None
+            chunks = (
+                [
+                    p["text"]
+                    for p in parts
+                    if isinstance(p, dict)
+                    and not p.get("thought")
+                    and isinstance(p.get("text"), str)
+                ]
+                if isinstance(parts, list)
+                else []
+            )
+            if finish_reason in ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "MAX_TOKENS"):
+                if not chunks:
+                    raise LLMUpstreamError(f"Gemini stream terminated early ({finish_reason}).")
             return "".join(chunks), False
 
         if provider == "anthropic":
             ev_type = str(frame_json.get("type") or event_name or "").strip()
             if ev_type == "message_stop":
                 return "", True
+            if ev_type == "message_delta":
+                delta_obj = frame_json.get("delta")
+                if isinstance(delta_obj, dict) and delta_obj.get("stop_reason") == "max_tokens":
+                    raise LLMUpstreamError("Anthropic response truncated at max_tokens.")
+                return "", False
             if ev_type == "content_block_delta":
                 delta = frame_json.get("delta")
                 if (
@@ -1092,15 +1235,24 @@ class LLMClient:
         first = choices[0]
         if not isinstance(first, dict):
             return "", False
+        if first.get("finish_reason") == "length":
+            raise LLMUpstreamError("OpenAI response truncated at token length limit.")
         delta = first.get("delta")
         if isinstance(delta, dict):
+            refusal = delta.get("refusal")
+            if isinstance(refusal, str) and refusal.strip():
+                raise LLMUpstreamError(f"OpenAI model refused request: {refusal.strip()[:300]}")
             content = delta.get("content")
             if isinstance(content, str):
                 return content, False
             return "", False
         msg = first.get("message")
-        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-            return msg["content"], False
+        if isinstance(msg, dict):
+            refusal = msg.get("refusal")
+            if isinstance(refusal, str) and refusal.strip():
+                raise LLMUpstreamError(f"OpenAI model refused request: {refusal.strip()[:300]}")
+            if isinstance(msg.get("content"), str):
+                return msg["content"], False
         return "", False
 
     @staticmethod
@@ -1110,6 +1262,12 @@ class LLMClient:
             for item in wire_json:
                 if not isinstance(item, dict):
                     continue
+                if isinstance(item.get("error"), dict) and item["error"]:
+                    detail = str(item["error"].get("message") or json.dumps(item["error"]))
+                    raise LLMUpstreamError(f"Gemini error: {detail[:500]}")
+                prompt_fb = item.get("promptFeedback")
+                if isinstance(prompt_fb, dict) and prompt_fb.get("blockReason"):
+                    raise LLMUpstreamError(f"Gemini blocked prompt: {prompt_fb['blockReason']}.")
                 candidates = item.get("candidates")
                 if not isinstance(candidates, list) or not candidates:
                     continue
@@ -1125,12 +1283,19 @@ class LLMClient:
             raise LLMSchemaError(f"Expected JSON object envelope from {provider}.")
 
         if provider == "gemini":
+            prompt_fb = wire_json.get("promptFeedback")
+            if isinstance(prompt_fb, dict) and prompt_fb.get("blockReason"):
+                raise LLMUpstreamError(f"Gemini blocked prompt: {prompt_fb['blockReason']}.")
             candidates = wire_json.get("candidates")
             if not isinstance(candidates, list) or not candidates:
                 raise LLMSchemaError("Gemini response contained no candidates.")
-            content = candidates[0].get("content") if isinstance(candidates[0], dict) else None
+            first = candidates[0] if isinstance(candidates[0], dict) else {}
+            finish_reason = str(first.get("finishReason") or "").upper()
+            content = first.get("content")
             parts = content.get("parts") if isinstance(content, dict) else None
             if not isinstance(parts, list) or not parts:
+                if finish_reason in ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "MAX_TOKENS"):
+                    raise LLMUpstreamError(f"Gemini response ended with {finish_reason}.")
                 raise LLMSchemaError("Gemini candidate contained no text parts.")
             chunks = [
                 p["text"]
@@ -1140,6 +1305,8 @@ class LLMClient:
             return "".join(chunks)
 
         if provider == "anthropic":
+            if wire_json.get("stop_reason") == "max_tokens":
+                raise LLMUpstreamError("Anthropic response truncated at max_tokens.")
             content_blocks = wire_json.get("content")
             if not isinstance(content_blocks, list) or not content_blocks:
                 raise LLMSchemaError("Anthropic response contained no content blocks.")
@@ -1156,7 +1323,12 @@ class LLMClient:
         choices = wire_json.get("choices")
         if not isinstance(choices, list) or not choices:
             raise LLMSchemaError("OpenAI response contained no choices.")
-        msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        if first.get("finish_reason") == "length":
+            raise LLMUpstreamError("OpenAI response truncated at token length limit.")
+        msg = first.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("refusal"), str) and msg["refusal"].strip():
+            raise LLMUpstreamError(f"OpenAI model refused request: {msg['refusal'].strip()[:300]}")
         content = msg.get("content") if isinstance(msg, dict) else None
         if not isinstance(content, str):
             raise LLMSchemaError("OpenAI choice message contained no string content.")

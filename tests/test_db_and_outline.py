@@ -1323,7 +1323,7 @@ Putnam (1967, p. 242) leverages tilted hyperplanes to deduce eternalism. Stein (
 
             upgraded = Database(v2_path)
             self.assertEqual(upgraded.get_schema_version(), SCHEMA_VERSION)
-            self.assertEqual(SCHEMA_VERSION, 3)
+            self.assertGreaterEqual(SCHEMA_VERSION, 3)
             self.assertEqual(stat.S_IMODE(v2_path.stat().st_mode), 0o600)
 
             # Backfilled quote_checked_at from quote_verified_at, preserved coach_seq & over_budget_part_count

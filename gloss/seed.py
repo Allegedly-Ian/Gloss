@@ -1160,6 +1160,8 @@ def list_templates() -> list[dict[str, Any]]:
 
 def normalize_template_id(template_id: str | None = None) -> str:
     """Normalize built-in template slugs across hyphen and underscore forms."""
+    if template_id is not None and not isinstance(template_id, str):
+        raise ValidationError("'template' must be a string.")
     raw = (template_id or "").strip().lower()
     if not raw:
         return DEFAULT_TEMPLATE_ID
@@ -1186,7 +1188,5 @@ def seed_sample_paper(db: "Database", template_id: str | None = None) -> dict[st
 
 
 def ensure_seeded(db: "Database") -> dict[str, Any] | None:
-    """Seed the default sample philosophy outline if the database currently has zero papers."""
-    if db.count_papers() == 0:
-        return seed_sample_paper(db, template_id=DEFAULT_TEMPLATE_ID)
-    return None
+    """Atomically seed the default sample philosophy outline if the database has zero papers."""
+    return db.seed_paper_if_empty(get_template_tree(DEFAULT_TEMPLATE_ID))
