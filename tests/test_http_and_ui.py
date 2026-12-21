@@ -723,7 +723,10 @@ class HTTPAndUIContractTests(unittest.TestCase):
         self.assertIn("data-focus-rollup", editor_js)
         self.assertIn("stepFocusedPart", editor_js)
         self.assertIn("togglePartExample", editor_js)
-        self.assertGreaterEqual(editor_js.count("await flushPendingAutosaves();"), 22)
+        self.assertIn("evaluate-paragraph-rollup", editor_js)
+        self.assertIn("api.evaluateParagraphRollup", editor_js)
+        self.assertIn("payload.split_at = cursorPos", editor_js)
+        self.assertGreaterEqual(editor_js.count("await flushPendingAutosaves();"), 23)
 
         self.assertIn("openLibrarySuggestionsForPart", library_js)
         self.assertIn("openLibraryVerifyQuote", library_js)
@@ -751,6 +754,8 @@ class HTTPAndUIContractTests(unittest.TestCase):
         self.assertIn(".readiness-filter-panel", app_css)
         self.assertIn(".focus-context-header", app_css)
         self.assertIn(".outline-pane.focus-mode-active", app_css)
+        self.assertIn(".rollup-eval-btn", app_css)
+        self.assertIn(".rollup-ai-summary", app_css)
 
         # Verify balanced brackets/braces/parens/quotes/template-literals across every JS file
         for p in sorted(js_dir.glob("*.js")):
@@ -1189,6 +1194,46 @@ class HTTPAndUIContractTests(unittest.TestCase):
 
             bad_exp_st, _, _ = srv.request("GET", f"/api/papers/{paper_id}/export?format=markdown&mode=bogus")
             self.assertEqual(bad_exp_st, 400)
+
+            # 5. Template hyphen slugs, POST /api/papers/from-template, and mode=manuscript export alias
+            for slug, expected_id in (
+                ("hole-argument", "hole_argument"),
+                ("newtons-bucket", "newtons_bucket"),
+                ("relativity-eternalism", "relativity_eternalism"),
+            ):
+                ft_st, ft_paper = srv.request_json(
+                    "POST", "/api/papers/from-template", {"template": slug}
+                )
+                self.assertEqual(ft_st, 201)
+                self.assertEqual(ft_paper["template_id"], expected_id)
+                self.assertEqual(ft_paper["part_count"], 18)
+
+            self.assertEqual(
+                srv.request_json("POST", "/api/papers/from-template", {"template": "bogus-tpl"})[0],
+                400,
+            )
+            self.assertEqual(srv.request_json("GET", "/api/papers/from-template")[0], 405)
+            self.assertEqual(srv.request_json("GET", "/api/papers/sample")[0], 405)
+
+            clean_md_st, _, clean_md_bytes = srv.request(
+                "GET", f"/api/papers/{paper_id}/export?format=markdown&mode=clean"
+            )
+            ms_md_st, ms_md_hdrs, ms_md_bytes = srv.request(
+                "GET", f"/api/papers/{paper_id}/export?format=markdown&mode=manuscript"
+            )
+            self.assertEqual((clean_md_st, ms_md_st), (200, 200))
+            self.assertEqual(ms_md_bytes, clean_md_bytes)
+            self.assertNotIn("-annotated.md", ms_md_hdrs["content-disposition"])
+
+            clean_tex_st, _, clean_tex_bytes = srv.request(
+                "GET", f"/api/papers/{paper_id}/export?format=latex&mode=clean"
+            )
+            ms_tex_st, ms_tex_hdrs, ms_tex_bytes = srv.request(
+                "GET", f"/api/papers/{paper_id}/export?format=latex&mode=manuscript"
+            )
+            self.assertEqual((clean_tex_st, ms_tex_st), (200, 200))
+            self.assertEqual(ms_tex_bytes, clean_tex_bytes)
+            self.assertNotIn("-annotated.tex", ms_tex_hdrs["content-disposition"])
 
     def test_http_suggest_readings_and_verify_quotes_endpoints_and_error_contracts(self) -> None:
         with (

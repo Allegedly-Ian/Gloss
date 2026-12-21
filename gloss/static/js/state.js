@@ -323,6 +323,10 @@ export function updateParagraphRollupInState(paragraphId, serverRollup = null) {
           serverRollup && typeof serverRollup === "object"
             ? serverRollup
             : computeParagraphJobRollup(para.parts || []);
+        para.rollup = para.job_rollup;
+        if (!serverRollup && para.rollup_feedback) {
+          para.rollup_stale = true;
+        }
         return para.job_rollup;
       }
     }

@@ -290,6 +290,36 @@ class ConfigStore:
             settings = self._load_stored_settings_unlocked()
             return bool(settings["scheduler_enabled"]), int(settings["scheduler_interval_seconds"])
 
+    def redact_all_secrets(self, text: str) -> str:
+        """Scrub all stored API keys and PDF Library credentials from an outbound error string."""
+        if not text:
+            return ""
+        with self._lock:
+            secrets_data = self._read_secrets_unlocked()
+        candidates: list[str] = []
+        api_keys = secrets_data.get("api_keys")
+        if isinstance(api_keys, dict):
+            for val in api_keys.values():
+                if isinstance(val, str) and len(val) >= 3:
+                    candidates.append(val)
+        for key in ("library_password", "library_bearer_token"):
+            val = secrets_data.get(key)
+            if isinstance(val, str) and len(val) >= 3:
+                candidates.append(val)
+        oauth_sessions = secrets_data.get("oauth_sessions")
+        if isinstance(oauth_sessions, dict):
+            for sess in oauth_sessions.values():
+                if not isinstance(sess, dict):
+                    continue
+                for tok_key in ("access_token", "refresh_token", "client_secret"):
+                    val = sess.get(tok_key)
+                    if isinstance(val, str) and len(val) >= 3:
+                        candidates.append(val)
+        cleaned = text
+        for secret in sorted(set(candidates), key=len, reverse=True):
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+        return cleaned
+
     def get_public_settings(self) -> dict[str, Any]:
         """Return settings dictionary safe for `GET /api/settings` with all secrets masked."""
         with self._lock:

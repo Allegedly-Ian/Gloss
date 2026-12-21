@@ -2634,10 +2634,38 @@ body {
   margin: 0;
 }
 
+.rollup-eval-btn {
+  font-size: 11px;
+  padding: 2px 7px;
+  border: 1px solid var(--border-medium);
+  border-radius: var(--radius-sm);
+  margin-left: 6px;
+}
+
+.rollup-ai-summary {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-light);
+  font-size: 12px;
+  color: var(--ink-primary);
+  line-height: 1.45;
+}
+
+.rollup-ai-coherence {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.rollup-stale-tag {
+  font-size: 11px;
+  color: var(--grade-yellow);
+  font-style: italic;
+}
+
 .outline-pane.focus-mode-active .paper-header-card,
 .outline-pane.focus-mode-active .section-card:not(.focus-ancestor),
 .outline-pane.focus-mode-active .paragraph-card:not(.focus-ancestor),
-.outline-pane.focus-mode-active .part-card:not(.focus-target),
 .outline-pane.focus-mode-active .section-card.focus-ancestor > .section-header,
 .outline-pane.focus-mode-active .section-card.focus-ancestor > .job-row,
 .outline-pane.focus-mode-active .section-card.focus-ancestor > .section-add-para-row,
@@ -2646,6 +2674,15 @@ body {
 .outline-pane.focus-mode-active .paragraph-card.focus-ancestor > .paragraph-rollup,
 .outline-pane.focus-mode-active .outline-editor-root > .paper-append-sec-row {
   display: none;
+}
+
+.outline-pane.focus-mode-active .paragraph-card.focus-ancestor > .part-card:not(.focus-target) {
+  opacity: 0.34;
+  transition: opacity 0.15s ease;
+}
+
+.outline-pane.focus-mode-active .paragraph-card.focus-ancestor > .part-card:not(.focus-target):hover {
+  opacity: 0.78;
 }
 
 .outline-pane.focus-mode-active .section-card.focus-ancestor,

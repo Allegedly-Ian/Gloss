@@ -210,12 +210,19 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             {"Cache-Control": "no-store"},
         )
 
+    def _redact_text(self, message: str) -> str:
+        try:
+            return self.server.app.config.redact_all_secrets(message)
+        except Exception:
+            return message
+
     def _send_error_json(self, status: int, message: str, code: str = "error") -> None:
-        self._send_json(status, {"error": message, "code": code})
+        self._send_json(status, {"error": self._redact_text(message), "code": code})
 
     def _send_sse_stream(self, events: Any) -> None:
         """Stream flushed Server-Sent Events over HTTP/1.0 without `Content-Length`."""
         self.close_connection = True
+        headers_sent = False
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -225,17 +232,39 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.flush()
+            headers_sent = True
 
             for event_name, payload in events:
+                out_payload = payload
+                if event_name == "error" and isinstance(payload, dict) and isinstance(payload.get("error"), str):
+                    out_payload = {**payload, "error": self._redact_text(payload["error"])}
                 frame = (
                     f"event: {event_name}\n"
-                    f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    f"data: {json.dumps(out_payload, ensure_ascii=False)}\n\n"
                 ).encode("utf-8")
                 self.wfile.write(frame)
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             # Client closed the stream mid-flight (e.g., AbortController during rapid typing).
             pass
+        except Exception as exc:
+            if not headers_sent:
+                raise
+            # Never let post-header exceptions fall through to `_send_error_json`.
+            err_payload = {
+                "error": self._redact_text(str(exc)),
+                "code": getattr(exc, "code", "internal_error"),
+                "status": getattr(exc, "status_code", 500),
+            }
+            try:
+                frame = (
+                    "event: error\n"
+                    f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                ).encode("utf-8")
+                self.wfile.write(frame)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
         finally:
             close_fn = getattr(events, "close", None)
             if callable(close_fn):
@@ -393,9 +422,29 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
             return
 
-        if path == "/api/papers/sample" and method == "POST":
+        if path == "/api/papers/sample":
+            if method != "POST":
+                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+                return
             body = self._read_json_body(allow_empty=True)
             raw_tpl = body.get("template") if "template" in body else body.get("template_id")
+            if raw_tpl is not None and not isinstance(raw_tpl, str):
+                raise ValidationError("'template' must be a string.")
+            paper = seed_sample_paper(app.db, template_id=raw_tpl)
+            self._send_json(201, paper)
+            return
+
+        if path == "/api/papers/from-template":
+            if method != "POST":
+                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+                return
+            body = self._read_json_body(allow_empty=True)
+            if "template" in body:
+                raw_tpl = body.get("template")
+            elif "template_id" in body:
+                raw_tpl = body.get("template_id")
+            else:
+                raw_tpl = body.get("slug")
             if raw_tpl is not None and not isinstance(raw_tpl, str):
                 raise ValidationError("'template' must be a string.")
             paper = seed_sample_paper(app.db, template_id=raw_tpl)
@@ -812,24 +861,6 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             self._send_json(201, res)
             return
 
-        m = re.fullmatch(r"/api/parts/(\d+)/coach", path)
-        if m:
-            if method != "POST":
-                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
-                return
-            part_id = int(m.group(1))
-            body = self._read_json_body(allow_empty=True)
-            draft_text = body["draft_text"] if "draft_text" in body else None
-            if draft_text is not None and not isinstance(draft_text, str):
-                raise ValidationError("'draft_text' must be a string or null.")
-            raw_seq = body.get("seq")
-            if isinstance(raw_seq, bool):
-                raise ValidationError("'seq' must be an integer.")
-            seq = int(raw_seq) if raw_seq is not None else None
-            res = app.coach.coach_part(part_id, draft_text=draft_text, seq=seq)
-            self._send_json(200, res)
-            return
-
         m = re.fullmatch(r"/api/parts/(\d+)/coach/stream", path)
         if m:
             if method != "POST":
@@ -847,6 +878,24 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             # Validates part existence (404) & fast slot config (400) before sending SSE headers.
             stream = app.coach.stream_coach_part(part_id, draft_text=draft_text, seq=seq)
             self._send_sse_stream(stream)
+            return
+
+        m = re.fullmatch(r"/api/parts/(\d+)/coach", path)
+        if m:
+            if method != "POST":
+                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+                return
+            part_id = int(m.group(1))
+            body = self._read_json_body(allow_empty=True)
+            draft_text = body["draft_text"] if "draft_text" in body else None
+            if draft_text is not None and not isinstance(draft_text, str):
+                raise ValidationError("'draft_text' must be a string or null.")
+            raw_seq = body.get("seq")
+            if isinstance(raw_seq, bool):
+                raise ValidationError("'seq' must be an integer.")
+            seq = int(raw_seq) if raw_seq is not None else None
+            res = app.coach.coach_part(part_id, draft_text=draft_text, seq=seq)
+            self._send_json(200, res)
             return
 
         m = re.fullmatch(r"/api/parts/(\d+)/generate-example", path)

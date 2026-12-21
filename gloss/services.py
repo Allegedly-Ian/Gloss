@@ -433,7 +433,7 @@ class CoachService:
                 {
                     "part_id": part_id,
                     "seq": effective_seq,
-                    "error": str(exc),
+                    "error": self._config.redact_all_secrets(str(exc)),
                     "code": exc.code,
                     "status": exc.status_code,
                 },
@@ -444,7 +444,7 @@ class CoachService:
                 {
                     "part_id": part_id,
                     "seq": effective_seq,
-                    "error": str(exc),
+                    "error": self._config.redact_all_secrets(str(exc)),
                     "code": "not_found",
                     "status": 404,
                 },
@@ -455,7 +455,7 @@ class CoachService:
                 {
                     "part_id": part_id,
                     "seq": effective_seq,
-                    "error": str(exc),
+                    "error": self._config.redact_all_secrets(str(exc)),
                     "code": "internal_error",
                     "status": 500,
                 },

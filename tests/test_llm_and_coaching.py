@@ -1557,6 +1557,82 @@ class LLMAndCoachingTests(unittest.TestCase):
             self.assertTrue(mid_res["rollup_stale"])
             self.assertNotEqual(mid_res["rollup_hash"], mid_res["current_rollup_hash"])
 
+    def test_sse_post_header_exception_never_falls_through_and_redacts_all_secrets(self) -> None:
+        api_secret = "sk-ultra-secret-openai-9999"
+        lib_pw = "super-secret-lib-pw-8888"
+        lib_tok = "bearer-secret-lib-tok-7777"
+
+        with RunningGlossServer(enable_scheduler=False, seed_if_empty=True) as srv:
+            srv.request_json(
+                "PUT",
+                "/api/settings",
+                {
+                    "fast": {"provider": "openai", "model": "gpt-4.1-mini"},
+                    "api_keys": {"openai": api_secret},
+                    "library_url": "https://library.example.org",
+                    "library_password": lib_pw,
+                    "library_bearer_token": lib_tok,
+                },
+            )
+            _, papers = srv.request_json("GET", "/api/papers")
+            paper_id = papers["papers"][0]["id"]
+            _, paper = srv.request_json("GET", f"/api/papers/{paper_id}")
+            part_id = paper["sections"][0]["paragraphs"][0]["parts"][0]["id"]
+
+            orig_stream = srv.app.coach.stream_coach_part
+
+            def exploding_stream(pid: int, **kwargs: Any) -> Any:
+                def _gen() -> Any:
+                    yield ("meta", {"part_id": pid, "seq": 1, "phase": "start"})
+                    raise RuntimeError(
+                        f"Exploded with {api_secret} and {lib_pw} and {lib_tok}"
+                    )
+
+                return _gen()
+
+            srv.app.coach.stream_coach_part = exploding_stream  # type: ignore[assignment]
+            try:
+                st, hdrs, resp = srv.open_sse(
+                    "POST",
+                    f"/api/parts/{part_id}/coach/stream",
+                    {"draft_text": "Trigger post-header exception.", "seq": 1},
+                )
+                try:
+                    self.assertEqual(st, 200)
+                    self.assertIn("text/event-stream", hdrs.get("content-type", ""))
+                    raw_body = resp.read().decode("utf-8")
+                finally:
+                    resp.close()
+            finally:
+                srv.app.coach.stream_coach_part = orig_stream  # type: ignore[assignment]
+
+            # Must NOT contain a second HTTP status line or raw secrets; must emit redacted SSE error frame.
+            self.assertNotIn("HTTP/1.", raw_body)
+            self.assertNotIn(api_secret, raw_body)
+            self.assertNotIn(lib_pw, raw_body)
+            self.assertNotIn(lib_tok, raw_body)
+            self.assertIn("event: meta", raw_body)
+            self.assertIn("event: error", raw_body)
+            self.assertIn("[REDACTED]", raw_body)
+
+            # Verify HTTP JSON error responses also scrub all configured secrets.
+            orig_get_part = srv.app.db.get_part
+
+            def exploding_get_part(pid: int) -> Any:
+                raise RuntimeError(f"DB leaked {api_secret} / {lib_pw} / {lib_tok}")
+
+            srv.app.db.get_part = exploding_get_part  # type: ignore[assignment]
+            try:
+                err_st, err_body = srv.request_json("GET", f"/api/parts/{part_id}")
+            finally:
+                srv.app.db.get_part = orig_get_part  # type: ignore[assignment]
+            self.assertEqual(err_st, 500)
+            serialized = json.dumps(err_body)
+            self.assertNotIn(api_secret, serialized)
+            self.assertNotIn(lib_pw, serialized)
+            self.assertNotIn(lib_tok, serialized)
+            self.assertIn("[REDACTED]", serialized)
+
 
 if __name__ == "__main__":
     unittest.main()

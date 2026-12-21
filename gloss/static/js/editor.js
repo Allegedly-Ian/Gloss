@@ -310,9 +310,9 @@ export function setFocusedPart(partId, { updateFocusDom = true } = {}) {
 
   if (changed) {
     renderReadinessFilterPanel();
-  }
-  if (state.focusMode && updateFocusDom) {
-    applyFocusModeDom();
+    if (state.focusMode && updateFocusDom) {
+      applyFocusModeDom();
+    }
   }
 }
 
@@ -603,6 +603,21 @@ function renderParagraphRollupInner(para) {
     ? `<div class="rollup-next-gap"><strong>Next gap:</strong> ${escapeHtml(nextGap)}</div>`
     : "";
 
+  const aiFb = para.rollup_feedback && typeof para.rollup_feedback === "object" ? para.rollup_feedback : null;
+  const aiStaleTag =
+    aiFb && para.rollup_stale ? `<span class="rollup-stale-tag">(edited)</span>` : "";
+  const aiSummaryHtml = aiFb
+    ? `<div class="rollup-ai-summary">
+        <strong>Rollup synthesis:</strong> ${escapeHtml(aiFb.summary || "")} ${aiStaleTag}
+        ${
+          aiFb.coherence_note
+            ? `<div class="rollup-ai-coherence">${escapeHtml(aiFb.coherence_note)}</div>`
+            : ""
+        }
+      </div>`
+    : "";
+  const evalBtnLabel = aiFb ? (para.rollup_stale ? "Re-check Rollup" : "Refresh Rollup") : "Check Rollup";
+
   return `
     <div class="rollup-header">
       <div class="rollup-title">
@@ -614,6 +629,13 @@ function renderParagraphRollupInner(para) {
       <div class="rollup-meta">
         <span>${satisfied}/${total} satisfied &middot; ${drafted}/${total} drafted</span>
         ${overHtml}
+        <button
+          class="btn btn-ghost rollup-eval-btn"
+          type="button"
+          data-action="evaluate-paragraph-rollup"
+          data-paragraph-id="${para.id}"
+          title="Synthesize Paragraph job fulfillment across all Parts"
+        >${evalBtnLabel}</button>
       </div>
     </div>
     <div class="rollup-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${
@@ -624,6 +646,7 @@ function renderParagraphRollupInner(para) {
       <div class="rollup-seg rollup-seg-uncoached" style="width: ${uncPct.toFixed(1)}%"></div>
     </div>
     ${gapHtml}
+    ${aiSummaryHtml}
   `;
 }
 
@@ -2097,6 +2120,64 @@ function scheduleDebouncedCoach(partId, draftText, immediate = false) {
   state.partCoachTimers.set(partId, timer);
 }
 
+async function runParagraphRollupEvaluation(paragraphId, triggerBtn = null) {
+  const paper = state.currentPaper;
+  if (!paper) return;
+  let targetPara = null;
+  for (const sec of paper.sections || []) {
+    const found = (sec.paragraphs || []).find((p) => p.id === paragraphId);
+    if (found) {
+      targetPara = found;
+      break;
+    }
+  }
+  if (!targetPara) return;
+
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "Checking…";
+  }
+  try {
+    await flushPendingAutosaves();
+    const res = await api.evaluateParagraphRollup(paragraphId, { mode: "auto" });
+    if (res.rollup || res.job_rollup) {
+      updateParagraphRollupInState(paragraphId, res.rollup || res.job_rollup);
+    }
+    if (res.rollup_feedback !== undefined) {
+      targetPara.rollup_feedback = res.rollup_feedback;
+    }
+    if (res.rollup_hash !== undefined) {
+      targetPara.rollup_hash = res.rollup_hash;
+    }
+    if (res.current_rollup_hash !== undefined) {
+      targetPara.current_rollup_hash = res.current_rollup_hash;
+    }
+    if (typeof res.rollup_stale === "boolean") {
+      targetPara.rollup_stale = res.rollup_stale;
+    }
+    if (res.rollup_checked_at !== undefined) {
+      targetPara.rollup_checked_at = res.rollup_checked_at;
+    }
+    const rollupEl = document.querySelector(`[data-paragraph-rollup="${paragraphId}"]`);
+    if (rollupEl) rollupEl.innerHTML = renderParagraphRollupInner(targetPara);
+    const focusRollupEl = document.querySelector(`[data-focus-rollup="${paragraphId}"]`);
+    if (focusRollupEl) focusRollupEl.innerHTML = renderParagraphRollupInner(targetPara);
+    if (res.warning) {
+      showToast(res.warning, "info");
+    } else if (res.cached) {
+      showToast("Paragraph rollup is already up to date.", "info");
+    } else {
+      showToast("Updated Paragraph job-fulfillment rollup.", "success");
+    }
+  } catch (err) {
+    showToast(`Paragraph rollup failed: ${err.message}`, "error");
+    const rollupEl = document.querySelector(`[data-paragraph-rollup="${paragraphId}"]`);
+    if (rollupEl) rollupEl.innerHTML = renderParagraphRollupInner(targetPara);
+    const focusRollupEl = document.querySelector(`[data-focus-rollup="${paragraphId}"]`);
+    if (focusRollupEl) focusRollupEl.innerHTML = renderParagraphRollupInner(targetPara);
+  }
+}
+
 export function attachEditorEvents() {
   const root = document.getElementById("outline-editor-root");
   const nav = document.getElementById("navigator-tree");
@@ -2118,7 +2199,12 @@ export function attachEditorEvents() {
   }
 
   if (focusHeader) {
-    focusHeader.addEventListener("click", (ev) => {
+    focusHeader.addEventListener("click", async (ev) => {
+      const rollupBtn = ev.target.closest('[data-action="evaluate-paragraph-rollup"]');
+      if (rollupBtn) {
+        await runParagraphRollupEvaluation(Number(rollupBtn.dataset.paragraphId), rollupBtn);
+        return;
+      }
       const navBtn = ev.target.closest("[data-focus-nav]");
       if (navBtn) {
         stepFocusedPart(navBtn.dataset.focusNav === "prev" ? -1 : 1);
@@ -2165,7 +2251,7 @@ export function attachEditorEvents() {
   root.addEventListener("focusin", (ev) => {
     const card = ev.target.closest?.("[data-part-id]");
     if (card && card.dataset.partId) {
-      setFocusedPart(Number(card.dataset.partId), { updateFocusDom: false });
+      setFocusedPart(Number(card.dataset.partId), { updateFocusDom: true });
     }
   });
 
@@ -2227,6 +2313,9 @@ export function attachEditorEvents() {
         const para = (sec.paragraphs || []).find((p) => p.id === paragraphId);
         if (para) {
           para.job = target.value;
+          updateParagraphRollupInState(paragraphId);
+          const rollupEl = document.querySelector(`[data-paragraph-rollup="${paragraphId}"]`);
+          if (rollupEl) rollupEl.innerHTML = renderParagraphRollupInner(para);
           renderNavigatorRail();
           renderManuscriptPreview();
           if (state.focusMode) renderFocusContextHeader();
@@ -2327,6 +2416,12 @@ export function attachEditorEvents() {
         return;
       }
 
+      if (action === "evaluate-paragraph-rollup") {
+        const paragraphId = Number(btn.dataset.paragraphId);
+        await runParagraphRollupEvaluation(paragraphId, btn);
+        return;
+      }
+
       if (action === "split-part") {
         const partId = Number(btn.dataset.partId);
         const found = findPartInPaper(state.currentPaper, partId);
@@ -2336,11 +2431,9 @@ export function attachEditorEvents() {
         const payload = {};
         if (found && draftEl) {
           const val = draftEl.value || "";
-          const sentCount = countAcademicSentences(val);
           const cursorPos =
             typeof draftEl.selectionStart === "number" ? draftEl.selectionStart : 0;
           if (
-            sentCount < 2 &&
             cursorPos > 0 &&
             cursorPos < val.length &&
             val.slice(0, cursorPos).trim() &&

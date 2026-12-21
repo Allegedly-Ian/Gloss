@@ -432,6 +432,10 @@ class Database:
                     "UPDATE parts SET quote_checked_at = quote_verified_at "
                     "WHERE quote_checked_at IS NULL AND quote_verified_at IS NOT NULL;"
                 )
+                conn.execute(
+                    "UPDATE parts SET quote_verified_at = quote_checked_at "
+                    "WHERE quote_verified_at IS NULL AND quote_checked_at IS NOT NULL;"
+                )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
             conn.execute("COMMIT;")
         except BaseException:

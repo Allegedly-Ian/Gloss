@@ -1385,6 +1385,139 @@ Putnam (1967, p. 242) leverages tilted hyperplanes to deduce eternalism. Stein (
             with self.assertRaises(NotFoundError):
                 upgraded.save_paragraph_rollup(999999, ai_fb, "h")
 
+    def test_fresh_and_upgraded_wave1_schemas_match_template_slugs_and_export_aliases(self) -> None:
+        """Verify fresh vs upgraded Wave-1 DB schemas match, quote timestamps clear, and aliases work."""
+        wave1_sql = """
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE papers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+            thesis TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE sections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            title TEXT NOT NULL, job TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE paragraphs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            section_id INTEGER NOT NULL REFERENCES sections(id) ON DELETE CASCADE,
+            job TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE parts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paragraph_id INTEGER NOT NULL REFERENCES paragraphs(id) ON DELETE CASCADE,
+            job TEXT NOT NULL DEFAULT '', example_text TEXT NOT NULL DEFAULT '',
+            draft_text TEXT NOT NULL DEFAULT '', sentence_count INTEGER NOT NULL DEFAULT 0,
+            position INTEGER NOT NULL,
+            accuracy_status TEXT NOT NULL DEFAULT 'ungraded',
+            accuracy_summary TEXT NOT NULL DEFAULT '', accuracy_rationale TEXT NOT NULL DEFAULT '',
+            accuracy_citations TEXT NOT NULL DEFAULT '[]', quote_verifications TEXT NOT NULL DEFAULT '[]',
+            accuracy_checked_at TEXT, last_graded_hash TEXT NOT NULL DEFAULT '',
+            coach_feedback TEXT, coach_seq INTEGER NOT NULL DEFAULT 0, coach_checked_at TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE readings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            scope_type TEXT NOT NULL, scope_id INTEGER NOT NULL, doc_id TEXT NOT NULL,
+            doc_title TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, locator TEXT NOT NULL DEFAULT '',
+            query_params TEXT NOT NULL DEFAULT '{}', content_text TEXT NOT NULL DEFAULT '',
+            fetched_at TEXT NOT NULL
+        );
+        CREATE TABLE evaluation_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            part_id INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE,
+            graded_hash TEXT NOT NULL, draft_snapshot TEXT NOT NULL, job_snapshot TEXT NOT NULL,
+            provider TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL,
+            summary TEXT NOT NULL, rationale TEXT NOT NULL,
+            citations_json TEXT NOT NULL DEFAULT '[]', quote_verifications_json TEXT NOT NULL DEFAULT '[]',
+            trigger_source TEXT NOT NULL DEFAULT 'manual', created_at TEXT NOT NULL
+        );
+        """
+        tables = (
+            "settings",
+            "papers",
+            "sections",
+            "paragraphs",
+            "parts",
+            "readings",
+            "evaluation_runs",
+        )
+        with tempfile.TemporaryDirectory(prefix="gloss-schema-sync-") as tmpdir:
+            w1_path = Path(tmpdir) / "wave1.db"
+            fresh_path = Path(tmpdir) / "fresh.db"
+            conn = sqlite3.connect(str(w1_path))
+            try:
+                conn.executescript(wave1_sql)
+                conn.commit()
+            finally:
+                conn.close()
+
+            upgraded_db = Database(w1_path)
+            fresh_db = Database(fresh_path)
+            self.assertEqual(upgraded_db.get_schema_version(), fresh_db.get_schema_version())
+
+            for tbl in tables:
+                with upgraded_db.read_conn() as uconn, fresh_db.read_conn() as fconn:
+                    u_cols = {str(r["name"]) for r in uconn.execute(f"PRAGMA table_info({tbl});").fetchall()}
+                    f_cols = {str(r["name"]) for r in fconn.execute(f"PRAGMA table_info({tbl});").fetchall()}
+                self.assertEqual(u_cols, f_cols, f"Column mismatch on table '{tbl}'")
+
+            # Verify quote_verified_at & quote_checked_at clear on empty draft in update_part and prepare_coach_request
+            paper = fresh_db.create_paper(title="Clear Test", init_structure=True)
+            part_id = paper["sections"][0]["paragraphs"][0]["parts"][0]["id"]
+            fresh_db.update_part(part_id, draft_text='A "sufficiently long philosophical quotation here."')
+            stale, saved_pt = fresh_db.save_part_quote_verifications(
+                part_id,
+                expected_draft_text='A "sufficiently long philosophical quotation here."',
+                quote_verifications=[{"quote": "sufficiently long philosophical quotation here.", "best_match": "exact"}],
+            )
+            self.assertFalse(stale)
+            self.assertIsNotNone(saved_pt["quote_verified_at"])
+            self.assertIsNotNone(saved_pt["quote_checked_at"])
+
+            cleared_upd = fresh_db.update_part(part_id, draft_text="   ")
+            self.assertIsNone(cleared_upd["quote_verified_at"])
+            self.assertIsNone(cleared_upd["quote_checked_at"])
+            self.assertEqual(cleared_upd["quote_verifications"], [])
+
+            fresh_db.update_part(part_id, draft_text='Another "sufficiently long philosophical quotation here."')
+            fresh_db.save_part_quote_verifications(
+                part_id,
+                expected_draft_text='Another "sufficiently long philosophical quotation here."',
+                quote_verifications=[{"quote": "sufficiently long philosophical quotation here.", "best_match": "exact"}],
+            )
+            is_stale, _, ctx = fresh_db.prepare_coach_request(part_id, draft_text="", seq=None)
+            self.assertFalse(is_stale)
+            self.assertIsNone(ctx["part"]["quote_verified_at"])
+            self.assertIsNone(ctx["part"]["quote_checked_at"])
+            self.assertEqual(ctx["part"]["quote_verifications"], [])
+
+            # Hyphenated template slugs normalize identically to underscore IDs
+            for hyphen_slug, canon_id in (
+                ("hole-argument", "hole_argument"),
+                ("newtons-bucket", "newtons_bucket"),
+                ("relativity-eternalism", "relativity_eternalism"),
+            ):
+                created = seed_sample_paper(fresh_db, template_id=hyphen_slug)
+                self.assertEqual(created["template_id"], canon_id)
+                self.assertEqual(created["part_count"], 18)
+
+            # Export mode="manuscript" is an exact alias for mode="clean"
+            sample_tree = seed_sample_paper(fresh_db, template_id="hole-argument")
+            self.assertEqual(
+                render_paper_markdown(sample_tree, mode="manuscript"),
+                render_paper_markdown(sample_tree, mode="clean"),
+            )
+            self.assertEqual(
+                render_paper_latex(sample_tree, mode="manuscript"),
+                render_paper_latex(sample_tree, mode="clean"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

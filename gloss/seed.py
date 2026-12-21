@@ -1143,6 +1143,7 @@ def list_templates() -> list[dict[str, Any]]:
         items.append(
             {
                 "id": tpl_id,
+                "slug": tpl_id.replace("_", "-"),
                 "name": entry["name"],
                 "subtitle": entry["subtitle"],
                 "description": entry["description"],
@@ -1157,14 +1158,23 @@ def list_templates() -> list[dict[str, Any]]:
     return items
 
 
-def get_template_tree(template_id: str | None = None) -> dict[str, Any]:
-    """Return a deep copy of the requested built-in template tree, or raise ValidationError."""
-    resolved = (template_id or DEFAULT_TEMPLATE_ID).strip().lower()
+def normalize_template_id(template_id: str | None = None) -> str:
+    """Normalize built-in template slugs across hyphen and underscore forms."""
+    raw = (template_id or "").strip().lower()
+    if not raw:
+        return DEFAULT_TEMPLATE_ID
+    resolved = raw.replace("-", "_")
     if resolved not in PAPER_TEMPLATES:
         available = ", ".join(PAPER_TEMPLATES.keys())
         raise ValidationError(
             f"Unknown template '{template_id}'. Available templates: {available}."
         )
+    return resolved
+
+
+def get_template_tree(template_id: str | None = None) -> dict[str, Any]:
+    """Return a deep copy of the requested built-in template tree, or raise ValidationError."""
+    resolved = normalize_template_id(template_id)
     tree = copy.deepcopy(PAPER_TEMPLATES[resolved]["tree"])
     tree["template_id"] = resolved
     return tree

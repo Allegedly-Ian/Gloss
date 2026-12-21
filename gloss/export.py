@@ -71,8 +71,12 @@ def strip_leading_section_number(title: str) -> str:
 
 def _validate_export_mode(mode: str) -> str:
     norm = (mode or "clean").strip().lower()
+    if norm == "manuscript":
+        return "clean"
     if norm not in ("clean", "annotated"):
-        raise ValidationError(f"Unsupported export mode '{mode}'. Expected 'clean' or 'annotated'.")
+        raise ValidationError(
+            f"Unsupported export mode '{mode}'. Expected 'clean', 'manuscript', or 'annotated'."
+        )
     return norm
 
 
