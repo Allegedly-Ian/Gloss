@@ -45,8 +45,10 @@ _LATEX_SPECIAL_RE = re.compile(
     r'([\\{}&%$#_~^`\u2212\u201c\u201d\u2018\u2019\u2014\u2013\u2026"])'
 )
 
-_BARE_SINGLE_PAGE_RE = re.compile(r"^\d+$")
-_BARE_PAGE_RANGE_RE = re.compile(r"^(\d+)\s*[-\u2013\u2014]\s*(\d+)$")
+_BARE_SINGLE_PAGE_RE = re.compile(r"^(printed\s+)?(\d+)$", re.IGNORECASE)
+_BARE_PAGE_RANGE_RE = re.compile(
+    r"^(printed\s+)?(\d+)\s*[-\u2013\u2014]\s*(\d+)$", re.IGNORECASE
+)
 _DUP_PAGE_RANGE_RE = re.compile(
     r"^(printed\s+)?pp?\.\s*(\d+)\s*[-\u2013\u2014]\s*(\d+)$", re.IGNORECASE
 )
@@ -96,12 +98,18 @@ def _format_locator(locator: str) -> str:
     clean = " ".join((locator or "").split()).strip()
     if not clean:
         return ""
-    if _BARE_SINGLE_PAGE_RE.fullmatch(clean):
-        return f"p. {clean}"
+    m_single = _BARE_SINGLE_PAGE_RE.fullmatch(clean)
+    if m_single:
+        prefix = m_single.group(1) or ""
+        return f"{prefix}p. {m_single.group(2)}"
     m_bare_range = _BARE_PAGE_RANGE_RE.fullmatch(clean)
     if m_bare_range:
-        start, end = m_bare_range.group(1), m_bare_range.group(2)
-        return f"p. {start}" if start == end else f"pp. {clean}"
+        prefix = m_bare_range.group(1) or ""
+        start, end = m_bare_range.group(2), m_bare_range.group(3)
+        if start == end:
+            return f"{prefix}p. {start}"
+        rest = clean[len(prefix) :].strip() if prefix else clean
+        return f"{prefix}pp. {rest}"
     m_dup = _DUP_PAGE_RANGE_RE.fullmatch(clean)
     if m_dup and m_dup.group(2) == m_dup.group(3):
         prefix = m_dup.group(1) or ""

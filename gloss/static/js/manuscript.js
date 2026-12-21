@@ -9,12 +9,18 @@ import { escapeHtml, extractDirectQuotes, flushPendingAutosaves, state } from ".
 function formatLocator(raw) {
   const clean = String(raw || "").trim().replace(/\s+/g, " ");
   if (!clean) return "";
-  if (/^\d+$/.test(clean)) {
-    return `p. ${clean}`;
+  const single = clean.match(/^(printed\s+)?(\d+)$/i);
+  if (single) {
+    return `${single[1] || ""}p. ${single[2]}`;
   }
-  const bareRange = clean.match(/^(\d+)\s*[-\u2013\u2014]\s*(\d+)$/);
+  const bareRange = clean.match(/^(printed\s+)?(\d+)\s*[-\u2013\u2014]\s*(\d+)$/i);
   if (bareRange) {
-    return bareRange[1] === bareRange[2] ? `p. ${bareRange[1]}` : `pp. ${clean}`;
+    const prefix = bareRange[1] || "";
+    if (bareRange[2] === bareRange[3]) {
+      return `${prefix}p. ${bareRange[2]}`;
+    }
+    const rest = prefix ? clean.slice(prefix.length).trim() : clean;
+    return `${prefix}pp. ${rest}`;
   }
   const dup = clean.match(/^(printed\s+)?pp?\.\s*(\d+)\s*[-\u2013\u2014]\s*(\d+)$/i);
   if (dup && dup[2] === dup[3]) {
