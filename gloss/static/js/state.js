@@ -221,7 +221,7 @@ export function computeParagraphJobRollup(parts) {
     let rawState = null;
     if (fb && typeof fb === "object") {
       coached_parts += 1;
-      if (typeof fb.job_state === "string") {
+      if (typeof fb.job_state === "string" && fb.job_state.trim()) {
         rawState = fb.job_state.trim().toLowerCase();
       } else if (typeof fb.complete_for_job === "boolean") {
         rawState = fb.complete_for_job ? "satisfied" : hasDraft ? "partial" : "not_started";

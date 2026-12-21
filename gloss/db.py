@@ -2687,7 +2687,9 @@ class Database:
                             quote_checked_at = NULL,
                             accuracy_checked_at = NULL,
                             last_graded_hash = '',
+                            coach_feedback = NULL,
                             coach_seq = ?,
+                            coach_checked_at = NULL,
                             updated_at = ?
                         WHERE id = ?
                         """,

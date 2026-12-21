@@ -504,10 +504,18 @@ class CoachService:
         part_lines: list[str] = []
         for idx, pt in enumerate(parts, start=1):
             fb = pt.get("coach_feedback")
+            raw_draft = (pt.get("draft_text") or "").strip()
             fb_state = "uncoached"
             if isinstance(fb, dict):
-                fb_state = str(fb.get("job_state") or ("satisfied" if fb.get("complete_for_job") else "partial"))
-            draft = (pt.get("draft_text") or "").strip() or "(empty)"
+                if isinstance(fb.get("job_state"), str) and fb["job_state"].strip():
+                    fb_state = fb["job_state"].strip().lower()
+                elif isinstance(fb.get("complete_for_job"), bool):
+                    fb_state = (
+                        "satisfied"
+                        if fb["complete_for_job"]
+                        else ("partial" if raw_draft else "not_started")
+                    )
+            draft = raw_draft or "(empty)"
             part_lines.append(
                 f"  Part {idx} [sentences={pt['sentence_count']}/3, coach_state={fb_state}]:\n"
                 f"    Job: {pt.get('job') or '(no job stated)'}\n"

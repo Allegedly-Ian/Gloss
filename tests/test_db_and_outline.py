@@ -1496,11 +1496,19 @@ Putnam (1967, p. 242) leverages tilted hyperplanes to deduce eternalism. Stein (
                 expected_draft_text='Another "sufficiently long philosophical quotation here."',
                 quote_verifications=[{"quote": "sufficiently long philosophical quotation here.", "best_match": "exact"}],
             )
+            fresh_db.save_coach_result(
+                part_id,
+                fresh_db.get_part_coach_seq(part_id),
+                {"job_state": "partial", "what_else_to_write": ["Keep going."]},
+                had_nonempty_draft=True,
+            )
             is_stale, _, ctx = fresh_db.prepare_coach_request(part_id, draft_text="", seq=None)
             self.assertFalse(is_stale)
             self.assertIsNone(ctx["part"]["quote_verified_at"])
             self.assertIsNone(ctx["part"]["quote_checked_at"])
             self.assertEqual(ctx["part"]["quote_verifications"], [])
+            self.assertIsNone(ctx["part"]["coach_feedback"])
+            self.assertIsNone(ctx["part"]["coach_checked_at"])
 
             # Hyphenated template slugs normalize identically to underscore IDs
             for hyphen_slug, canon_id in (

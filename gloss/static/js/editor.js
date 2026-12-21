@@ -2462,10 +2462,15 @@ export function attachEditorEvents() {
           await flushPendingAutosaves();
           const res = await api.mergePart(partId, { direction });
           await callbacks.onReloadPaper(paperId);
+          const preservedBits = [];
+          if (res.rebound_readings_count > 0) {
+            preservedBits.push(`${res.rebound_readings_count} reading(s)`);
+          }
+          if (res.rebound_evaluations_count > 0) {
+            preservedBits.push(`${res.rebound_evaluations_count} evaluation(s)`);
+          }
           const reboundMsg =
-            res.rebound_readings_count > 0
-              ? ` (${res.rebound_readings_count} reading(s) preserved)`
-              : "";
+            preservedBits.length > 0 ? ` (${preservedBits.join(" & ")} preserved)` : "";
           showToast(`Merged adjacent Parts${reboundMsg}.`, "success");
         } finally {
           btn.disabled = false;
