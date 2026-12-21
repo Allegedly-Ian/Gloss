@@ -6,6 +6,7 @@ import re
 import threading
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
+from .config import VALID_PROVIDERS
 from .db import Database, NotFoundError, ValidationError, utc_now_iso
 from .library_mcp import (
     LibraryAuthError,
@@ -2689,6 +2690,148 @@ class AccuracyService:
             + "\n\nATTACHED READING MATERIALS (CASCADED PAPER -> SECTION -> PARAGRAPH -> PART):\n"
             + "\n\n".join(readings_lines)
         )
+
+    def preview_paper_sweep(
+        self,
+        paper_id: int,
+        *,
+        scheduler_status: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Read-only sweep preview partitioning Parts into dirty, cached, and empty buckets.
+
+        Uses the exact cache/skip predicate of `evaluate_part()` with zero LLM calls,
+        zero MCP calls, and zero database writes.
+        """
+        paper = self._db.get_paper_tree(paper_id)
+        slot = self._config.get_slot_config("frontier")
+        frontier_configured = bool(
+            slot.get("provider") in VALID_PROVIDERS
+            and slot.get("model")
+            and slot.get("api_key")
+        )
+
+        if isinstance(scheduler_status, dict):
+            scheduler_summary = {
+                "enabled": bool(scheduler_status.get("enabled")),
+                "interval_seconds": int(scheduler_status.get("interval_seconds") or 0),
+                "running": bool(scheduler_status.get("running")),
+                "last_run_at": scheduler_status.get("last_run_at"),
+                "next_run_at": scheduler_status.get("next_run_at"),
+                "frontier_configured": bool(
+                    scheduler_status.get("frontier_configured", frontier_configured)
+                ),
+            }
+        else:
+            sched_enabled, sched_interval = self._config.get_scheduler_config()
+            scheduler_summary = {
+                "enabled": sched_enabled,
+                "interval_seconds": sched_interval,
+                "running": False,
+                "last_run_at": None,
+                "next_run_at": None,
+                "frontier_configured": frontier_configured,
+            }
+
+        dirty_parts: list[dict[str, Any]] = []
+        cached_parts: list[dict[str, Any]] = []
+        empty_parts: list[dict[str, Any]] = []
+        status_counts = {"green": 0, "yellow": 0, "red": 0, "ungraded": 0}
+        modified_count = 0
+        never_graded_count = 0
+        total_parts = 0
+        drafted_parts = 0
+
+        for s_idx, sec in enumerate(paper.get("sections") or [], start=1):
+            sec_id = int(sec["id"])
+            sec_title = str(sec.get("title") or f"Section {s_idx}")
+            for p_idx, para in enumerate(sec.get("paragraphs") or [], start=1):
+                para_id = int(para["id"])
+                for pt_idx, pt in enumerate(para.get("parts") or [], start=1):
+                    total_parts += 1
+                    part_id = int(pt["id"])
+                    code = f"{s_idx}.{p_idx}.{pt_idx}"
+                    draft = str(pt.get("draft_text") or "")
+                    job = str(pt.get("job") or "")
+                    acc_status = str(pt.get("accuracy_status") or "ungraded").lower()
+                    if acc_status in status_counts:
+                        status_counts[acc_status] += 1
+                    else:
+                        status_counts["ungraded"] += 1
+
+                    last_hash = str(pt.get("last_graded_hash") or "")
+                    cur_hash = str(pt.get("current_grade_hash") or "")
+                    modified = bool(pt.get("modified_since_last_grade"))
+
+                    entry_base = {
+                        "part_id": part_id,
+                        "paragraph_id": para_id,
+                        "section_id": sec_id,
+                        "section_title": sec_title,
+                        "code": code,
+                        "job": job,
+                        "draft_excerpt": _short_clause(draft, 140),
+                        "sentence_count": int(pt.get("sentence_count") or 0),
+                        "accuracy_status": acc_status,
+                        "accuracy_summary": str(pt.get("accuracy_summary") or ""),
+                        "accuracy_checked_at": pt.get("accuracy_checked_at"),
+                        "last_graded_hash": last_hash,
+                        "current_grade_hash": cur_hash,
+                        "accuracy_stale": bool(pt.get("accuracy_stale")),
+                        "modified_since_last_grade": modified,
+                        "effective_readings_count": int(pt.get("effective_readings_count") or 0),
+                    }
+
+                    # Exact 3-way partition matching `evaluate_part(force=False)`.
+                    if not draft.strip():
+                        empty_parts.append({**entry_base, "reason": "empty_draft"})
+                    else:
+                        drafted_parts += 1
+                        if last_hash == cur_hash and acc_status in ("green", "yellow", "red"):
+                            cached_parts.append({**entry_base, "reason": "unchanged_hash"})
+                        else:
+                            if last_hash and acc_status in ("green", "yellow", "red"):
+                                reason = "modified_since_last_grade"
+                                modified_count += 1
+                            else:
+                                reason = "never_graded"
+                                never_graded_count += 1
+                            dirty_parts.append({**entry_base, "reason": reason})
+
+        return {
+            "paper_id": paper_id,
+            "paper_title": str(paper.get("title") or ""),
+            "generated_at": utc_now_iso(),
+            "total_parts": total_parts,
+            "drafted_parts": drafted_parts,
+            "dirty_count": len(dirty_parts),
+            "cached_count": len(cached_parts),
+            "empty_count": len(empty_parts),
+            "modified_since_last_grade_count": modified_count,
+            "never_graded_count": never_graded_count,
+            "would_grade_default_count": len(dirty_parts),
+            "would_grade_force_count": len(dirty_parts) + len(cached_parts),
+            "counts": {
+                "total": total_parts,
+                "drafted": drafted_parts,
+                "dirty": len(dirty_parts),
+                "cached": len(cached_parts),
+                "empty": len(empty_parts),
+                "modified_since_last_grade": modified_count,
+                "never_graded": never_graded_count,
+                "would_grade_default": len(dirty_parts),
+                "would_grade_force": len(dirty_parts) + len(cached_parts),
+            },
+            "status_counts": status_counts,
+            "dirty_parts": dirty_parts,
+            "cached_parts": cached_parts,
+            "empty_parts": empty_parts,
+            "frontier": {
+                "provider": slot["provider"],
+                "model": slot["model"],
+                "configured": frontier_configured,
+            },
+            "scheduler": scheduler_summary,
+        }
 
     def sweep_paper(
         self,

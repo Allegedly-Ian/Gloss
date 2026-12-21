@@ -32,6 +32,7 @@ Open `http://127.0.0.1:8765` in your browser to start writing.
 ### Local Storage & Security Defaults
 
 - **Data directory**: Created with `0700` permissions outside the repository tree (`$XDG_DATA_HOME/gloss` or `~/.local/share/gloss`, overridable via `--data-dir` or `GLOSS_DATA_DIR`).
+- **`--db` / `GLOSS_DB_PATH` without `--data-dir` / `GLOSS_DATA_DIR`**: In `resolve_data_paths()`, passing a file-backed `--db` (or `GLOSS_DB_PATH`) without an explicit `--data-dir` / `GLOSS_DATA_DIR` derives the data directory (where `secrets.json` is stored) from the resolved parent directory of `--db`. If that parent directory already existed (for example `/tmp` or `$HOME`), Gloss preserves its existing directory permissions instead of running `chmod 0700` on it; if Gloss creates the parent directory, it sets `0700`. Passing `--db :memory:` (or `GLOSS_DB_PATH=:memory:`) without `--data-dir` / `GLOSS_DATA_DIR` keeps SQLite in memory while storing `secrets.json` in the default `$XDG_DATA_HOME/gloss` (or `~/.local/share/gloss`, `0700`) directory. When both `--data-dir` and `--db` are passed, `secrets.json` is placed inside `--data-dir` (`0700`) and SQLite uses `--db`.
 - **Database (`gloss.db`) & secrets (`secrets.json`)**: Stored with `0600` permissions (SQLite WAL sidecars are also tightened to `0600`). API keys, PDF Library passwords, Bearer tokens, and OAuth tokens are stored exclusively in `secrets.json`, masked in all API responses, and redacted from error messages and logs.
 - **Local-only protection**: Gloss binds to loopback (`127.0.0.1`) by default, enforces `Host`/`Origin` and `Content-Type` CSRF checks on mutating API calls, and warns on `stderr` if bound to a non-loopback address because Gloss has no built-in multi-user authentication.
 
@@ -45,8 +46,8 @@ Run `python3 -m gloss --help` to inspect all command-line options:
 | :--- | :--- | :--- |
 | `--host HOST` | `127.0.0.1` | Interface to bind (supports IPv4 and IPv6, e.g. `::1`). Emits a security warning if bound to a non-loopback interface. |
 | `--port PORT` | `8765` | TCP port to bind (`0`–`65535`; use `0` to pick an ephemeral port). |
-| `--data-dir DIR` | `$XDG_DATA_HOME/gloss` or `~/.local/share/gloss` | Directory for `gloss.db` and `secrets.json`. Can also be set via `GLOSS_DATA_DIR`. |
-| `--db PATH` | `<data-dir>/gloss.db` | Explicit SQLite database file path override (supports `:memory:` for ephemeral runs). Can also be set via `GLOSS_DB_PATH`. |
+| `--data-dir DIR` | `$XDG_DATA_HOME/gloss` or `~/.local/share/gloss` (or parent of file-backed `--db`) | Directory for `gloss.db` and `secrets.json`. Can also be set via `GLOSS_DATA_DIR`. If omitted while a file-backed `--db`/`GLOSS_DB_PATH` is set, `resolve_data_paths()` derives `data_dir` from `--db`'s parent directory without tightening permissions on a pre-existing directory. |
+| `--db PATH` | `<data-dir>/gloss.db` | Explicit SQLite database file path override (supports `:memory:` for ephemeral runs, which falls back to the XDG data directory for `secrets.json` when `--data-dir` is omitted). Can also be set via `GLOSS_DB_PATH`. |
 | `--no-scheduler` | `false` | Disable the background hourly frontier accuracy scheduler (manual sweeps remain available in the UI and API). |
 | `--no-seed` | `false` | Do not seed the built-in philosophy outline when the database is empty. |
 | `--quiet` | `false` | Suppress startup banner and per-request HTTP access logs. |
@@ -137,6 +138,12 @@ Gloss maintains a `part_revisions` table (additive SQLite migration to schema ve
   4. **Red / Yellow Accuracy Blockers**: Parts flagged `red` or `yellow` by frontier grading (Red sorted first).
   5. **Incomplete Paragraph Rollups**: Paragraphs whose `job_rollup` state is not yet `satisfied`.
 
+### 4. Accuracy Sweep Preview, Cross-Paragraph Part Reparenting & Paper Duplication
+
+- **Accuracy Sweep Preview (`GET /api/papers/{id}/accuracy-preview`)**: Read-only (zero-LLM, zero-MCP, zero-write) inspection partitioning every Part in a paper disjointly into `dirty_parts` (`modified_since_last_grade` vs `never_graded`), `cached_parts`, and `empty_parts` using the exact predicate of `AccuracyService.evaluate_part()`, returning exact counts, `status_counts`, frontier provider/model/configured state (no secrets), and scheduler status. Hydrated Parts also expose `modified_since_last_grade` directly.
+- **Cross-Paragraph Part Reparenting (`POST /api/parts/{id}/move`)**: Accepts optional `paragraph_id` (or `target_paragraph_id` alias) alongside `position` (or `direction` for same-paragraph moves) inside a single atomic transaction. Moving a Part across paragraphs within the same paper preserves its `part_id`, `part_revisions`, `evaluation_runs`, and Part-scoped readings, bumps `coach_seq`, renumbers both source and target siblings contiguously `0..N-1`, and atomically recomputes both `source_paragraph` and `target_paragraph` rollups and `rollup_stale`.
+- **Atomic Paper Duplication (`POST /api/papers/{id}/duplicate`)**: Atomically clones a paper's metadata, sections, paragraphs (including rollup fields), parts (resetting `coach_seq=0` while preserving accuracy, quote, and coaching fields), readings across all four scopes (`paper`, `section`, `paragraph`, `part`) with remapped IDs, `evaluation_runs`, and `part_revisions`. Defaults to `<title> (Copy)` when `title` is omitted and rejects blank explicit titles with `400`.
+
 ---
 
 ## Keyboard Shortcuts
@@ -167,8 +174,12 @@ python3 -m compileall -q gloss tests
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-If Node.js is installed in your environment, you can also run an ES2022 syntax check on all frontend modules:
+If Node.js is installed in your environment, you can also run an ES2022 syntax check on all frontend modules and execute the built-in `node:test` frontend unit suite (Python `unittest` continues to pass without Node.js installed):
 
 ```bash
+# 3. ES2022 frontend syntax check
 for f in gloss/static/js/*.js; do node --check "$f"; done
+
+# 4. Zero-dependency Node ES-module frontend unit tests
+node --test tests/js/*.test.mjs
 ```

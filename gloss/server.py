@@ -822,6 +822,31 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, app.diagnostics.diagnose_paper(paper_id))
             return
 
+        m = re.fullmatch(r"/api/papers/(\d+)/accuracy-preview", path)
+        if m:
+            if not is_get:
+                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+                return
+            paper_id = _parse_path_id(m.group(1), "paper_id")
+            res = app.accuracy.preview_paper_sweep(
+                paper_id,
+                scheduler_status=app.scheduler.get_status(),
+            )
+            self._send_json(200, res)
+            return
+
+        m = re.fullmatch(r"/api/papers/(\d+)/duplicate", path)
+        if m:
+            if method != "POST":
+                self._send_error_json(405, "Method not allowed.", code="method_not_allowed")
+                return
+            paper_id = _parse_path_id(m.group(1), "paper_id")
+            body = self._read_json_body(allow_empty=True)
+            title = _opt_str(body, "title")
+            cloned = app.db.duplicate_paper(paper_id, title=title)
+            self._send_json(201, cloned)
+            return
+
         m = re.fullmatch(r"/api/papers/(\d+)/export", path)
         if m:
             if not is_get:
@@ -1200,12 +1225,26 @@ class GlossRequestHandler(BaseHTTPRequestHandler):
                 return
             part_id = _parse_path_id(m.group(1), "part_id")
             body = self._read_json_body(allow_empty=False)
-            part = app.db.move_part(
+            raw_para_id = _opt_int(body, "paragraph_id", min_val=1)
+            raw_target_para_id = _opt_int(body, "target_paragraph_id", min_val=1)
+            if (
+                raw_para_id is not None
+                and raw_target_para_id is not None
+                and raw_para_id != raw_target_para_id
+            ):
+                raise ValidationError(
+                    "Conflicting 'paragraph_id' and 'target_paragraph_id' values."
+                )
+            target_paragraph_id = (
+                raw_para_id if raw_para_id is not None else raw_target_para_id
+            )
+            moved = app.db.move_part(
                 part_id,
                 position=_opt_int(body, "position", min_val=0),
                 direction=_opt_str(body, "direction"),
+                target_paragraph_id=target_paragraph_id,
             )
-            self._send_json(200, part)
+            self._send_json(200, moved)
             return
 
         m = re.fullmatch(r"/api/parts/(\d+)/split", path)

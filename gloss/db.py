@@ -300,7 +300,7 @@ def compute_paragraph_job_rollup(parts: list[dict[str, Any]]) -> dict[str, Any]:
         if satisfied_parts == total_parts:
             status = "satisfied"
             summary = f"All {total_parts} parts satisfy their jobs."
-        elif drafted_parts == 0 and satisfied_parts == 0 and partial_parts == 0:
+        elif drafted_parts == 0:
             status = "not_started"
             summary = f"0/{total_parts} parts drafted."
         else:
@@ -776,16 +776,21 @@ class Database:
         draft_text = row["draft_text"] or ""
         job = row["job"] or ""
         last_graded_hash = row["last_graded_hash"] or ""
+        accuracy_status = row["accuracy_status"]
         current_hash = compute_part_grade_hash(draft_text, job, cascaded_readings)
         is_nonempty = bool(draft_text.strip())
         accuracy_stale = is_nonempty and (current_hash != last_graded_hash)
+        modified_since_last_grade = (
+            is_nonempty
+            and bool(last_graded_hash)
+            and accuracy_status in ("green", "yellow", "red")
+            and (current_hash != last_graded_hash)
+        )
         row_keys = row.keys()
-        quote_verified_at = row["quote_verified_at"] if "quote_verified_at" in row_keys else None
-        quote_checked_at = row["quote_checked_at"] if "quote_checked_at" in row_keys else quote_verified_at
-        if quote_checked_at is None and quote_verified_at is not None:
-            quote_checked_at = quote_verified_at
-        if quote_verified_at is None and quote_checked_at is not None:
-            quote_verified_at = quote_checked_at
+        raw_verified_at = row["quote_verified_at"] if "quote_verified_at" in row_keys else None
+        raw_checked_at = row["quote_checked_at"] if "quote_checked_at" in row_keys else None
+        quote_verified_at = raw_verified_at if raw_verified_at is not None else raw_checked_at
+        quote_checked_at = raw_checked_at if raw_checked_at is not None else raw_verified_at
         return {
             "id": row["id"],
             "paragraph_id": row["paragraph_id"],
@@ -794,7 +799,7 @@ class Database:
             "draft_text": draft_text,
             "sentence_count": row["sentence_count"],
             "position": row["position"],
-            "accuracy_status": row["accuracy_status"],
+            "accuracy_status": accuracy_status,
             "accuracy_summary": row["accuracy_summary"] or "",
             "accuracy_rationale": row["accuracy_rationale"] or "",
             "accuracy_citations": _safe_json_loads(row["accuracy_citations"], []),
@@ -805,6 +810,7 @@ class Database:
             "last_graded_hash": last_graded_hash,
             "current_grade_hash": current_hash,
             "accuracy_stale": accuracy_stale,
+            "modified_since_last_grade": modified_since_last_grade,
             "evaluation_count": int(evaluation_count),
             "revision_count": int(revision_count),
             "coach_feedback": _safe_json_loads(row["coach_feedback"], None),
@@ -834,9 +840,7 @@ class Database:
         checked_at = row["rollup_checked_at"] if "rollup_checked_at" in row_keys else None
         current_hash = compute_paragraph_rollup_hash(para_job, parts_out)
         has_drafts = any(bool((pt.get("draft_text") or "").strip()) for pt in parts_out)
-        rollup_stale = (has_drafts and current_hash != stored_hash) or (
-            rollup_feedback is not None and current_hash != stored_hash
-        )
+        rollup_stale = (has_drafts or rollup_feedback is not None) and (current_hash != stored_hash)
         result: dict[str, Any] = {
             "id": row["id"],
             "section_id": row["section_id"],
@@ -1706,6 +1710,269 @@ class Database:
             if cur.rowcount == 0:
                 raise NotFoundError(f"Paper {paper_id} not found.")
 
+    def duplicate_paper(
+        self,
+        paper_id: int,
+        *,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically clone a paper, its outline/drafts/rollups, scoped readings, evaluations, and revisions."""
+        if title is not None and not isinstance(title, str):
+            raise ValidationError("'title' must be a string.")
+        now = utc_now_iso()
+        with self.write_tx() as conn:
+            source_paper = conn.execute(
+                "SELECT * FROM papers WHERE id = ?",
+                (paper_id,),
+            ).fetchone()
+            if source_paper is None:
+                raise NotFoundError(f"Paper {paper_id} not found.")
+
+            if title is None:
+                next_title = f"{source_paper['title']} (Copy)"
+            else:
+                next_title = title.strip()
+                if not next_title:
+                    raise ValidationError("Paper title cannot be empty.")
+
+            template_id = (
+                source_paper["template_id"] if "template_id" in source_paper.keys() else ""
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO papers (title, thesis, author, template_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    next_title,
+                    source_paper["thesis"],
+                    source_paper["author"],
+                    template_id,
+                    now,
+                    now,
+                ),
+            )
+            new_paper_id = int(cur.lastrowid)
+
+            section_rows = conn.execute(
+                "SELECT * FROM sections WHERE paper_id = ? ORDER BY position ASC, id ASC",
+                (paper_id,),
+            ).fetchall()
+            section_id_map: dict[int, int] = {}
+            for s_idx, sec in enumerate(section_rows):
+                sec_cur = conn.execute(
+                    """
+                    INSERT INTO sections (paper_id, title, job, position, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (new_paper_id, sec["title"], sec["job"], s_idx, now, now),
+                )
+                section_id_map[int(sec["id"])] = int(sec_cur.lastrowid)
+
+            paragraph_rows = conn.execute(
+                """
+                SELECT pr.*
+                FROM paragraphs pr
+                JOIN sections s ON s.id = pr.section_id
+                WHERE s.paper_id = ?
+                ORDER BY s.position ASC, s.id ASC, pr.position ASC, pr.id ASC
+                """,
+                (paper_id,),
+            ).fetchall()
+            paragraph_id_map: dict[int, int] = {}
+            para_pos_by_section: dict[int, int] = {}
+            for pr in paragraph_rows:
+                new_sec_id = section_id_map[int(pr["section_id"])]
+                p_idx = para_pos_by_section.get(new_sec_id, 0)
+                para_pos_by_section[new_sec_id] = p_idx + 1
+                pr_keys = pr.keys()
+                rollup_feedback = pr["rollup_feedback"] if "rollup_feedback" in pr_keys else None
+                rollup_hash = pr["rollup_hash"] if "rollup_hash" in pr_keys else ""
+                rollup_checked_at = pr["rollup_checked_at"] if "rollup_checked_at" in pr_keys else None
+                pr_cur = conn.execute(
+                    """
+                    INSERT INTO paragraphs (
+                        section_id, job, position,
+                        rollup_feedback, rollup_hash, rollup_checked_at,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_sec_id,
+                        pr["job"],
+                        p_idx,
+                        rollup_feedback,
+                        rollup_hash,
+                        rollup_checked_at,
+                        now,
+                        now,
+                    ),
+                )
+                paragraph_id_map[int(pr["id"])] = int(pr_cur.lastrowid)
+
+            part_rows = conn.execute(
+                """
+                SELECT pt.*
+                FROM parts pt
+                JOIN paragraphs pr ON pr.id = pt.paragraph_id
+                JOIN sections s ON s.id = pr.section_id
+                WHERE s.paper_id = ?
+                ORDER BY s.position ASC, s.id ASC, pr.position ASC, pr.id ASC, pt.position ASC, pt.id ASC
+                """,
+                (paper_id,),
+            ).fetchall()
+            part_id_map: dict[int, int] = {}
+            part_pos_by_para: dict[int, int] = {}
+            for pt in part_rows:
+                new_para_id = paragraph_id_map[int(pt["paragraph_id"])]
+                pt_idx = part_pos_by_para.get(new_para_id, 0)
+                part_pos_by_para[new_para_id] = pt_idx + 1
+                pt_keys = pt.keys()
+                raw_verified = pt["quote_verified_at"] if "quote_verified_at" in pt_keys else None
+                raw_checked = pt["quote_checked_at"] if "quote_checked_at" in pt_keys else None
+                q_verified = raw_verified if raw_verified is not None else raw_checked
+                q_checked = raw_checked if raw_checked is not None else raw_verified
+                pt_cur = conn.execute(
+                    """
+                    INSERT INTO parts (
+                        paragraph_id, job, example_text, draft_text,
+                        sentence_count, position,
+                        accuracy_status, accuracy_summary, accuracy_rationale, accuracy_citations,
+                        quote_verifications, quote_verified_at, quote_checked_at,
+                        accuracy_checked_at, last_graded_hash,
+                        coach_feedback, coach_seq, coach_checked_at,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    """,
+                    (
+                        new_para_id,
+                        pt["job"],
+                        pt["example_text"],
+                        pt["draft_text"],
+                        pt["sentence_count"],
+                        pt_idx,
+                        pt["accuracy_status"],
+                        pt["accuracy_summary"],
+                        pt["accuracy_rationale"],
+                        pt["accuracy_citations"],
+                        pt["quote_verifications"],
+                        q_verified,
+                        q_checked,
+                        pt["accuracy_checked_at"],
+                        pt["last_graded_hash"],
+                        pt["coach_feedback"],
+                        pt["coach_checked_at"],
+                        now,
+                        now,
+                    ),
+                )
+                part_id_map[int(pt["id"])] = int(pt_cur.lastrowid)
+
+            reading_rows = conn.execute(
+                "SELECT * FROM readings WHERE paper_id = ? ORDER BY id ASC",
+                (paper_id,),
+            ).fetchall()
+            for r in reading_rows:
+                scope_type = r["scope_type"]
+                old_scope_id = int(r["scope_id"])
+                if scope_type == "paper":
+                    new_scope_id = new_paper_id if old_scope_id == paper_id else None
+                elif scope_type == "section":
+                    new_scope_id = section_id_map.get(old_scope_id)
+                elif scope_type == "paragraph":
+                    new_scope_id = paragraph_id_map.get(old_scope_id)
+                elif scope_type == "part":
+                    new_scope_id = part_id_map.get(old_scope_id)
+                else:
+                    new_scope_id = None
+                if new_scope_id is None:
+                    # Skip dangling orphaned readings whose scope target no longer exists.
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO readings (
+                        paper_id, scope_type, scope_id, doc_id, doc_title,
+                        kind, locator, query_params, content_text, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_paper_id,
+                        scope_type,
+                        new_scope_id,
+                        r["doc_id"],
+                        r["doc_title"],
+                        r["kind"],
+                        r["locator"],
+                        r["query_params"],
+                        r["content_text"],
+                        r["fetched_at"],
+                    ),
+                )
+
+            eval_rows = conn.execute(
+                "SELECT * FROM evaluation_runs WHERE paper_id = ? ORDER BY id ASC",
+                (paper_id,),
+            ).fetchall()
+            for ev in eval_rows:
+                new_part_id = part_id_map.get(int(ev["part_id"]))
+                if new_part_id is None:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO evaluation_runs (
+                        paper_id, part_id, graded_hash, draft_snapshot, job_snapshot,
+                        provider, model, status, summary, rationale,
+                        citations_json, quote_verifications_json, trigger_source, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_paper_id,
+                        new_part_id,
+                        ev["graded_hash"],
+                        ev["draft_snapshot"],
+                        ev["job_snapshot"],
+                        ev["provider"],
+                        ev["model"],
+                        ev["status"],
+                        ev["summary"],
+                        ev["rationale"],
+                        ev["citations_json"],
+                        ev["quote_verifications_json"],
+                        ev["trigger_source"],
+                        ev["created_at"],
+                    ),
+                )
+
+            rev_rows = conn.execute(
+                "SELECT * FROM part_revisions WHERE paper_id = ? ORDER BY id ASC",
+                (paper_id,),
+            ).fetchall()
+            for rev in rev_rows:
+                new_part_id = part_id_map.get(int(rev["part_id"]))
+                if new_part_id is None:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO part_revisions (
+                        paper_id, part_id, draft_text, job_snapshot,
+                        sentence_count, reason, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_paper_id,
+                        new_part_id,
+                        rev["draft_text"],
+                        rev["job_snapshot"],
+                        rev["sentence_count"],
+                        rev["reason"],
+                        rev["created_at"],
+                    ),
+                )
+
+        cloned_tree = self.get_paper_tree(new_paper_id)
+        cloned_tree["source_paper_id"] = paper_id
+        return cloned_tree
+
     # ------------------------------------------------------------------
     # Sections
     # ------------------------------------------------------------------
@@ -2229,7 +2496,8 @@ class Database:
     ) -> dict[str, Any]:
         position = _validate_optional_int(position, "position")
         now = utc_now_iso()
-        clean_draft = "" if not (draft_text or "").strip() else (draft_text or "")
+        raw_draft = draft_text or ""
+        clean_draft = raw_draft if raw_draft.strip() else ""
         sent_cnt = count_academic_sentences(clean_draft)
         with self.write_tx() as conn:
             para = conn.execute(
@@ -2607,23 +2875,144 @@ class Database:
         *,
         position: int | None = None,
         direction: str | None = None,
+        target_paragraph_id: int | None = None,
     ) -> dict[str, Any]:
+        """Move a Part within its paragraph or atomically reparent it into another paragraph of the same paper."""
         position = _validate_optional_int(position, "position")
+        target_paragraph_id = _validate_optional_int(target_paragraph_id, "target_paragraph_id")
+        if position is not None and position < 0:
+            raise ValidationError("'position' must be >= 0.")
+        if direction is not None and not isinstance(direction, str):
+            raise ValidationError("'direction' must be 'up' or 'down'.")
+        if target_paragraph_id is None and position is None and direction is None:
+            raise ValidationError("Move requires 'position', 'direction', or 'target_paragraph_id'.")
+
         now = utc_now_iso()
         with self.write_tx() as conn:
-            paper, _, paragraph, _ = self._get_part_ancestry_conn(conn, part_id)
-            self._move_sibling_conn(
-                conn,
-                table="parts",
-                parent_col="paragraph_id",
-                parent_id=paragraph["id"],
-                row_id=part_id,
-                position=position,
-                direction=direction,
+            paper, _, source_paragraph, _ = self._get_part_ancestry_conn(conn, part_id)
+            paper_id = int(paper["id"])
+            source_para_id = int(source_paragraph["id"])
+
+            if target_paragraph_id is not None:
+                target_para_row = conn.execute(
+                    """
+                    SELECT pr.id, s.paper_id AS section_paper_id
+                    FROM paragraphs pr
+                    JOIN sections s ON s.id = pr.section_id
+                    WHERE pr.id = ?
+                    """,
+                    (target_paragraph_id,),
+                ).fetchone()
+                if target_para_row is None:
+                    raise NotFoundError(f"Paragraph {target_paragraph_id} not found.")
+                if int(target_para_row["section_paper_id"]) != paper_id:
+                    raise ValidationError(
+                        f"Cannot move Part {part_id} to paragraph {target_paragraph_id} in a different paper."
+                    )
+                effective_target_para_id = int(target_para_row["id"])
+            else:
+                effective_target_para_id = source_para_id
+
+            moved_across_paragraphs = effective_target_para_id != source_para_id
+            if moved_across_paragraphs:
+                if direction is not None:
+                    raise ValidationError(
+                        "Cannot combine 'direction' with cross-paragraph 'target_paragraph_id'; use 'position' instead."
+                    )
+                target_siblings = [
+                    int(r["id"])
+                    for r in conn.execute(
+                        "SELECT id FROM parts WHERE paragraph_id = ? ORDER BY position ASC, id ASC",
+                        (effective_target_para_id,),
+                    ).fetchall()
+                ]
+                insert_pos = (
+                    len(target_siblings)
+                    if position is None
+                    else min(position, len(target_siblings))
+                )
+                conn.execute(
+                    """
+                    UPDATE parts
+                    SET paragraph_id = ?,
+                        position = ?,
+                        coach_seq = coach_seq + 1,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (effective_target_para_id, insert_pos, now, part_id),
+                )
+                source_remaining = [
+                    int(r["id"])
+                    for r in conn.execute(
+                        "SELECT id FROM parts WHERE paragraph_id = ? ORDER BY position ASC, id ASC",
+                        (source_para_id,),
+                    ).fetchall()
+                ]
+                self._renumber_siblings(
+                    conn, "parts", "paragraph_id", source_para_id, source_remaining
+                )
+                target_siblings.insert(insert_pos, part_id)
+                self._renumber_siblings(
+                    conn, "parts", "paragraph_id", effective_target_para_id, target_siblings
+                )
+                conn.execute(
+                    "UPDATE paragraphs SET updated_at = ? WHERE id IN (?, ?)",
+                    (now, source_para_id, effective_target_para_id),
+                )
+            else:
+                if position is not None or direction is not None:
+                    self._move_sibling_conn(
+                        conn,
+                        table="parts",
+                        parent_col="paragraph_id",
+                        parent_id=source_para_id,
+                        row_id=part_id,
+                        position=position,
+                        direction=direction,
+                    )
+                conn.execute("UPDATE parts SET updated_at = ? WHERE id = ?", (now, part_id))
+                conn.execute(
+                    "UPDATE paragraphs SET updated_at = ? WHERE id = ?",
+                    (now, source_para_id),
+                )
+
+            self._touch_paper(conn, paper_id, now)
+            hydrated_part = self._hydrate_part_conn(conn, part_id)
+
+            source_para_full = conn.execute(
+                "SELECT * FROM paragraphs WHERE id = ?",
+                (source_para_id,),
+            ).fetchone()
+            source_para_hydrated = self._hydrate_paragraph_row(
+                source_para_full,
+                self._get_paragraph_parts_summary_conn(conn, source_para_id),
+                include_parts=False,
             )
-            conn.execute("UPDATE parts SET updated_at = ? WHERE id = ?", (now, part_id))
-            self._touch_paper(conn, paper["id"], now)
-            return self._hydrate_part_conn(conn, part_id)
+            if moved_across_paragraphs:
+                target_para_full = conn.execute(
+                    "SELECT * FROM paragraphs WHERE id = ?",
+                    (effective_target_para_id,),
+                ).fetchone()
+                target_para_hydrated = self._hydrate_paragraph_row(
+                    target_para_full,
+                    self._get_paragraph_parts_summary_conn(conn, effective_target_para_id),
+                    include_parts=False,
+                )
+            else:
+                target_para_hydrated = dict(source_para_hydrated)
+
+        return {
+            **hydrated_part,
+            "part": hydrated_part,
+            "source_paragraph_id": source_para_id,
+            "target_paragraph_id": effective_target_para_id,
+            "moved_across_paragraphs": moved_across_paragraphs,
+            "source_paragraph_rollup": source_para_hydrated["job_rollup"],
+            "target_paragraph_rollup": target_para_hydrated["job_rollup"],
+            "source_paragraph": source_para_hydrated,
+            "target_paragraph": target_para_hydrated,
+        }
 
     def split_part(
         self,
@@ -2650,12 +3039,11 @@ class Database:
             )
 
             # Non-destructive auto-snapshot of prior draft_text before splitting.
-            snapshot_draft = source_draft if (source_draft or "").strip() else (part["draft_text"] or "")
             snapshot_revision = self._insert_part_revision_conn(
                 conn,
                 paper_id=paper_id,
                 part_id=part_id,
-                draft_text=snapshot_draft,
+                draft_text=source_draft,
                 job_snapshot=part["job"] or "",
                 reason="split",
                 now=now,
