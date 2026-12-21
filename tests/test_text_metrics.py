@@ -49,6 +49,78 @@ class TextMetricsTests(unittest.TestCase):
         prose = "In sec. 2.1.4, curvature shifts by 0.05 radians across region H."
         self.assertEqual(count_academic_sentences(prose), 1)
 
+    def test_dotted_numbers_at_sentence_boundaries_do_not_falsely_merge(self) -> None:
+        self.assertEqual(
+            count_academic_sentences("See sec. 2.1. Substantivalism fails."),
+            2,
+        )
+        self.assertEqual(
+            count_academic_sentences("We prove this in 2.1. Maudlin rejects it."),
+            2,
+        )
+        self.assertEqual(
+            count_academic_sentences("Curvature shifts by 0.05. Einstein noticed this immediately."),
+            2,
+        )
+        self.assertEqual(
+            count_academic_sentences("See sec. 2.1.4. Earman replies in ch. 3."),
+            2,
+        )
+        self.assertEqual(
+            count_academic_sentences("(See sec. 2.1.) Maudlin rejects it."),
+            2,
+        )
+        self.assertEqual(
+            count_academic_sentences("We proved this (see sec. 2.1.). Maudlin rejects it."),
+            2,
+        )
+
+    def test_multi_dot_abbreviations_and_quoted_initialisms(self) -> None:
+        self.assertEqual(
+            count_academic_sentences("Earman got his Ph.D. from Princeton."),
+            1,
+        )
+        self.assertEqual(
+            count_academic_sentences("She earned a D.Phil. at Oxford."),
+            1,
+        )
+        self.assertEqual(
+            count_academic_sentences("See U.S.A. today."),
+            1,
+        )
+        self.assertEqual(
+            count_academic_sentences("See U.S.A. Supreme Court rulings."),
+            1,
+        )
+        self.assertEqual(
+            count_academic_sentences("J.L.A. Garcia defends virtue ethics."),
+            1,
+        )
+        self.assertEqual(
+            count_academic_sentences("She earned a D.Phil. However, she pursued physics."),
+            2,
+        )
+        self.assertEqual(
+            count_academic_sentences("He left the U.S.A. It changed his philosophical outlook."),
+            2,
+        )
+        self.assertEqual(
+            count_academic_sentences('He moved to the "U.S." Maudlin disagrees.'),
+            2,
+        )
+        self.assertEqual(
+            count_academic_sentences('He moved to the "U.S.A." Maudlin disagrees.'),
+            2,
+        )
+        self.assertEqual(
+            count_academic_sentences('He earned a "Ph.D." Maudlin earned one too.'),
+            2,
+        )
+        self.assertEqual(
+            count_academic_sentences('He praised the "U.S." constitution.'),
+            1,
+        )
+
     def test_contextual_abbreviations_before_parentheticals_and_brackets(self) -> None:
         self.assertEqual(
             count_academic_sentences("Earman et al. (1987) argue that spacetime is not bare."),
@@ -184,6 +256,22 @@ class TextMetricsTests(unittest.TestCase):
             raw_array = raw_array.replace("""'"'""", '"\\""')
             js_items = set(json.loads(raw_array))
             self.assertEqual(js_items, set(py_set), f"Parity mismatch for {name}")
+
+        # Verify multi-dot alphabetic abbreviation regexes and guards mirror text_metrics.py
+        self.assertIn(
+            f"const ALPHA_DOTTED_TOKEN_RE = /{text_metrics._ALPHA_DOTTED_TOKEN_RE.pattern}/;",
+            js_src,
+        )
+        self.assertIn(
+            f"const MULTI_DOT_ALPHA_ABBREV_RE = /{text_metrics._MULTI_DOT_ALPHA_ABBREV_RE.pattern}/;",
+            js_src,
+        )
+        self.assertIn(
+            f"const INTERNAL_ABBREV_CONT_RE = /{text_metrics._INTERNAL_ABBREV_CONT_RE.pattern}/;",
+            js_src,
+        )
+        self.assertIn("!hasClosingTrailer && MULTI_DOT_ALPHA_ABBREV_RE.test(token)", js_src)
+        self.assertIn("look === endIdx", js_src)
 
     def test_extract_direct_quotes_straight_and_curly_min_length(self) -> None:
         draft = (

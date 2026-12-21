@@ -337,6 +337,51 @@ class LibraryMCPClientTests(unittest.TestCase):
         self.assertEqual(near_with_exact_words["match_type"], "near")
         self.assertEqual(near_with_exact_words["page"], "12")
 
+    def test_plain_text_verify_quote_negated_exact_and_compound_near_phrasings(self) -> None:
+        negated_not_found_cases = [
+            "No exact match found in doc-1.",
+            "No exact match was found in doc-1.",
+            "Quote not verified in doc-1.",
+            "Quote could not be verified verbatim in doc-1.",
+            "Exact match not found in doc-1.",
+            "No exact or near match found in doc-1.",
+            "None found in doc-1.",
+            "Verdict: No exact match\nPassage: Approximate metric matching suffices.",
+        ]
+        for raw_text in negated_not_found_cases:
+            with self.subTest(raw_text=raw_text):
+                res = interpret_verify_quote_result(
+                    quote="Diffeomorphic models represent the same physical situation.",
+                    doc_id="doc-1",
+                    doc_title="Earman & Norton (1987)",
+                    tool_output={"text": raw_text, "parsed": None},
+                )
+                self.assertEqual(res["match_type"], "not_found")
+                self.assertEqual(res["page"], "")
+
+        compound_near_cases = [
+            ("No exact match; near match (89%) on printed p. 518.", "518"),
+            ("Not an exact match; approximate match on p. 12.", "12"),
+            ("Verdict: No exact match \u2014 near match on printed p. 86", "86"),
+            (
+                "No exact match.\nNear match (89% similarity) on printed p. 518.\n"
+                "Passage: Diffeomorphic models represent a similar physical situation.",
+                "518",
+            ),
+            ("Exact match not found; closest match (91%) on p. 14.", "14"),
+            ("No exact match on p. 10; approximate match on p. 12.", "12"),
+        ]
+        for raw_text, expected_page in compound_near_cases:
+            with self.subTest(raw_text=raw_text):
+                res = interpret_verify_quote_result(
+                    quote="Diffeomorphic models represent the same physical situation.",
+                    doc_id="doc-1",
+                    doc_title="Earman & Norton (1987)",
+                    tool_output={"text": raw_text, "parsed": None},
+                )
+                self.assertEqual(res["match_type"], "near")
+                self.assertEqual(res["page"], expected_page)
+
 
 if __name__ == "__main__":
     unittest.main()

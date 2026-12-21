@@ -169,14 +169,48 @@ def _try_parse_json(text: str) -> Any:
 
 
 _QUOTED_SPAN_RE = re.compile(r'"[^"]*"|\u201c[^\u201c\u201d]*\u201d')
+_PASSAGE_LINE_PREFIX_RE = re.compile(
+    r"^\s*(?:quote|passage|excerpt|text|context|document|source|query)\s*:",
+    re.IGNORECASE,
+)
 _VERDICT_LINE_RE = re.compile(
     r"^\s*(?:(?:verdict|status|result|match(?:\s+type)?)\s*[:=\-]\s*)?"
     r"(?:[\[\(\u2713\u2714\u2717\u2718*-]+\s*)?"
     r"("
-    r"not[\s_]+found|no[\s_]+match(?:\s+found)?|unverified"
+    r"not[\s_]+found"
+    r"|no[\s_]+(?:(?:exact|verbatim|near|approximate|partial|fuzzy|close|closest)[\s_]+)?match(?:\s+found)?"
+    r"|not[\s_]+(?:an?[\s_]+)?(?:exact|verbatim|near|approximate|partial|fuzzy|close)(?:[\s_]+match)?"
+    r"|not[\s_]+verified|unverified|unmatched"
     r"|exact(?:[\s_]+match)?|verified(?:\s+exact)?|verbatim(?:\s+match)?"
-    r"|(?:near|approximate|partial|fuzzy|close)(?:[\s_]+match)?"
+    r"|(?:near|approximate|partial|fuzzy|close|closest|inexact)(?:[\s_]+match)?"
     r")\b",
+    re.IGNORECASE,
+)
+_NEGATED_VERDICT_RE = re.compile(
+    r"\b(?:"
+    r"(?:no|neither)\s+(?:exact|verbatim|near|approximate|partial|fuzzy|close|closest|matching)"
+    r"(?:\s+(?:(?:or|nor|/)\s+)?(?:exact|verbatim|near|approximate|partial|fuzzy|close|closest|matching))*"
+    r"(?:\s+(?:match(?:es)?|quote(?:s)?|passage(?:s)?|hit(?:s)?|result(?:s)?))?"
+    r"(?:\s+(?:(?:was|were|is|are)\s+)?found)?"
+    r"|(?:no|none|nothing|zero|0)\s+(?:(?:matching|exact|verbatim)\s+)?"
+    r"(?:match(?:es)?|quote(?:s)?|passage(?:s)?|occurrence(?:s)?|result(?:s)?|hit(?:s)?)"
+    r"(?:\s+(?:(?:was|were|is|are)\s+)?found)?"
+    r"|(?:none|nothing|zero|0)\s+(?:(?:was|were|is|are)\s+)?(?:found|matched)"
+    r"|not\s+(?:an?\s+)?(?:exact|verbatim|near|approximate|partial|fuzzy|close)(?:\s+match(?:es)?)?"
+    r"|nowhere\s+near"
+    r"|(?:(?:exact|verbatim|near|approximate|partial|fuzzy|close)\s+)?(?:(?:match|quote|passage)\s+)?"
+    r"(?:(?:was|were|is|are|could|can)\s+)?not\s+(?:be\s+)?(?:found|verified|matched|located)(?:\s+(?:exact(?:ly)?|verbatim))?"
+    r"|(?:(?:exact|verbatim)\s+(?:match\s+)?|verification\s+)failed"
+    r"|failed\s+verification"
+    r"|(?:not|never)\s+(?:been\s+)?(?:verified|matched|found)(?:\s+(?:exact(?:ly)?|verbatim))?"
+    r"|unverified|unmatched"
+    r"|(?:could\s+not|couldn't|cannot|can't|can\s+not|did\s+not|didn't|does\s+not|doesn't|unable\s+to|failed\s+to)"
+    r"\s+(?:be\s+)?(?:verif(?:y|ied)|find|found|match(?:ed)?|locate(?:d)?)(?:\s+(?:exact(?:ly)?|verbatim))?"
+    r")\b",
+    re.IGNORECASE,
+)
+_NEGATED_EXACT_ONLY_RE = re.compile(
+    r"\b(?:no\s+(?:exact|verbatim)\b|not\s+(?:an?\s+)?(?:exact|verbatim)\b|(?:exact|verbatim)(?:\s+match)?\s+(?:(?:was|is|could|can)\s+)?not\b)",
     re.IGNORECASE,
 )
 _PRINTED_PAGE_RE = re.compile(
@@ -190,17 +224,26 @@ _GENERIC_PAGE_RE = re.compile(
 
 
 def _classify_verdict_fragment(fragment: str) -> str | None:
-    seg = fragment.lower()
-    if re.search(r"\b(?:not[\s_]+found|no[\s_]+match|unverified)\b", seg):
+    seg = " ".join(fragment.lower().replace("_", " ").split())
+    if not seg:
+        return None
+
+    has_negation = bool(_NEGATED_VERDICT_RE.search(seg))
+    cleaned = _NEGATED_VERDICT_RE.sub(" ", seg) if has_negation else seg
+
+    if re.search(r"\b(?:exact\s+match|verbatim)\b", cleaned):
+        return "exact"
+    if re.search(
+        r"\b(?:near\s+match|approximate|partial|fuzzy|(?:close|closest|inexact)\s+match)\b",
+        cleaned,
+    ):
+        return "near"
+    if re.search(r"\bnear\b", cleaned):
+        return "near"
+    if re.search(r"\b(?:exact|verified)\b", cleaned):
+        return "exact"
+    if has_negation:
         return "not_found"
-    if re.search(r"\b(?:exact[\s_]+match|verbatim)\b", seg):
-        return "exact"
-    if re.search(r"\b(?:near[\s_]+match|approximate|partial|fuzzy|close[\s_]+match)\b", seg):
-        return "near"
-    if re.search(r"\bnear\b", seg):
-        return "near"
-    if re.search(r"\b(?:exact|verified)\b", seg):
-        return "exact"
     return None
 
 
@@ -209,35 +252,64 @@ def _interpret_plain_text_verify_quote(raw_text: str, quote: str) -> tuple[str, 
     if not raw_text:
         return "not_found", ""
 
+    clean_quote = " ".join((quote or "").split()).strip()
     nonempty_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
     match_type: str | None = None
+    negated_exact_pending_near = False
 
     # 1. Check explicit verdict headers at the start of the first line or any labeled Verdict/Status line.
     for idx, ln in enumerate(nonempty_lines):
+        if _PASSAGE_LINE_PREFIX_RE.match(ln):
+            continue
         unquoted_head = re.split(r'["\u201c]', ln, maxsplit=1)[0]
-        if idx == 0 or re.match(r"^\s*(?:verdict|status|result|match)\b", unquoted_head, re.IGNORECASE):
-            m_verdict = _VERDICT_LINE_RE.match(unquoted_head)
-            if m_verdict:
-                token = m_verdict.group(1).lower().replace("_", " ")
-                if token.startswith(("not ", "no ", "unverified")):
+        if clean_quote:
+            unquoted_head = re.sub(re.escape(clean_quote), " ", unquoted_head, flags=re.IGNORECASE)
+        is_labeled_header = bool(
+            re.match(r"^\s*(?:verdict|status|result|match)\b", unquoted_head, re.IGNORECASE)
+        )
+        if idx == 0 or is_labeled_header or negated_exact_pending_near:
+            if _VERDICT_LINE_RE.match(unquoted_head):
+                line_verdict = _classify_verdict_fragment(unquoted_head)
+                if negated_exact_pending_near:
+                    if line_verdict == "near":
+                        match_type = "near"
+                        break
+                    continue
+                if line_verdict in ("exact", "near"):
+                    match_type = line_verdict
+                    break
+                if line_verdict == "not_found":
                     match_type = "not_found"
-                elif token.startswith(("exact", "verified", "verbatim")):
-                    match_type = "exact"
-                else:
-                    match_type = "near"
-                break
+                    if _NEGATED_EXACT_ONLY_RE.search(unquoted_head):
+                        negated_exact_pending_near = True
+                    else:
+                        break
 
     # 2. Check prefix before colon on the first line (e.g. `Quote verified exact on p. 86: ...`).
     if match_type is None and nonempty_lines:
         first_head = re.split(r'["\u201c]', nonempty_lines[0], maxsplit=1)[0]
         if ":" in first_head:
             colon_prefix = first_head.split(":", 1)[0].strip()
-            if colon_prefix.lower() not in ("quote", "passage", "excerpt", "document", "source", "query"):
+            if colon_prefix.lower() not in (
+                "quote",
+                "passage",
+                "excerpt",
+                "text",
+                "context",
+                "document",
+                "source",
+                "query",
+            ):
                 match_type = _classify_verdict_fragment(colon_prefix)
+                if (
+                    match_type == "not_found"
+                    and _NEGATED_EXACT_ONLY_RE.search(colon_prefix)
+                    and _classify_verdict_fragment(first_head) == "near"
+                ):
+                    match_type = "near"
 
     # 3. Strip all quoted passages and the echoed input quote before scanning remaining prose.
     unquoted = _QUOTED_SPAN_RE.sub(" ", raw_text)
-    clean_quote = " ".join((quote or "").split()).strip()
     if clean_quote:
         unquoted = re.sub(re.escape(clean_quote), " ", unquoted, flags=re.IGNORECASE)
 
@@ -251,13 +323,21 @@ def _interpret_plain_text_verify_quote(raw_text: str, quote: str) -> tuple[str, 
 
     page_info = ""
     if match_type in ("exact", "near"):
-        m_printed = _PRINTED_PAGE_RE.search(unquoted)
-        if m_printed:
-            page_info = re.sub(r"\s+", "", m_printed.group(1))
-        else:
-            m_generic = _GENERIC_PAGE_RE.search(unquoted)
+        positive_unquoted = re.sub(
+            r"\b(?:no\s+(?:exact|verbatim)\s+match|not\s+(?:an?\s+)?(?:exact|verbatim)(?:\s+match)?)\b[^;.\n]*",
+            " ",
+            unquoted,
+            flags=re.IGNORECASE,
+        )
+        for candidate_text in (positive_unquoted, unquoted):
+            m_printed = _PRINTED_PAGE_RE.search(candidate_text)
+            if m_printed:
+                page_info = re.sub(r"\s+", "", m_printed.group(1))
+                break
+            m_generic = _GENERIC_PAGE_RE.search(candidate_text)
             if m_generic:
                 page_info = re.sub(r"\s+", "", m_generic.group(1))
+                break
 
     return match_type, page_info
 
@@ -289,6 +369,8 @@ def interpret_verify_quote_result(
             match_type = "near"
         elif str_status in ("not_found", "none", "no_match", "missing", "false", "unverified"):
             match_type = "not_found"
+        elif str_status and _classify_verdict_fragment(str_status) is not None:
+            match_type = _classify_verdict_fragment(str_status) or "not_found"
         elif parsed.get("exact") is True or parsed.get("exact_match") is True:
             match_type = "exact"
         elif parsed.get("near") is True or parsed.get("near_match") is True:

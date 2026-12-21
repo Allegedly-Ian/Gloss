@@ -281,6 +281,9 @@ CLOSING_TRAILERS: frozenset[str] = frozenset({'"', "'", "\u201d", "\u2019", ")",
 OPENING_LEADERS: frozenset[str] = frozenset({'"', "'", "\u201c", "\u2018", "(", "[", "{"})
 
 _ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_ALPHA_DOTTED_TOKEN_RE = re.compile(r"^[A-Za-z]+(?:\.[A-Za-z]+)*$")
+_MULTI_DOT_ALPHA_ABBREV_RE = re.compile(r"^[A-Za-z]+(?:\.[A-Za-z]+)+$")
+_INTERNAL_ABBREV_CONT_RE = re.compile(r"^[A-Za-z]+\.")
 _NEXT_WORD_RE = re.compile(r"([A-Za-z]+(?:\.[A-Za-z]+)*\.?)")
 _ROMAN_NUMERAL_WITH_I_RE = re.compile(r"^[IVXLCDM]+$")
 _ROMAN_NUMERAL_NO_SINGLE_I_RE = re.compile(r"^(?:[VXLCDM][IVXLCDM]*|I[IVXLCDM]+)$")
@@ -407,6 +410,18 @@ def count_academic_sentences(text: str) -> int:
                     or next_ch in MID_SENTENCE_CONTINUATION_CHARS
                 )
 
+                # 0. Internal period inside a multi-dot alphabetic abbreviation/initialism
+                # with no following whitespace ("Ph.D.", "D.Phil.", "U.S.A.", "e.g.").
+                if (
+                    not has_closing_trailer
+                    and look == end_idx
+                    and bool(_ALPHA_DOTTED_TOKEN_RE.fullmatch(token))
+                    and bool(_INTERNAL_ABBREV_CONT_RE.match(rest))
+                ):
+                    paren_depth = temp_depth
+                    i = end_idx
+                    continue
+
                 # 1. Unambiguous non-word cues & titles ("e.g.", "i.e.", "cf.", "Dr.", "Prof.").
                 if not has_closing_trailer and token_lower in STRICT_NONTERMINAL_ABBREVS:
                     paren_depth = temp_depth
@@ -503,8 +518,9 @@ def count_academic_sentences(text: str) -> int:
                         i = end_idx
                         continue
 
-                # 8. Dotted initialism without spaces like "U.S." or "Ph.D." or "e.g."
-                if "." in token and len(token) <= 6:
+                # 8. Dotted initialism or multi-part alphabetic abbreviation without spaces
+                # like "U.S.", "U.S.A.", "Ph.D.", "D.Phil.", or "e.g."
+                if not has_closing_trailer and bool(_MULTI_DOT_ALPHA_ABBREV_RE.fullmatch(token)):
                     m_next = _NEXT_WORD_RE.match(rest.lstrip("(\"'[\u201c\u2018"))
                     next_word = m_next.group(1).rstrip(".") if m_next else ""
                     if next_word not in SENTENCE_STARTER_WORDS:

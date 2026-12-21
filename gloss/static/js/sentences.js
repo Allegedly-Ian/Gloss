@@ -61,6 +61,9 @@ const BOUNDARY_PUNCTUATION = new Set([".", "?", "!", ";", ":", "\u2014"]);
 
 const ALNUM_RE = /[A-Za-z0-9]/;
 const ALNUM_CHAR_RE = /^[A-Za-z0-9]$/;
+const ALPHA_DOTTED_TOKEN_RE = /^[A-Za-z]+(?:\.[A-Za-z]+)*$/;
+const MULTI_DOT_ALPHA_ABBREV_RE = /^[A-Za-z]+(?:\.[A-Za-z]+)+$/;
+const INTERNAL_ABBREV_CONT_RE = /^[A-Za-z]+\./;
 const DIGIT_RE = /^[0-9]$/;
 const UPPER_RE = /^[A-Z]$/;
 const LOWER_RE = /^[a-z]$/;
@@ -184,6 +187,19 @@ export function countAcademicSentences(text) {
           DIGIT_RE.test(nextCh) ||
           LOWER_RE.test(nextCh) ||
           MID_SENTENCE_CONTINUATION_CHARS.has(nextCh);
+
+        // 0. Internal period inside a multi-dot alphabetic abbreviation/initialism
+        // with no following whitespace ("Ph.D.", "D.Phil.", "U.S.A.", "e.g.").
+        if (
+          !hasClosingTrailer &&
+          look === endIdx &&
+          ALPHA_DOTTED_TOKEN_RE.test(token) &&
+          INTERNAL_ABBREV_CONT_RE.test(rest)
+        ) {
+          parenDepth = tempDepth;
+          i = endIdx;
+          continue;
+        }
 
         // 1. Unambiguous non-word cues & titles ("e.g.", "i.e.", "cf.", "Dr.", "Prof.").
         if (!hasClosingTrailer && STRICT_NONTERMINAL_ABBREVS.has(tokenLower)) {
@@ -316,8 +332,9 @@ export function countAcademicSentences(text) {
           }
         }
 
-        // 8. Dotted initialism without spaces like "U.S." or "Ph.D." or "e.g."
-        if (token.includes(".") && token.length <= 6) {
+        // 8. Dotted initialism or multi-part alphabetic abbreviation without spaces
+        // like "U.S.", "U.S.A.", "Ph.D.", "D.Phil.", or "e.g."
+        if (!hasClosingTrailer && MULTI_DOT_ALPHA_ABBREV_RE.test(token)) {
           const strippedLead = rest.replace(/^[("'\[\u201c\u2018]+/, "");
           const mNext = strippedLead.match(NEXT_WORD_RE);
           const nextWord = mNext ? mNext[1].replace(/\.+$/, "") : "";
