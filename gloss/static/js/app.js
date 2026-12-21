@@ -41,6 +41,7 @@ import {
 import {
   attachModalEvents,
   configureModalCallbacks,
+  openApiKeyPromptModal,
   openDiagnosticsModal,
   openImportOutlineModal,
   openNewPaperModal,
@@ -60,7 +61,10 @@ import {
   state,
   syncPinnedReading,
 } from "./state.js";
-import { formatAccuracyPreviewSummary } from "./workbench_helpers.js";
+import {
+  formatAccuracyPreviewSummary,
+  needsApiKeySetup,
+} from "./workbench_helpers.js";
 
 let loadPaperToken = 0;
 let sweepPreviewToken = 0;
@@ -299,7 +303,7 @@ function renderSweepPreviewPopover() {
     ? `<span class="sweep-frontier-ok">Frontier: ${escapeHtml(
         [frontier.provider, frontier.model].filter(Boolean).join(" / ")
       )}</span>`
-    : `<span class="sweep-frontier-warn">Frontier key not configured · <button class="btn-link" type="button" data-sweep-action="open-settings">Settings</button></span>`;
+    : `<span class="sweep-frontier-warn">Frontier key not configured · <button class="btn-link" type="button" data-sweep-action="open-api-key-prompt">Set API Key</button></span>`;
 
   const schedNote = scheduler.enabled
     ? scheduler.next_run_at
@@ -560,6 +564,23 @@ async function pollSchedulerStatus() {
   }
 }
 
+function syncApiKeyStatusButton() {
+  const btn = document.getElementById("api-key-status-btn");
+  if (!btn) return;
+  const settings = state.settings;
+  const unconfigured = needsApiKeySetup(settings);
+  btn.classList.toggle("hidden", !unconfigured);
+  if (!unconfigured) return;
+
+  const missing = [];
+  if (settings && !settings.frontier_configured) missing.push("Frontier Accuracy");
+  if (settings && !settings.fast_configured) missing.push("Fast Coach");
+  btn.title =
+    missing.length > 0
+      ? `${missing.join(" & ")} API key needed — click to configure`
+      : "Configure an API key for AI coaching, examples, and accuracy grading";
+}
+
 async function initApp() {
   configureEditorCallbacks({
     onReloadPaper: async (paperId) => loadPaper(paperId),
@@ -570,6 +591,7 @@ async function initApp() {
       openLibrarySuggestionsForPart(partId, preloaded),
     onOpenLibraryVerifyQuote: (docId, quote) => openLibraryVerifyQuote(docId, quote),
     onOpenSettings: () => openSettingsModal(),
+    onOpenApiKeyPrompt: (opts) => openApiKeyPromptModal(opts),
     onOpenParseOutline: () => openParseOutlineModal(),
     onOpenDiagnostics: () => openDiagnosticsModal(),
     onFocusModeChanged: (enabled) => {
@@ -627,6 +649,19 @@ async function initApp() {
     },
     onSettingsUpdated: async () => {
       state.settings = await api.getSettings();
+      syncApiKeyStatusButton();
+      if (state.settings?.fast_configured) {
+        let clearedMissingHint = false;
+        for (const [pid, hint] of Array.from(state.partCoachHint.entries())) {
+          if (hint === "missing_api_key") {
+            state.partCoachHint.delete(pid);
+            clearedMissingHint = true;
+          }
+        }
+        if (clearedMissingHint && state.currentPaper) {
+          renderOutlineEditor();
+        }
+      }
       state.sweepPreviewData = null;
       await pollSchedulerStatus();
       if (state.sweepPreviewOpen && state.currentPaper) {
@@ -651,8 +686,12 @@ async function initApp() {
         await runPaperAccuracySweep(paperId);
       } catch (err) {
         if (err.code === "missing_api_key") {
-          showToast("Configure a Frontier Accuracy API key in Settings first.", "error");
-          openSettingsModal();
+          showToast("Configure a Frontier Accuracy API key first.", "error");
+          openApiKeyPromptModal({
+            reason: "missing_api_key",
+            slot: "frontier",
+            message: err.message || "",
+          });
         } else {
           showToast(err.message, "error");
         }
@@ -865,7 +904,7 @@ async function initApp() {
         return;
       }
       found.part.draft_text = draftVal;
-      await triggerPartCoach(partId, draftVal);
+      await triggerPartCoach(partId, draftVal, { explicit: true });
       return;
     }
 
@@ -882,6 +921,10 @@ async function initApp() {
   document.getElementById("toggle-library-btn")?.addEventListener("click", () => {
     if (state.libraryDrawerOpen) closeLibraryDrawer();
     else openLibraryDrawer();
+  });
+
+  document.getElementById("api-key-status-btn")?.addEventListener("click", () => {
+    openApiKeyPromptModal({ reason: "topbar" });
   });
 
   document.getElementById("open-settings-btn")?.addEventListener("click", () => {
@@ -934,6 +977,11 @@ async function initApp() {
       openSettingsModal();
       return;
     }
+    if (action === "open-api-key-prompt") {
+      closeSweepPreviewPopover();
+      openApiKeyPromptModal({ reason: "sweep_preview", slot: "frontier" });
+      return;
+    }
     if ((action === "run-dirty" || action === "run-force") && state.currentPaper) {
       const force = action === "run-force";
       const targetPaperId = state.currentPaper.id;
@@ -954,8 +1002,12 @@ async function initApp() {
       } catch (err) {
         if (err.code === "missing_api_key") {
           closeSweepPreviewPopover();
-          showToast("Configure a Frontier Accuracy API key in Settings first.", "error");
-          openSettingsModal();
+          showToast("Configure a Frontier Accuracy API key first.", "error");
+          openApiKeyPromptModal({
+            reason: "missing_api_key",
+            slot: "frontier",
+            message: err.message || "",
+          });
         } else {
           showToast(err.message, "error");
         }
@@ -989,8 +1041,12 @@ async function initApp() {
       await runPaperAccuracySweep(targetPaperId);
     } catch (err) {
       if (err.code === "missing_api_key") {
-        showToast("Configure a Frontier Accuracy API key in Settings first.", "error");
-        openSettingsModal();
+        showToast("Configure a Frontier Accuracy API key first.", "error");
+        openApiKeyPromptModal({
+          reason: "missing_api_key",
+          slot: "frontier",
+          message: err.message || "",
+        });
       } else {
         showToast(err.message, "error");
       }
@@ -1003,6 +1059,7 @@ async function initApp() {
   // Initial data load
   try {
     state.settings = await api.getSettings();
+    syncApiKeyStatusButton();
     await refreshPaperSelect(false);
     if (state.papers.length > 0) {
       await loadPaper(state.papers[0].id);
@@ -1011,6 +1068,9 @@ async function initApp() {
     }
     await pollSchedulerStatus();
     window.setInterval(pollSchedulerStatus, 15000);
+    if (needsApiKeySetup(state.settings) && !state.apiKeyPromptDismissed && !isModalOpen()) {
+      openApiKeyPromptModal({ reason: "startup" });
+    }
   } catch (err) {
     showToast(`Failed to initialize Gloss: ${err.message}`, "error");
   }

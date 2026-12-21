@@ -142,7 +142,7 @@ class ReleaseSmokeTests(unittest.TestCase):
                             "base_url": llm.base_url,
                         },
                         "api_keys": {
-                            "openai": "sk-frontier-secret-9999",
+                            "openai": "mock-oai-cred-frontier-9999",
                             "gemini": "gem-fast-secret-8888",
                         },
                         "library_url": f"{lib.base_url}/mcp/",
@@ -155,7 +155,7 @@ class ReleaseSmokeTests(unittest.TestCase):
                 self.assertEqual(set_res["library_url"], lib.base_url)
                 self.assertTrue(set_res["library_has_password"])
                 set_blob = json.dumps(set_res)
-                for secret in ("sk-frontier-secret-9999", "gem-fast-secret-8888", "release-lib-secret-42"):
+                for secret in ("mock-oai-cred-frontier-9999", "gem-fast-secret-8888", "release-lib-secret-42"):
                     self.assertNotIn(secret, set_blob)
 
                 st_conn, conn_res = srv.request_json("POST", "/api/library/connect", {})
@@ -403,7 +403,7 @@ class ReleaseSmokeTests(unittest.TestCase):
                 self.assertEqual(prev_res["dirty_count"], 4)
                 self.assertEqual(prev_res["cached_count"], 0)
                 self.assertTrue(prev_res["frontier"]["configured"])
-                self.assertNotIn("sk-frontier-secret-9999", json.dumps(prev_res))
+                self.assertNotIn("mock-oai-cred-frontier-9999", json.dumps(prev_res))
 
                 # Trigger live background hourly scheduler sweep (1s interval) and wait cleanly
                 st_en, _ = srv.request_json(

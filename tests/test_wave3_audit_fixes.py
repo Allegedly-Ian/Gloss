@@ -653,13 +653,13 @@ class Audit0003LlmCoachAccuracySchedulerTests(unittest.TestCase):
         # Reject file:// base_url and CRLF in api_key
         with self.assertRaises(LLMConfigError):
             client.validate_config(
-                provider="openai", model="gpt-4.1", api_key="sk-1234", base_url="file:///etc/passwd"
+                provider="openai", model="gpt-4.1", api_key="mock-oai-cred-1234", base_url="file:///etc/passwd"
             )
         with self.assertRaises(LLMConfigError) as ctx:
             client.validate_config(
-                provider="openai", model="gpt-4.1", api_key="sk-secret\r\nX-Evil: 1"
+                provider="openai", model="gpt-4.1", api_key="mock-oai-cred-secret\r\nX-Evil: 1"
             )
-        self.assertNotIn("sk-secret", str(ctx.exception))
+        self.assertNotIn("mock-oai-cred-secret", str(ctx.exception))
 
         # Trailing /v1 normalization, o3 omits temperature, UTF-8 BOM + bare CR SSE framing + Gemini 1-item list
         with MockLLMServer() as mock_llm:
@@ -674,7 +674,7 @@ class Audit0003LlmCoachAccuracySchedulerTests(unittest.TestCase):
             parsed = client.stream_generate_json(
                 provider="openai",
                 model="o3",
-                api_key="sk-test-o3",
+                api_key="mock-oai-cred-o3",
                 base_url=f"{mock_llm.base_url}/v1",
                 system_prompt="Return JSON.",
                 user_prompt="Hi",
@@ -693,7 +693,7 @@ class Audit0003LlmCoachAccuracySchedulerTests(unittest.TestCase):
             g_parsed = client.stream_generate_json(
                 provider="gemini",
                 model="gemini-2.5-flash",
-                api_key="AIza-test-1234",
+                api_key="mock-gem-cred-1234",
                 base_url=f"{mock_llm.base_url}/v1beta",
                 system_prompt="Return JSON.",
                 user_prompt="Hi",
@@ -705,7 +705,7 @@ class Audit0003LlmCoachAccuracySchedulerTests(unittest.TestCase):
                 client.stream_generate_json(
                     provider="openai",
                     model="gpt-4.1-mini",
-                    api_key="sk-cancel",
+                    api_key="mock-oai-cred-cancel",
                     base_url=mock_llm.base_url,
                     system_prompt="Return JSON.",
                     user_prompt="Hi",

@@ -624,3 +624,129 @@ export function formatAccuracyPreviewSummary(preview) {
     frontierConfigured,
   };
 }
+
+/**
+ * Determine whether Gloss still needs an API key for at least one active model slot.
+ */
+export function needsApiKeySetup(settings) {
+  if (!settings || typeof settings !== "object") return false;
+  if (typeof settings.needs_api_key_prompt === "boolean") {
+    return settings.needs_api_key_prompt;
+  }
+  const providers =
+    settings.providers && typeof settings.providers === "object" ? settings.providers : {};
+  const frontierOk =
+    typeof settings.frontier_configured === "boolean"
+      ? settings.frontier_configured
+      : Boolean(settings.frontier?.provider && providers[settings.frontier.provider]?.has_key);
+  const fastOk =
+    typeof settings.fast_configured === "boolean"
+      ? settings.fast_configured
+      : Boolean(settings.fast?.provider && providers[settings.fast.provider]?.has_key);
+  return !(frontierOk && fastOk);
+}
+
+/**
+ * Resolve default provider, missing slot flags, and persistence defaults for the API Key Setup modal.
+ */
+export function resolveApiKeyPromptContext(settings, { slot = null } = {}) {
+  const safe = settings && typeof settings === "object" ? settings : {};
+  const providers = safe.providers && typeof safe.providers === "object" ? safe.providers : {};
+  const frontierProv = safe.frontier?.provider || "gemini";
+  const fastProv = safe.fast?.provider || "gemini";
+  const frontierConfigured =
+    typeof safe.frontier_configured === "boolean"
+      ? safe.frontier_configured
+      : Boolean(providers[frontierProv]?.has_key);
+  const fastConfigured =
+    typeof safe.fast_configured === "boolean"
+      ? safe.fast_configured
+      : Boolean(providers[fastProv]?.has_key);
+  const missingSlots = [];
+  if (!frontierConfigured) missingSlots.push("frontier");
+  if (!fastConfigured) missingSlots.push("fast");
+
+  let defaultProvider = frontierProv;
+  if (slot === "fast" && fastProv) {
+    defaultProvider = fastProv;
+  } else if (slot === "frontier" && frontierProv) {
+    defaultProvider = frontierProv;
+  } else if (!frontierConfigured) {
+    defaultProvider = frontierProv;
+  } else if (!fastConfigured) {
+    defaultProvider = fastProv;
+  }
+  if (!["gemini", "anthropic", "openai"].includes(defaultProvider)) {
+    defaultProvider = "gemini";
+  }
+
+  const ephemeralOnly = Boolean(safe.ephemeral_only);
+  return {
+    defaultProvider,
+    frontierConfigured,
+    fastConfigured,
+    missingSlots,
+    needsSetup: missingSlots.length > 0,
+    ephemeralOnly,
+    defaultPersist: !ephemeralOnly,
+  };
+}
+
+/**
+ * Build a `PUT /api/settings` payload for the focused API Key Setup modal.
+ * Aligns unconfigured slot(s) to the chosen provider's default preset model when switching providers,
+ * while preserving already-configured slots and custom models on matching providers.
+ */
+export function buildApiKeySetupPatch(
+  settings,
+  { provider, apiKey, persist = true, slot = null } = {}
+) {
+  const safe = settings && typeof settings === "object" ? settings : {};
+  const providers = safe.providers && typeof safe.providers === "object" ? safe.providers : {};
+  const chosenProvider = String(provider || "gemini").trim().toLowerCase();
+  const trimmedKey = String(apiKey ?? "").trim();
+  const ephemeralOnly = Boolean(safe.ephemeral_only);
+  const effectivePersist = ephemeralOnly ? false : Boolean(persist);
+
+  const patch = {
+    api_keys: { [chosenProvider]: trimmedKey },
+    persist: effectivePersist,
+  };
+
+  const ctx = resolveApiKeyPromptContext(safe, { slot });
+  const presets = providers[chosenProvider]?.presets || {};
+  const defaultFrontierModel =
+    Array.isArray(presets.frontier_models) && presets.frontier_models[0]
+      ? presets.frontier_models[0]
+      : safe.frontier?.model || "";
+  const defaultFastModel =
+    Array.isArray(presets.fast_models) && presets.fast_models[0]
+      ? presets.fast_models[0]
+      : safe.fast?.model || "";
+
+  const targetSlots = [];
+  if (slot === "frontier" || slot === "fast") {
+    const slotConfigured = slot === "frontier" ? ctx.frontierConfigured : ctx.fastConfigured;
+    if (!slotConfigured) targetSlots.push(slot);
+    const other = slot === "frontier" ? "fast" : "frontier";
+    const otherConfigured = other === "frontier" ? ctx.frontierConfigured : ctx.fastConfigured;
+    if (!otherConfigured && safe[other]?.provider === safe[slot]?.provider) {
+      targetSlots.push(other);
+    }
+  } else {
+    if (!ctx.frontierConfigured) targetSlots.push("frontier");
+    if (!ctx.fastConfigured) targetSlots.push("fast");
+  }
+
+  for (const sName of targetSlots) {
+    const currentSlot = safe[sName] || {};
+    if (currentSlot.provider !== chosenProvider) {
+      const model = sName === "frontier" ? defaultFrontierModel : defaultFastModel;
+      const slotPatch = { provider: chosenProvider, base_url: "" };
+      if (model) slotPatch.model = model;
+      patch[sName] = slotPatch;
+    }
+  }
+
+  return patch;
+}

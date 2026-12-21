@@ -127,6 +127,7 @@ class AppContext:
         db_path: str | Path | None = None,
         enable_scheduler: bool = True,
         seed_if_empty: bool = True,
+        ephemeral_only: bool = False,
         llm_timeout: float = 45.0,
         library_timeout: float = 30.0,
     ) -> None:
@@ -136,7 +137,7 @@ class AppContext:
         )
         self.data_dir = resolved_dir
         self.db = Database(resolved_db)
-        self.config = ConfigStore(self.db, resolved_secrets)
+        self.config = ConfigStore(self.db, resolved_secrets, ephemeral_only=ephemeral_only)
         self.llm = LLMClient(timeout_seconds=llm_timeout)
         self.library = LibraryMCPClient(self.config, timeout_seconds=library_timeout)
 

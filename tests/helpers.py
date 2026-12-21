@@ -767,10 +767,12 @@ class RunningGlossServer:
         *,
         enable_scheduler: bool = False,
         seed_if_empty: bool = True,
+        ephemeral_only: bool = False,
         data_dir: str | Path | None = None,
     ) -> None:
         self._enable_scheduler = enable_scheduler
         self._seed_if_empty = seed_if_empty
+        self._ephemeral_only = ephemeral_only
         self._external_data_dir = Path(data_dir) if data_dir is not None else None
         self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
         self.data_dir: Path | None = None
@@ -789,6 +791,7 @@ class RunningGlossServer:
             data_dir=self.data_dir,
             enable_scheduler=self._enable_scheduler,
             seed_if_empty=self._seed_if_empty,
+            ephemeral_only=self._ephemeral_only,
             llm_timeout=10.0,
             library_timeout=10.0,
         )

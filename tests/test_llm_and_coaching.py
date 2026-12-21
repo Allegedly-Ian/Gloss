@@ -633,7 +633,7 @@ class LLMAndCoachingTests(unittest.TestCase):
             "sentence_note": "1 of 3 sentences.",
         }
         mode = {"kind": "json_ct", "reject_status": 400}
-        secret_key = "sk-stream-secret-8888"
+        secret_key = "mock-oai-cred-stream-8888"
 
         def responder(provider: str, model: str, headers: dict[str, str], body: dict[str, Any]) -> Any:
             if mode["kind"] == "json_ct":
@@ -872,7 +872,7 @@ class LLMAndCoachingTests(unittest.TestCase):
     def test_http_coach_stream_endpoint_framing_validation_fallback_and_client_disconnect(self) -> None:
         gate_release = threading.Event()
         gate_mode = {"enabled": False, "error_secret": False, "reject_404": False}
-        secret_key = "sk-http-sse-secret-7777"
+        secret_key = "mock-oai-cred-http-sse-7777"
 
         def responder(provider: str, model: str, headers: dict[str, str], body: dict[str, Any]) -> Any:
             if gate_mode["error_secret"]:
@@ -1064,7 +1064,7 @@ class LLMAndCoachingTests(unittest.TestCase):
             self.assertEqual(classic_res["coach_feedback"]["job_state"], "satisfied")
 
     def test_stream_text_direct_all_providers_fallback_redaction_and_cancel(self) -> None:
-        secret_key = "sk-direct-stream-text-9999"
+        secret_key = "mock-oai-cred-direct-stream-9999"
         mode = {"kind": "sse", "reject_code": 405}
 
         def responder(provider: str, model: str, headers: dict[str, str], body: dict[str, Any]) -> Any:
@@ -1255,7 +1255,7 @@ class LLMAndCoachingTests(unittest.TestCase):
                 "/api/settings",
                 {
                     "fast": {"provider": "openai", "model": "gpt-4.1-mini", "base_url": llm_srv.base_url},
-                    "api_keys": {"openai": "sk-lock-stale-key"},
+                    "api_keys": {"openai": "mock-oai-cred-lock-stale"},
                 },
             )
             _, papers = srv.request_json("GET", "/api/papers")
@@ -1467,7 +1467,7 @@ class LLMAndCoachingTests(unittest.TestCase):
                 "/api/settings",
                 {
                     "fast": {"provider": "openai", "model": "gpt-4.1-mini", "base_url": llm_srv.base_url},
-                    "api_keys": {"openai": "sk-para-rollup-key"},
+                    "api_keys": {"openai": "mock-oai-cred-para-rollup"},
                 },
             )
             llm_opts["gate"] = True
@@ -1558,7 +1558,7 @@ class LLMAndCoachingTests(unittest.TestCase):
             self.assertNotEqual(mid_res["rollup_hash"], mid_res["current_rollup_hash"])
 
     def test_sse_post_header_exception_never_falls_through_and_redacts_all_secrets(self) -> None:
-        api_secret = "sk-ultra-secret-openai-9999"
+        api_secret = "mock-oai-cred-ultra-9999"
         lib_pw = "super-secret-lib-pw-8888"
         lib_tok = "bearer-secret-lib-tok-7777"
 
@@ -1735,7 +1735,7 @@ class LLMAndCoachingTests(unittest.TestCase):
                 "/api/settings",
                 {
                     "fast": {"provider": "openai", "model": "gpt-4.1-mini", "base_url": llm_srv.base_url},
-                    "api_keys": {"openai": "sk-midstream-del-secret"},
+                    "api_keys": {"openai": "mock-oai-cred-midstream-del"},
                 },
             )
             _, papers = srv.request_json("GET", "/api/papers")
@@ -1771,7 +1771,7 @@ class LLMAndCoachingTests(unittest.TestCase):
             self.assertEqual(ev_payload["status"], 404)
             self.assertEqual(ev_payload["code"], "not_found")
             self.assertEqual(ev_payload["part_id"], part_id)
-            self.assertNotIn("sk-midstream-del-secret", json.dumps(ev_payload))
+            self.assertNotIn("mock-oai-cred-midstream-del", json.dumps(ev_payload))
 
     def test_adversarial_sse_preamble_braces_and_cascade_or_presave_part_deletion(self) -> None:
         mode = {"phase": "preamble_stream"}
@@ -1845,7 +1845,7 @@ class LLMAndCoachingTests(unittest.TestCase):
                     "/api/settings",
                     {
                         "fast": {"provider": prov, "model": mod, "base_url": llm_srv.base_url},
-                        "api_keys": {prov: f"sk-preamble-{prov}-secret"},
+                        "api_keys": {prov: f"mock-{prov}-cred-preamble"},
                     },
                 )
                 st, _, resp = srv.open_sse(

@@ -28,7 +28,9 @@ python3 -m gloss
 
 By default, Gloss binds to `http://127.0.0.1:8765`, initializes a SQLite database (`gloss.db`) and a `0600` secrets file (`secrets.json`) inside `$XDG_DATA_HOME/gloss` (or `~/.local/share/gloss`), seeds a built-in philosophy outline if the database is empty, and starts the background hourly frontier accuracy scheduler.
 
-Open `http://127.0.0.1:8765` in your browser to start writing.
+When launching Gloss interactively in a terminal (`stdin` and `stdout` are TTYs) and an active model slot lacks an API key, Gloss offers a masked startup prompt (`getpass`) so you can paste a key immediately (choosing local `0600` storage or session-only memory storage) or press **Enter** to skip. Non-TTY/piped launches, `--no-prompt`, and `--quiet` skip the terminal prompt automatically and never block.
+
+Open `http://127.0.0.1:8765` in your browser to start writing. If an active model slot still lacks an API key, Gloss automatically opens a focused **API Key Setup** modal where you can choose a provider, paste a masked key, pick **Remember locally on this machine (0600)** or **Session only (in memory)**, or click **Skip for now (outline only)** — and a **Set API Key** button remains visible in the top bar (and opens on demand whenever an AI action reports `missing_api_key`) until active slots are configured.
 
 ### Local Storage & Security Defaults
 
@@ -51,7 +53,9 @@ Run `python3 -m gloss --help` to inspect all command-line options:
 | `--db PATH` | `<data-dir>/gloss.db` | Explicit SQLite database file path override (supports `:memory:` for ephemeral runs, which falls back to the XDG data directory for `secrets.json` when `--data-dir` is omitted). Can also be set via `GLOSS_DB_PATH`. |
 | `--no-scheduler` | `false` | Disable the background hourly frontier accuracy scheduler (manual sweeps remain available in the UI and API). |
 | `--no-seed` | `false` | Do not seed the built-in philosophy outline when the database is empty. |
-| `--quiet` | `false` | Suppress startup banner and per-request HTTP access logs. |
+| `--no-prompt` | `false` | Skip the interactive TTY startup prompt for missing LLM API keys (non-TTY runs never prompt). |
+| `--ephemeral-keys` | `false` | Keep entered API keys in memory for the current session only (never write API keys to `secrets.json`). |
+| `--quiet` | `false` | Suppress startup prompts, startup banner, and per-request HTTP access logs. |
 
 Example custom launch:
 
@@ -111,7 +115,7 @@ Open **Settings** (or `PUT /api/settings`) to configure:
 
 - **Custom Base URLs**: Each slot accepts an optional `http://` or `https://` `base_url` override (for OpenAI-compatible gateways or proxies; trailing `/v1` or `/v1beta` segments are normalized automatically).
 - **Hourly Scheduler Controls**: Toggle `scheduler_enabled` and set `scheduler_interval_seconds` (default `3600`, minimum `1`) in Settings. Saving unrelated settings does not reset the hourly countdown timer or tear down an active MCP session. Only drafted Parts whose content/job/readings hash has changed since `last_graded_hash` are re-graded.
-- **Secret Handling**: Leaving an API key or masked placeholder (`••••••••1234`) unchanged preserves the stored key; submitting an explicit empty string clears it.
+- **Secret Handling & Ephemeral Keys**: Leaving an API key or masked placeholder (`••••••••1234`) unchanged preserves the current key; submitting an explicit empty string clears it. `PUT /api/settings` accepts an optional `persist` boolean (default `true`): `persist: true` writes API keys to `secrets.json` (`0600`), while `persist: false` (or launching Gloss with `--ephemeral-keys`) keeps API keys strictly in process memory for the current session without writing them to disk. `GET /api/settings` exposes `frontier_configured`, `fast_configured`, `needs_api_key_prompt`, and `ephemeral_only` (with all secrets masked) so the browser UI can prompt automatically on startup or via the top-bar **Set API Key** button.
 
 ---
 

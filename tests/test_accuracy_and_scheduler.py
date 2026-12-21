@@ -702,8 +702,8 @@ class AccuracyAndSchedulerTests(unittest.TestCase):
             self.assertIsNone(cleared_pt["quote_verified_at"])
 
     def test_secret_redaction_across_degraded_services_sqlite_and_scheduler_loop(self) -> None:
-        api_key_oai = "sk-oai-degraded-secret-1111"
-        api_key_gem = "sk-gem-degraded-secret-2222"
+        api_key_oai = "mock-oai-cred-degraded-1111"
+        api_key_gem = "mock-gem-cred-degraded-2222"
         lib_pw = "pw-degraded-secret-3333"
         lib_bearer = "bearer-degraded-secret-4444"
         all_secrets = (api_key_oai, api_key_gem, lib_pw, lib_bearer)
@@ -840,8 +840,8 @@ class AccuracyAndSchedulerTests(unittest.TestCase):
         self,
     ) -> None:
         lib_pw = "pw-oauth-adv-7001"
-        oai_key = "sk-oai-oauth-adv-7002"
-        gem_key = "sk-gem-oauth-adv-7003"
+        oai_key = "mock-oai-cred-oauth-adv-7002"
+        gem_key = "mock-gem-cred-oauth-adv-7003"
 
         def llm_responder(
             provider: str,

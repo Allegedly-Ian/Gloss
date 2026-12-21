@@ -210,11 +210,19 @@ def resolve_data_paths(
 class ConfigStore:
     """Thread-safe configuration and `0600` secret file manager."""
 
-    def __init__(self, db: "Database", secrets_path: Path) -> None:
+    def __init__(
+        self,
+        db: "Database",
+        secrets_path: Path,
+        *,
+        ephemeral_only: bool = False,
+    ) -> None:
         self._db = db
         self.secrets_path = Path(secrets_path)
         self._lock = _get_secrets_path_lock(self.secrets_path)
         self._library_creds_epoch = 0
+        self.ephemeral_only = bool(ephemeral_only)
+        self._ephemeral_api_keys: dict[str, str] = {}
         self._ensure_secrets_file()
 
     def _ensure_secrets_file(self) -> None:
@@ -227,12 +235,25 @@ class ConfigStore:
                 except OSError:
                     pass
             if not self.secrets_path.exists():
-                self._write_secrets_unlocked(copy.deepcopy(DEFAULT_SECRETS))
+                if not self.ephemeral_only:
+                    self._write_secrets_unlocked(copy.deepcopy(DEFAULT_SECRETS))
             else:
                 try:
                     os.chmod(self.secrets_path, 0o600)
                 except OSError:
                     pass
+
+    def _effective_api_keys_unlocked(self, secrets_data: dict[str, Any]) -> dict[str, str]:
+        effective: dict[str, str] = {}
+        disk_keys = secrets_data.get("api_keys")
+        for provider in ("gemini", "anthropic", "openai"):
+            if provider in self._ephemeral_api_keys:
+                effective[provider] = self._ephemeral_api_keys[provider]
+            elif isinstance(disk_keys, dict) and isinstance(disk_keys.get(provider), str):
+                effective[provider] = disk_keys[provider]
+            else:
+                effective[provider] = ""
+        return effective
 
     def _read_secrets_unlocked(self) -> dict[str, Any]:
         if not self.secrets_path.exists():
@@ -371,15 +392,42 @@ class ConfigStore:
             raise ValueError(f"Unknown LLM slot: {slot_name}")
         with self._lock:
             settings = self._load_stored_settings_unlocked()
-            secrets = self._read_secrets_unlocked()
+            secrets_data = self._read_secrets_unlocked()
+            effective_keys = self._effective_api_keys_unlocked(secrets_data)
             slot = dict(settings[slot_name])
             provider = slot["provider"]
-            slot["api_key"] = secrets["api_keys"].get(provider, "")
+            slot["api_key"] = effective_keys.get(provider, "")
             return slot
 
     def is_slot_configured(self, slot_name: str) -> bool:
         slot = self.get_slot_config(slot_name)
         return bool(slot.get("provider") in VALID_PROVIDERS and slot.get("model") and slot.get("api_key"))
+
+    def get_missing_active_providers(self) -> list[dict[str, Any]]:
+        """Return distinct active slot providers (`frontier` / `fast`) lacking an API key."""
+        with self._lock:
+            settings = self._load_stored_settings_unlocked()
+            secrets_data = self._read_secrets_unlocked()
+            effective_keys = self._effective_api_keys_unlocked(secrets_data)
+            missing_by_provider: dict[str, dict[str, Any]] = {}
+            for slot_name in ("frontier", "fast"):
+                slot = settings[slot_name]
+                provider = slot.get("provider", "")
+                model = slot.get("model", "")
+                if provider not in VALID_PROVIDERS:
+                    continue
+                if model and effective_keys.get(provider, ""):
+                    continue
+                entry = missing_by_provider.get(provider)
+                if entry is None:
+                    entry = {
+                        "provider": provider,
+                        "label": PROVIDER_PRESETS[provider]["label"],
+                        "slots": [],
+                    }
+                    missing_by_provider[provider] = entry
+                entry["slots"].append(slot_name)
+            return list(missing_by_provider.values())
 
     def get_library_credentials(self) -> dict[str, Any]:
         """Return internal library URL, password, bearer override, and cached OAuth session."""
@@ -435,17 +483,21 @@ class ConfigStore:
             return bool(settings["scheduler_enabled"]), int(settings["scheduler_interval_seconds"])
 
     def redact_all_secrets(self, text: str) -> str:
-        """Scrub all stored API keys and PDF Library credentials (including encoded forms)."""
+        """Scrub all stored and ephemeral API keys plus PDF Library credentials (including encoded forms)."""
         if not text:
             return ""
         with self._lock:
             secrets_data = self._read_secrets_unlocked()
+            ephemeral_keys = list(self._ephemeral_api_keys.values())
         raw_candidates: list[str] = []
         api_keys = secrets_data.get("api_keys")
         if isinstance(api_keys, dict):
             for val in api_keys.values():
                 if isinstance(val, str) and len(val) >= 3:
                     raw_candidates.append(val)
+        for val in ephemeral_keys:
+            if isinstance(val, str) and len(val) >= 3:
+                raw_candidates.append(val)
         for key in ("library_password", "library_bearer_token"):
             val = secrets_data.get(key)
             if isinstance(val, str) and len(val) >= 3:
@@ -481,15 +533,34 @@ class ConfigStore:
         with self._lock:
             settings = self._load_stored_settings_unlocked()
             secrets_data = self._read_secrets_unlocked()
+            effective_keys = self._effective_api_keys_unlocked(secrets_data)
+            disk_keys = secrets_data.get("api_keys") or {}
 
             providers_public: dict[str, dict[str, Any]] = {}
             for provider in ("gemini", "anthropic", "openai"):
-                key_val = secrets_data["api_keys"].get(provider, "")
+                key_val = effective_keys.get(provider, "")
+                is_ephemeral = bool(key_val and provider in self._ephemeral_api_keys)
                 providers_public[provider] = {
                     "has_key": bool(key_val),
                     "masked_key": mask_secret(key_val),
+                    "ephemeral": is_ephemeral,
+                    "persisted": bool(key_val and not is_ephemeral and disk_keys.get(provider, "")),
                     "presets": PROVIDER_PRESETS[provider],
                 }
+
+            frontier_slot = settings["frontier"]
+            fast_slot = settings["fast"]
+            frontier_configured = bool(
+                frontier_slot.get("provider") in VALID_PROVIDERS
+                and frontier_slot.get("model")
+                and effective_keys.get(frontier_slot["provider"], "")
+            )
+            fast_configured = bool(
+                fast_slot.get("provider") in VALID_PROVIDERS
+                and fast_slot.get("model")
+                and effective_keys.get(fast_slot["provider"], "")
+            )
+            needs_api_key_prompt = not (frontier_configured and fast_configured)
 
             base_url = settings["library_url"]
             pw = secrets_data["library_password"]
@@ -513,6 +584,10 @@ class ConfigStore:
                 "frontier": settings["frontier"],
                 "fast": settings["fast"],
                 "providers": providers_public,
+                "frontier_configured": frontier_configured,
+                "fast_configured": fast_configured,
+                "needs_api_key_prompt": needs_api_key_prompt,
+                "ephemeral_only": self.ephemeral_only,
                 "library_url": base_url,
                 "library_has_password": bool(pw),
                 "library_masked_password": mask_secret(pw),
@@ -525,10 +600,26 @@ class ConfigStore:
                 "scheduler_interval_seconds": settings["scheduler_interval_seconds"],
             }
 
-    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+    def update_settings(
+        self,
+        patch: dict[str, Any],
+        *,
+        persist: bool | None = None,
+    ) -> dict[str, Any]:
         """Update non-secret settings and secrets (preserving omitted/masked secret fields)."""
         if not isinstance(patch, dict):
             raise ValueError("Settings payload must be a JSON object.")
+
+        if persist is not None:
+            if not isinstance(persist, bool):
+                raise ValueError("'persist' must be a boolean.")
+            persist_requested = persist
+        elif "persist" in patch and patch["persist"] is not None:
+            if not isinstance(patch["persist"], bool):
+                raise ValueError("'persist' must be a boolean.")
+            persist_requested = patch["persist"]
+        else:
+            persist_requested = True
 
         with self._lock:
             current = self._load_stored_settings_unlocked()
@@ -536,6 +627,8 @@ class ConfigStore:
             settings_to_save: dict[str, Any] = {}
             secrets_dirty = False
             library_creds_changed = False
+            effective_persist_keys = (not self.ephemeral_only) and persist_requested
+            pending_api_keys: dict[str, str] = {}
 
             for slot_name in ("frontier", "fast"):
                 if slot_name in patch and patch[slot_name] is not None:
@@ -616,8 +709,7 @@ class ConfigStore:
                         raise ValueError(f"API key for '{prov}' must be a string.")
                     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_key):
                         raise ValueError(f"API key for '{prov}' contains invalid control characters.")
-                    secrets_data["api_keys"][prov] = raw_key.strip()
-                    secrets_dirty = True
+                    pending_api_keys[prov] = raw_key.strip()
 
             # Switching to a different non-empty Library host clears old host's password/bearer
             # unless the caller supplied new credentials in the same patch.
@@ -680,6 +772,19 @@ class ConfigStore:
                         secrets_data["library_bearer_token"] = new_tok
                         secrets_dirty = True
                         library_creds_changed = True
+
+            if pending_api_keys:
+                if effective_persist_keys:
+                    for prov, cleaned in pending_api_keys.items():
+                        self._ephemeral_api_keys.pop(prov, None)
+                        secrets_data["api_keys"][prov] = cleaned
+                    secrets_dirty = True
+                else:
+                    for prov, cleaned in pending_api_keys.items():
+                        if cleaned == "" and not secrets_data["api_keys"].get(prov, ""):
+                            self._ephemeral_api_keys.pop(prov, None)
+                        else:
+                            self._ephemeral_api_keys[prov] = cleaned
 
             if secrets_dirty:
                 self._write_secrets_unlocked(secrets_data)

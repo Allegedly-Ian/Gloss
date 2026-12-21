@@ -385,7 +385,7 @@ class LibraryMCPClientTests(unittest.TestCase):
 
     def test_library_mcp_errors_redact_all_stored_secrets(self) -> None:
         lib_pw = "lib-secret-pw-4242"
-        api_key = "sk-gemini-secret-4242"
+        api_key = "mock-gem-cred-4242"
         static_tok = "direct-override-token-xyz"
 
         with MockLibraryServer(password=lib_pw) as srv:
