@@ -5,13 +5,26 @@
 
 const LOWERCASE_SINGLE_LETTER_ABBREVS = new Set(["p", "c", "v", "n"]);
 
-const NEVER_TERMINAL_ABBREVS = new Set([
-  "e.g", "i.e", "cf", "viz", "vs", "sc", "s.v", "q.v", "n.b", "ca", "fl", "approx",
-  "pp", "sec", "secs", "sect", "sects", "ch", "chs", "chap", "chaps", "pt", "pts",
-  "vol", "vols", "no", "nos", "art", "arts", "fig", "figs", "eq", "eqs", "fn", "fns",
-  "nn", "ed", "eds", "trans", "tr", "rev", "repr", "supp", "suppl", "app", "ms", "mss",
-  "bk", "bks", "par", "paras", "dr", "prof", "mr", "mrs", "mx", "st", "mt", "op", "loc",
-  "dept", "univ",
+const STRICT_NONTERMINAL_ABBREVS = new Set([
+  "e.g", "i.e", "cf", "viz", "vs", "s.v", "q.v", "n.b",
+  "dr", "prof", "mr", "mrs", "mx", "dept", "univ",
+]);
+
+const CAPITALIZED_TITLE_ABBREVS = new Set(["St", "Mt", "Ms"]);
+
+const NONWORD_LOCATOR_ABBREVS = new Set([
+  "pp", "vol", "vols", "ch", "chs", "bk", "bks", "eq", "eqs",
+  "fn", "fns", "nn", "ca", "fl", "approx",
+]);
+
+const AMBIGUOUS_WORD_ABBREVS = new Set([
+  "no", "nos", "art", "arts", "par", "paras", "app", "apps",
+  "ms", "mss", "pt", "pts", "sec", "secs", "sect", "sects",
+  "fig", "figs", "chap", "chaps", "op", "loc", "sc",
+]);
+
+const EDITORIAL_ABBREVS = new Set([
+  "ed", "eds", "trans", "tr", "rev", "repr", "supp", "suppl",
 ]);
 
 const CONTEXTUAL_ABBREVS = new Set([
@@ -22,10 +35,11 @@ const CONTEXTUAL_ABBREVS = new Set([
 const INITIAL_PRECEDING_CUES = new Set([
   "by", "see", "cf", "and", "or", "with", "from", "for", "against", "after",
   "following", "pace", "contra", "in", "as", "unlike", "like",
+  "ed", "eds", "trans", "tr",
 ]);
 
 const SENTENCE_STARTER_WORDS = new Set([
-  "A", "An", "The", "This", "That", "These", "Those", "It", "Its", "They", "Their", "Them",
+  "A", "An", "The", "This", "That", "These", "Those", "I", "It", "Its", "They", "Their", "Them",
   "We", "Our", "He", "His", "She", "Her", "One", "Each", "Every", "All", "Some", "No", "None",
   "Any", "Such", "Both", "Neither", "Either", "However", "Moreover", "Furthermore", "Therefore",
   "Thus", "Hence", "Yet", "But", "And", "Or", "Nor", "So", "For", "If", "Unless", "When",
@@ -34,26 +48,33 @@ const SENTENCE_STARTER_WORDS = new Set([
   "Over", "Across", "Through", "Against", "Despite", "Given", "According", "Suppose", "Assume",
   "Consider", "Let", "Note", "Notice", "Recall", "Indeed", "Instead", "Rather", "Nevertheless",
   "Nonetheless", "Consequently", "Accordingly", "Specifically", "Particularly", "First",
-  "Second", "Third", "Finally", "Here", "There", "Now", "Then", "Still",
+  "Second", "Third", "Finally", "Next", "Here", "There", "Now", "Then", "Still",
+  "Why", "What", "How", "Whether", "Perhaps", "Clearly", "Similarly", "Likewise",
+  "Conversely", "Otherwise",
 ]);
 
+const MID_SENTENCE_CONTINUATION_CHARS = new Set([
+  ",", ";", ":", "\u2014", "\u2013", "-", "(", "[",
+]);
 const CLOSING_TRAILERS = new Set(['"', "'", "\u201d", "\u2019", ")", "]", "}"]);
 const BOUNDARY_PUNCTUATION = new Set([".", "?", "!", ";", ":", "\u2014"]);
 
 const ALNUM_RE = /[A-Za-z0-9]/;
-const ALPHA_RE = /^[A-Za-z]$/;
+const ALNUM_CHAR_RE = /^[A-Za-z0-9]$/;
 const DIGIT_RE = /^[0-9]$/;
 const UPPER_RE = /^[A-Z]$/;
 const LOWER_RE = /^[a-z]$/;
 const NEXT_WORD_RE = /^([A-Za-z]+(?:\.[A-Za-z]+)*\.?)/;
+const ROMAN_NUMERAL_WITH_I_RE = /^[IVXLCDM]+$/;
+const ROMAN_NUMERAL_NO_SINGLE_I_RE = /^(?:[VXLCDM][IVXLCDM]*|I[IVXLCDM]+)$/;
 
-function isAlpha(ch) {
-  return Boolean(ch) && ALPHA_RE.test(ch);
+function isAlnum(ch) {
+  return Boolean(ch) && ALNUM_CHAR_RE.test(ch);
 }
 
 function extractWordBeforeDot(text, dotIdx) {
   let j = dotIdx - 1;
-  while (j >= 0 && (isAlpha(text[j]) || text[j] === ".")) {
+  while (j >= 0 && (isAlnum(text[j]) || text[j] === ".")) {
     j -= 1;
   }
   const start = j + 1;
@@ -67,7 +88,7 @@ function previousWordBefore(text, pos) {
     j -= 1;
   }
   const end = j + 1;
-  while (j >= 0 && (isAlpha(text[j]) || text[j] === ".")) {
+  while (j >= 0 && (isAlnum(text[j]) || text[j] === ".")) {
     j -= 1;
   }
   return text.slice(j + 1, end);
@@ -137,6 +158,8 @@ export function countAcademicSentences(text) {
         endIdx += 1;
       }
 
+      const hasClosingTrailer = endIdx > i + 1;
+
       const segPrefix = src.slice(segStart, dotStart).trimStart();
       const standaloneParen = segPrefix.length > 0 && (segPrefix[0] === "(" || segPrefix[0] === "[");
       if (tempDepth > 0 && !standaloneParen) {
@@ -150,24 +173,77 @@ export function countAcademicSentences(text) {
         look += 1;
       }
 
-      if (ch === "." && !isEllipsis) {
+      if (ch === "." && !isEllipsis && look < n) {
         const [token, tokenStart] = extractWordBeforeDot(src, dotStart);
         const tokenLower = token.toLowerCase();
+        const nextCh = src[look];
+        const rest = src.slice(look);
+        const mDirect = rest.match(NEXT_WORD_RE);
+        const nextWordDirect = mDirect ? mDirect[1].replace(/\.+$/, "") : "";
+        const isMidCont =
+          DIGIT_RE.test(nextCh) ||
+          LOWER_RE.test(nextCh) ||
+          MID_SENTENCE_CONTINUATION_CHARS.has(nextCh);
 
+        // 1. Unambiguous non-word cues & titles ("e.g.", "i.e.", "cf.", "Dr.", "Prof.").
+        if (!hasClosingTrailer && STRICT_NONTERMINAL_ABBREVS.has(tokenLower)) {
+          parenDepth = tempDepth;
+          i = endIdx;
+          continue;
+        }
+
+        // 2. Exact-case titles ("St. Thomas", "Mt. Olympus", "Ms. Anscombe").
         if (
-          (LOWERCASE_SINGLE_LETTER_ABBREVS.has(token) || NEVER_TERMINAL_ABBREVS.has(tokenLower)) &&
-          look < n
+          !hasClosingTrailer &&
+          CAPITALIZED_TITLE_ABBREVS.has(token) &&
+          nextWordDirect &&
+          UPPER_RE.test(nextWordDirect[0]) &&
+          !SENTENCE_STARTER_WORDS.has(nextWordDirect)
         ) {
           parenDepth = tempDepth;
           i = endIdx;
           continue;
         }
 
-        if (CONTEXTUAL_ABBREVS.has(tokenLower) && look < n) {
-          const nextCh = src[look];
+        // 3. Single-letter lowercase scholarly abbreviations ("p. 86", "n. 4", "c. 1700", "Clarke v. Leibniz").
+        if (!hasClosingTrailer && LOWERCASE_SINGLE_LETTER_ABBREVS.has(token)) {
           if (
-            nextCh === "," || nextCh === ";" || nextCh === ":" || nextCh === "\u2014" ||
-            nextCh === "-" || LOWER_RE.test(nextCh) || DIGIT_RE.test(nextCh)
+            DIGIT_RE.test(nextCh) ||
+            LOWER_RE.test(nextCh) ||
+            nextCh === "(" ||
+            nextCh === "["
+          ) {
+            parenDepth = tempDepth;
+            i = endIdx;
+            continue;
+          }
+          if (token === "v") {
+            const prevV = previousWordBefore(src.slice(segStart, n), tokenStart - segStart).replace(
+              /^\.+|\.+$/g,
+              ""
+            );
+            if (
+              prevV &&
+              UPPER_RE.test(prevV[0]) &&
+              nextWordDirect &&
+              UPPER_RE.test(nextWordDirect[0]) &&
+              !SENTENCE_STARTER_WORDS.has(nextWordDirect)
+            ) {
+              parenDepth = tempDepth;
+              i = endIdx;
+              continue;
+            }
+          }
+        }
+
+        // 4. Non-word bibliographic locators ("pp. 21-23", "Vol. II", "Bk. I", "Ch. 3", "eq. (4)").
+        if (!hasClosingTrailer && NONWORD_LOCATOR_ABBREVS.has(tokenLower)) {
+          if (
+            isMidCont ||
+            ROMAN_NUMERAL_WITH_I_RE.test(nextWordDirect) ||
+            (nextWordDirect.length === 1 &&
+              UPPER_RE.test(nextWordDirect) &&
+              nextWordDirect !== "A")
           ) {
             parenDepth = tempDepth;
             i = endIdx;
@@ -175,8 +251,74 @@ export function countAcademicSentences(text) {
           }
         }
 
-        if (token.includes(".") && token.length <= 6 && look < n) {
-          const strippedLead = src.slice(look).replace(/^[("'\[\u201c\u2018]+/, "");
+        // 5. Ambiguous real-word abbreviations ("no. 4", "Art. IV", "par. 12", "app. B", "ms. 14", "sec. 2").
+        if (!hasClosingTrailer && AMBIGUOUS_WORD_ABBREVS.has(tokenLower)) {
+          if (isMidCont || ROMAN_NUMERAL_NO_SINGLE_I_RE.test(nextWordDirect)) {
+            parenDepth = tempDepth;
+            i = endIdx;
+            continue;
+          }
+          if (
+            tokenLower === "app" ||
+            tokenLower === "fig" ||
+            tokenLower === "pt" ||
+            tokenLower === "sec"
+          ) {
+            if (
+              nextWordDirect.length === 1 &&
+              UPPER_RE.test(nextWordDirect) &&
+              nextWordDirect !== "A" &&
+              nextWordDirect !== "I"
+            ) {
+              parenDepth = tempDepth;
+              i = endIdx;
+              continue;
+            }
+            if (token && UPPER_RE.test(token[0]) && nextWordDirect === "A") {
+              const afterA = rest.slice(1).trimStart();
+              if (
+                !afterA ||
+                LOWER_RE.test(afterA[0]) ||
+                afterA[0] === "," ||
+                afterA[0] === ";" ||
+                afterA[0] === ":" ||
+                afterA[0] === ")" ||
+                afterA[0] === "]"
+              ) {
+                parenDepth = tempDepth;
+                i = endIdx;
+                continue;
+              }
+            }
+          }
+        }
+
+        // 6. Editorial/bibliographic abbreviations ("ed. J. Earman", "2nd rev. ed., p. 5", "trans. Kemp Smith").
+        if (!hasClosingTrailer && EDITORIAL_ABBREVS.has(tokenLower)) {
+          if (
+            isMidCont ||
+            (nextWordDirect &&
+              UPPER_RE.test(nextWordDirect[0]) &&
+              !SENTENCE_STARTER_WORDS.has(nextWordDirect))
+          ) {
+            parenDepth = tempDepth;
+            i = endIdx;
+            continue;
+          }
+        }
+
+        // 7. Contextual abbreviations ("Earman et al. (1987)", "ibid. (p. 52)", "etc. (see sec. 2)").
+        if (CONTEXTUAL_ABBREVS.has(tokenLower)) {
+          if (isMidCont) {
+            parenDepth = tempDepth;
+            i = endIdx;
+            continue;
+          }
+        }
+
+        // 8. Dotted initialism without spaces like "U.S." or "Ph.D." or "e.g."
+        if (token.includes(".") && token.length <= 6) {
+          const strippedLead = rest.replace(/^[("'\[\u201c\u2018]+/, "");
           const mNext = strippedLead.match(NEXT_WORD_RE);
           const nextWord = mNext ? mNext[1].replace(/\.+$/, "") : "";
           if (!SENTENCE_STARTER_WORDS.has(nextWord)) {
@@ -186,8 +328,8 @@ export function countAcademicSentences(text) {
           }
         }
 
-        if (token.length === 1 && UPPER_RE.test(token) && look < n) {
-          const rest = src.slice(look);
+        // 9. Single uppercase initial like "W." in "W. V. O. Quine" or "T. Maudlin".
+        if (token.length === 1 && UPPER_RE.test(token)) {
           if (rest.length >= 2 && UPPER_RE.test(rest[0]) && rest[1] === ".") {
             parenDepth = tempDepth;
             i = endIdx;
@@ -196,8 +338,6 @@ export function countAcademicSentences(text) {
 
           const prevWord = previousWordBefore(src.slice(segStart, n), tokenStart - segStart);
           const prevClean = prevWord.replace(/^\.+|\.+$/g, "");
-          const mNext = rest.match(NEXT_WORD_RE);
-          const nextWord = mNext ? mNext[1].replace(/\.+$/, "") : "";
 
           if (!ALNUM_RE.test(src.slice(segStart, tokenStart))) {
             parenDepth = tempDepth;
@@ -212,7 +352,7 @@ export function countAcademicSentences(text) {
 
           if (
             (isAfterInitial || INITIAL_PRECEDING_CUES.has(prevClean.toLowerCase())) &&
-            !SENTENCE_STARTER_WORDS.has(nextWord)
+            !SENTENCE_STARTER_WORDS.has(nextWordDirect)
           ) {
             parenDepth = tempDepth;
             i = endIdx;
@@ -225,7 +365,9 @@ export function countAcademicSentences(text) {
         const nextVisible = src[look];
         if (
           LOWER_RE.test(nextVisible) ||
-          nextVisible === "," || nextVisible === ";" || nextVisible === ":"
+          nextVisible === "," ||
+          nextVisible === ";" ||
+          nextVisible === ":"
         ) {
           parenDepth = tempDepth;
           i = endIdx;

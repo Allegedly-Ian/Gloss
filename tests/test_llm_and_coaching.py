@@ -426,6 +426,80 @@ class LLMAndCoachingTests(unittest.TestCase):
         self.assertIn("inner_example", parsed["rationale"])
         self.assertNotIn("inner_example", parsed)
 
+    def test_stale_equal_seq_after_draft_clear_is_rejected_without_overwriting_draft(self) -> None:
+        paper = self.db.create_paper("Seq Boundary Race", init_structure=True)
+        part_id = paper["sections"][0]["paragraphs"][0]["parts"][0]["id"]
+        self.assertEqual(self.db.get_part(part_id)["coach_seq"], 0)
+
+        # Clearing draft bumps coach_seq from 0 to 1 before an already-dispatched seq=1 arrives
+        cleared = self.db.update_part(part_id, draft_text="")
+        self.assertEqual(cleared["coach_seq"], 1)
+        self.assertEqual(cleared["draft_text"], "")
+
+        with MockLLMServer() as srv:
+            self.config.update_settings(
+                {
+                    "fast": {"provider": "openai", "model": "gpt-4.1-mini", "base_url": srv.base_url},
+                    "api_keys": {"openai": "oai-seq-eq-key"},
+                }
+            )
+            stale_res = self.coach.coach_part(
+                part_id,
+                draft_text="Obsolete seq=1 draft that must not resurrect.",
+                seq=1,
+            )
+            self.assertTrue(stale_res["stale"])
+            self.assertEqual(len(srv.requests), 0)
+
+            persisted = self.db.get_part(part_id)
+            self.assertEqual(persisted["draft_text"], "")
+            self.assertIsNone(persisted["coach_feedback"])
+            self.assertEqual(persisted["coach_seq"], 1)
+
+            # Next strictly higher sequence (seq=2) succeeds, while duplicate seq=2 is rejected
+            fresh_res = self.coach.coach_part(part_id, draft_text="Fresh seq=2 draft.", seq=2)
+            self.assertFalse(fresh_res["stale"])
+            self.assertEqual(len(srv.requests), 1)
+            self.assertEqual(self.db.get_part(part_id)["draft_text"], "Fresh seq=2 draft.")
+
+            dup_res = self.coach.coach_part(part_id, draft_text="Duplicate seq=2 draft.", seq=2)
+            self.assertTrue(dup_res["stale"])
+            self.assertEqual(len(srv.requests), 1)
+            self.assertEqual(self.db.get_part(part_id)["draft_text"], "Fresh seq=2 draft.")
+
+    def test_gemini_wire_extraction_ignores_null_text_parts(self) -> None:
+        mixed_envelope = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"thought": True, "text": None},
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "status": "green",
+                                        "summary": "Clean extraction.",
+                                        "rationale": "Null text part was ignored rather than stringified.",
+                                        "citations": [],
+                                    }
+                                )
+                            },
+                        ]
+                    }
+                }
+            ]
+        }
+        raw_text = LLMClient._extract_wire_text("gemini", mixed_envelope)
+        self.assertFalse(raw_text.startswith("None"))
+        parsed = validate_accuracy_payload(extract_json_object(raw_text))
+        self.assertEqual(parsed["status"], "green")
+
+        null_only_envelope = {"candidates": [{"content": {"parts": [{"text": None}]}}]}
+        empty_text = LLMClient._extract_wire_text("gemini", null_only_envelope)
+        self.assertEqual(empty_text, "")
+        with self.assertRaises(LLMSchemaError):
+            extract_json_object(empty_text)
+
 
 if __name__ == "__main__":
     unittest.main()

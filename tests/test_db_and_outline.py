@@ -340,6 +340,81 @@ Job: Establish frame-relative simultaneity in Minkowski spacetime.
         self.assertIn(r"\{ \}", tex_manuscript)
         self.assertIn("---", tex_manuscript)
 
+    def test_markdown_outline_import_preserves_part_words_and_strips_explicit_part_prefixes(
+        self,
+    ) -> None:
+        md_outline = """# Ontology of Spacetime Particulars
+**Author:** T. Maudlin
+**Thesis:** Metric essentialism individuates spacetime points structurally.
+
+## 1. Substantival Particulars and Covariance
+**Job:** Distinguish haecceitistic particulars from structural roles.
+
+### Paragraph-level symmetry constraints
+- Particulars in substantivalist ontologies retain primitive numerical identity.
+- Partly because of general covariance, hole-dragged models remain solutions.
+- Part of Maudlin's reply appeals to counterpart relations across worlds.
+- Part 1 job.
+- Part-whole relations in substantival spacetime resist mereological reduction.
+- Part 1-based indexing of manifold neighborhoods.
+
+### Paragraph 2: Explicit prefix delimiters
+- Part 1: Define manifold substantivalism cleanly.
+- Part 1.2 - Specify the smooth hole diffeomorphism.
+- Part 1.3. Show general covariance of dragged fields.
+- Part: State Leibniz Equivalence.
+- Part \u2014 Derive underdetermination inside H.
+- [Part] Clarify Earman and Norton's methodological moral.
+- [Part 2]: Contrast fixed and dynamical metrics.
+
+### Paragraph 3
+**Job:** Bare H4 part heading with explicit Job metadata line.
+#### Part 1
+**Job:** State the focal modal thesis in 1-3 sentences.
+"""
+        parsed = parse_outline(md_outline, fmt="markdown")
+        self.assertEqual(parsed["author"], "T. Maudlin")
+        self.assertEqual(
+            parsed["thesis"],
+            "Metric essentialism individuates spacetime points structurally.",
+        )
+        sec = parsed["sections"][0]
+        self.assertEqual(sec["job"], "Distinguish haecceitistic particulars from structural roles.")
+
+        para1 = sec["paragraphs"][0]
+        self.assertEqual(para1["job"], "Paragraph-level symmetry constraints")
+        self.assertEqual(
+            [pt["job"] for pt in para1["parts"]],
+            [
+                "Particulars in substantivalist ontologies retain primitive numerical identity.",
+                "Partly because of general covariance, hole-dragged models remain solutions.",
+                "Part of Maudlin's reply appeals to counterpart relations across worlds.",
+                "Part 1 job.",
+                "Part-whole relations in substantival spacetime resist mereological reduction.",
+                "Part 1-based indexing of manifold neighborhoods.",
+            ],
+        )
+
+        para2 = sec["paragraphs"][1]
+        self.assertEqual(para2["job"], "Explicit prefix delimiters")
+        self.assertEqual(
+            [pt["job"] for pt in para2["parts"]],
+            [
+                "Define manifold substantivalism cleanly.",
+                "Specify the smooth hole diffeomorphism.",
+                "Show general covariance of dragged fields.",
+                "State Leibniz Equivalence.",
+                "Derive underdetermination inside H.",
+                "Clarify Earman and Norton's methodological moral.",
+                "Contrast fixed and dynamical metrics.",
+            ],
+        )
+
+        para3 = sec["paragraphs"][2]
+        self.assertEqual(para3["job"], "Bare H4 part heading with explicit Job metadata line.")
+        self.assertEqual(len(para3["parts"]), 1)
+        self.assertEqual(para3["parts"][0]["job"], "State the focal modal thesis in 1-3 sentences.")
+
 
 if __name__ == "__main__":
     unittest.main()

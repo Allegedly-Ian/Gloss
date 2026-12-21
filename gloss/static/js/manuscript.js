@@ -3,7 +3,7 @@
  */
 
 import { api } from "./api.js";
-import { escapeHtml, state } from "./state.js";
+import { escapeHtml, flushPendingAutosaves, state } from "./state.js";
 
 export function renderManuscriptPreview() {
   const root = document.getElementById("manuscript-preview-root");
@@ -74,7 +74,8 @@ export function renderManuscriptPreview() {
   root.innerHTML = html.join("");
 }
 
-export function triggerDownloadExport(format) {
+export async function triggerDownloadExport(format) {
+  await flushPendingAutosaves();
   const paper = state.currentPaper;
   if (!paper) return;
   const url = api.downloadExportUrl(paper.id, format, state.includePlaceholders);

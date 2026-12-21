@@ -9,6 +9,7 @@ import http.client
 import http.cookiejar
 import itertools
 import json
+import re
 import secrets
 import threading
 import time
@@ -167,6 +168,100 @@ def _try_parse_json(text: str) -> Any:
         return None
 
 
+_QUOTED_SPAN_RE = re.compile(r'"[^"]*"|\u201c[^\u201c\u201d]*\u201d')
+_VERDICT_LINE_RE = re.compile(
+    r"^\s*(?:(?:verdict|status|result|match(?:\s+type)?)\s*[:=\-]\s*)?"
+    r"(?:[\[\(\u2713\u2714\u2717\u2718*-]+\s*)?"
+    r"("
+    r"not[\s_]+found|no[\s_]+match(?:\s+found)?|unverified"
+    r"|exact(?:[\s_]+match)?|verified(?:\s+exact)?|verbatim(?:\s+match)?"
+    r"|(?:near|approximate|partial|fuzzy|close)(?:[\s_]+match)?"
+    r")\b",
+    re.IGNORECASE,
+)
+_PRINTED_PAGE_RE = re.compile(
+    r"\bprinted(?:\s+pages?|\s+pp?\.?)?\s*[:#]?\s*([0-9]+(?:\s*[\-\u2013]\s*[0-9]+)?|[ivxlcdm]+)\b",
+    re.IGNORECASE,
+)
+_GENERIC_PAGE_RE = re.compile(
+    r"\b(?:pdf\s+)?(?:pages?|pp?\.)\s*[:#]?\s*([0-9]+(?:\s*[\-\u2013]\s*[0-9]+)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _classify_verdict_fragment(fragment: str) -> str | None:
+    seg = fragment.lower()
+    if re.search(r"\b(?:not[\s_]+found|no[\s_]+match|unverified)\b", seg):
+        return "not_found"
+    if re.search(r"\b(?:exact[\s_]+match|verbatim)\b", seg):
+        return "exact"
+    if re.search(r"\b(?:near[\s_]+match|approximate|partial|fuzzy|close[\s_]+match)\b", seg):
+        return "near"
+    if re.search(r"\bnear\b", seg):
+        return "near"
+    if re.search(r"\b(?:exact|verified)\b", seg):
+        return "exact"
+    return None
+
+
+def _interpret_plain_text_verify_quote(raw_text: str, quote: str) -> tuple[str, str]:
+    """Extract `(match_type, page_info)` from plain-text `verify_quote` output without echoed-quote poisoning."""
+    if not raw_text:
+        return "not_found", ""
+
+    nonempty_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    match_type: str | None = None
+
+    # 1. Check explicit verdict headers at the start of the first line or any labeled Verdict/Status line.
+    for idx, ln in enumerate(nonempty_lines):
+        unquoted_head = re.split(r'["\u201c]', ln, maxsplit=1)[0]
+        if idx == 0 or re.match(r"^\s*(?:verdict|status|result|match)\b", unquoted_head, re.IGNORECASE):
+            m_verdict = _VERDICT_LINE_RE.match(unquoted_head)
+            if m_verdict:
+                token = m_verdict.group(1).lower().replace("_", " ")
+                if token.startswith(("not ", "no ", "unverified")):
+                    match_type = "not_found"
+                elif token.startswith(("exact", "verified", "verbatim")):
+                    match_type = "exact"
+                else:
+                    match_type = "near"
+                break
+
+    # 2. Check prefix before colon on the first line (e.g. `Quote verified exact on p. 86: ...`).
+    if match_type is None and nonempty_lines:
+        first_head = re.split(r'["\u201c]', nonempty_lines[0], maxsplit=1)[0]
+        if ":" in first_head:
+            colon_prefix = first_head.split(":", 1)[0].strip()
+            if colon_prefix.lower() not in ("quote", "passage", "excerpt", "document", "source", "query"):
+                match_type = _classify_verdict_fragment(colon_prefix)
+
+    # 3. Strip all quoted passages and the echoed input quote before scanning remaining prose.
+    unquoted = _QUOTED_SPAN_RE.sub(" ", raw_text)
+    clean_quote = " ".join((quote or "").split()).strip()
+    if clean_quote:
+        unquoted = re.sub(re.escape(clean_quote), " ", unquoted, flags=re.IGNORECASE)
+
+    if match_type is None:
+        match_type = _classify_verdict_fragment(unquoted)
+    if match_type is None:
+        if re.search(r"\b(?:found|matched|match)\b", unquoted, re.IGNORECASE):
+            match_type = "exact"
+        else:
+            match_type = "not_found"
+
+    page_info = ""
+    if match_type in ("exact", "near"):
+        m_printed = _PRINTED_PAGE_RE.search(unquoted)
+        if m_printed:
+            page_info = re.sub(r"\s+", "", m_printed.group(1))
+        else:
+            m_generic = _GENERIC_PAGE_RE.search(unquoted)
+            if m_generic:
+                page_info = re.sub(r"\s+", "", m_generic.group(1))
+
+    return match_type, page_info
+
+
 def interpret_verify_quote_result(
     *,
     quote: str,
@@ -181,22 +276,28 @@ def interpret_verify_quote_result(
     page_info = ""
 
     if isinstance(parsed, dict):
-        raw_status = str(
-            parsed.get("match_type")
-            or parsed.get("status")
-            or parsed.get("verdict")
-            or parsed.get("match")
-            or ""
-        ).strip().lower()
-        if raw_status in ("exact", "exact_match", "verified"):
+        str_status = ""
+        for key in ("match_type", "status", "verdict", "match"):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                str_status = val.strip().lower()
+                break
+
+        if str_status in ("exact", "exact_match", "verified", "verbatim"):
             match_type = "exact"
-        elif raw_status in ("near", "near_match", "approximate", "fuzzy", "partial"):
+        elif str_status in ("near", "near_match", "approximate", "fuzzy", "partial", "close"):
             match_type = "near"
-        elif raw_status in ("not_found", "none", "no_match", "missing", "false"):
+        elif str_status in ("not_found", "none", "no_match", "missing", "false", "unverified"):
             match_type = "not_found"
-        elif parsed.get("exact") is True:
+        elif parsed.get("exact") is True or parsed.get("exact_match") is True:
             match_type = "exact"
-        elif parsed.get("found") is True or parsed.get("matched") is True:
+        elif parsed.get("near") is True or parsed.get("near_match") is True:
+            match_type = "near"
+        elif (
+            parsed.get("found") is True
+            or parsed.get("matched") is True
+            or parsed.get("match") is True
+        ):
             raw_sim = parsed.get("similarity")
             sim_val = 1.0
             if isinstance(raw_sim, (int, float)) and not isinstance(raw_sim, bool):
@@ -212,13 +313,7 @@ def interpret_verify_quote_result(
         if raw_page is not None and str(raw_page).strip():
             page_info = str(raw_page).strip()
     else:
-        lower = raw_text.lower()
-        if "not found" in lower or "no match" in lower or "not_found" in lower:
-            match_type = "not_found"
-        elif "near" in lower or "approximate" in lower or "partial" in lower or "fuzzy" in lower:
-            match_type = "near"
-        elif "exact" in lower or "verified" in lower or "found" in lower or "match" in lower:
-            match_type = "exact"
+        match_type, page_info = _interpret_plain_text_verify_quote(raw_text, quote)
 
     return {
         "quote": quote,

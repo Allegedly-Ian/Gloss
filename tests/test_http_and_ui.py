@@ -629,6 +629,8 @@ class HTTPAndUIContractTests(unittest.TestCase):
         api_js = (js_dir / "api.js").read_text(encoding="utf-8")
         app_js = (js_dir / "app.js").read_text(encoding="utf-8")
         library_js = (js_dir / "library.js").read_text(encoding="utf-8")
+        manuscript_js = (js_dir / "manuscript.js").read_text(encoding="utf-8")
+        state_js = (js_dir / "state.js").read_text(encoding="utf-8")
 
         self.assertIn("AbortController", editor_js)
         self.assertIn("650", editor_js)
@@ -642,6 +644,15 @@ class HTTPAndUIContractTests(unittest.TestCase):
         self.assertIn("browseForm", library_js)
         self.assertIn("lib-preview-output-slot", library_js)
         self.assertIn(r"\u2014", sentences_js)
+
+        # Autosave tracking & flush-before-action contracts
+        self.assertIn("autosaveInFlight", state_js)
+        self.assertIn("export async function flushPendingAutosaves()", state_js)
+        self.assertIn("export function hasPendingAutosaves()", state_js)
+        self.assertIn("await flushPendingAutosaves();", app_js)
+        self.assertIn("!hasPendingAutosaves()", app_js)
+        self.assertIn("await flushPendingAutosaves();", manuscript_js)
+        self.assertGreaterEqual(editor_js.count("await flushPendingAutosaves();"), 16)
 
         # Verify balanced brackets/braces/parens/quotes/template-literals across every JS file
         for p in sorted(js_dir.glob("*.js")):

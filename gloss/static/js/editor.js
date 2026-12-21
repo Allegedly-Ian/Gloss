@@ -11,18 +11,20 @@ import {
   isBoundaryTrigger,
 } from "./sentences.js";
 import {
+  clearAllCoachTimers,
+  discardPendingAutosaves,
   escapeHtml,
   findPartInPaper,
+  flushPendingAutosaves,
   nextCoachSeqForPart,
   recomputePaperTallies,
   replacePartInState,
-  setAutosaveStatus,
+  scheduleAutosave,
   showToast,
   state,
 } from "./state.js";
 
 const COACH_DEBOUNCE_MS = 650;
-const AUTOSAVE_DEBOUNCE_MS = 400;
 
 let callbacks = {
   onReloadPaper: async () => {},
@@ -724,26 +726,6 @@ export function patchPartSubviews(partId, { updateExampleValue = false } = {}) {
   renderManuscriptPreview();
 }
 
-function scheduleAutosave(key, fn) {
-  setAutosaveStatus("Saving…");
-  if (state.autosaveTimers.has(key)) {
-    window.clearTimeout(state.autosaveTimers.get(key));
-  }
-  const timer = window.setTimeout(async () => {
-    state.autosaveTimers.delete(key);
-    try {
-      await fn();
-      if (state.autosaveTimers.size === 0) {
-        setAutosaveStatus("Saved");
-      }
-    } catch (err) {
-      setAutosaveStatus("Save error");
-      showToast(`Autosave failed: ${err.message}`, "error");
-    }
-  }, AUTOSAVE_DEBOUNCE_MS);
-  state.autosaveTimers.set(key, timer);
-}
-
 export async function triggerPartCoach(partId, draftText) {
   // Cancel any pending debounce timer for this Part.
   if (state.partCoachTimers.has(partId)) {
@@ -772,8 +754,14 @@ export async function triggerPartCoach(partId, draftText) {
       { draft_text: draftText, seq },
       controller.signal
     );
-    // Ignore stale/out-of-order responses.
+    // Ignore stale/out-of-order responses while keeping local seq caught up with server.
     if ((state.partCoachSeq.get(partId) || 0) !== seq || res.stale) {
+      if (res.part && res.part.coach_seq) {
+        const prevSeq = state.partCoachSeq.get(partId) || 0;
+        if (res.part.coach_seq > prevSeq) {
+          state.partCoachSeq.set(partId, res.part.coach_seq);
+        }
+      }
       return;
     }
     if (res.part) {
@@ -931,7 +919,8 @@ export function attachEditorEvents() {
 
     if (field === "part-job" || field === "part-example") {
       const partId = Number(target.dataset.partId);
-      const found = findPartInPaper(paper, partId);
+      const ownerPaper = paper;
+      const found = findPartInPaper(ownerPaper, partId);
       if (!found) return;
       if (field === "part-job") {
         found.part.job = target.value;
@@ -944,21 +933,24 @@ export function attachEditorEvents() {
       }
       patchPartSubviews(partId);
       scheduleAutosave(`part-meta-${partId}`, async () => {
-        const cur = findPartInPaper(state.currentPaper, partId);
+        const cur = findPartInPaper(ownerPaper, partId);
         if (!cur) return;
         const updated = await api.updatePart(partId, {
           job: cur.part.job,
           example_text: cur.part.example_text,
         });
-        mergePartFromServer(partId, updated);
-        patchPartSubviews(partId);
+        if (state.currentPaper && state.currentPaper.id === ownerPaper.id) {
+          mergePartFromServer(partId, updated);
+          patchPartSubviews(partId);
+        }
       });
       return;
     }
 
     if (field === "part-draft") {
       const partId = Number(target.dataset.partId);
-      const found = findPartInPaper(paper, partId);
+      const ownerPaper = paper;
+      const found = findPartInPaper(ownerPaper, partId);
       if (!found) return;
       const val = target.value;
       found.part.draft_text = val;
@@ -975,11 +967,13 @@ export function attachEditorEvents() {
 
       // Schedule non-blocking draft persistence
       scheduleAutosave(`part-draft-${partId}`, async () => {
-        const cur = findPartInPaper(state.currentPaper, partId);
+        const cur = findPartInPaper(ownerPaper, partId);
         if (!cur) return;
         const updated = await api.updatePart(partId, { draft_text: cur.part.draft_text });
-        mergePartFromServer(partId, updated);
-        patchPartSubviews(partId);
+        if (state.currentPaper && state.currentPaper.id === ownerPaper.id) {
+          mergePartFromServer(partId, updated);
+          patchPartSubviews(partId);
+        }
       });
 
       // Real-time fast coach: immediate on sentence/clause boundary punctuation, 650ms debounce otherwise
@@ -1039,6 +1033,7 @@ export function attachEditorEvents() {
 
       if (action === "coach-now") {
         const partId = Number(btn.dataset.partId);
+        await flushPendingAutosaves();
         const found = findPartInPaper(state.currentPaper, partId);
         if (found) await triggerPartCoach(partId, found.part.draft_text || "");
         return;
@@ -1049,6 +1044,7 @@ export function attachEditorEvents() {
         btn.disabled = true;
         btn.textContent = "Generating…";
         try {
+          await flushPendingAutosaves();
           const res = await api.generatePartExample(partId);
           mergePartFromServer(partId, res.part, { overwriteExample: true });
           patchPartSubviews(partId, { updateExampleValue: true });
@@ -1066,6 +1062,7 @@ export function attachEditorEvents() {
         const sectionId = Number(btn.dataset.sectionId);
         btn.disabled = true;
         try {
+          await flushPendingAutosaves();
           const res = await api.generateSectionExamples(sectionId, true);
           await callbacks.onReloadPaper(paperId);
           showToast(`Generated ${res.generated_count} example(s) in section.`, "success");
@@ -1078,6 +1075,7 @@ export function attachEditorEvents() {
       if (action === "generate-paper-examples") {
         btn.disabled = true;
         try {
+          await flushPendingAutosaves();
           const res = await api.generatePaperExamples(paperId, true);
           await callbacks.onReloadPaper(paperId);
           showToast(`Generated ${res.generated_count} missing example(s).`, "success");
@@ -1089,8 +1087,8 @@ export function attachEditorEvents() {
 
       if (action === "check-part-accuracy") {
         const partId = Number(btn.dataset.partId);
-        const found = findPartInPaper(state.currentPaper, partId);
-        if (found && !(found.part.draft_text || "").trim()) {
+        const preCheck = findPartInPaper(state.currentPaper, partId);
+        if (preCheck && !(preCheck.part.draft_text || "").trim()) {
           showToast("Write at least one sentence in this Part before grading accuracy.", "info");
           return;
         }
@@ -1098,6 +1096,12 @@ export function attachEditorEvents() {
         const origText = btn.textContent;
         btn.textContent = "Grading…";
         try {
+          await flushPendingAutosaves();
+          const found = findPartInPaper(state.currentPaper, partId);
+          if (found && !(found.part.draft_text || "").trim()) {
+            showToast("Write at least one sentence in this Part before grading accuracy.", "info");
+            return;
+          }
           const res = await api.checkPartAccuracy(partId, true);
           if (res.part) {
             mergePartFromServer(partId, res.part);
@@ -1106,7 +1110,7 @@ export function attachEditorEvents() {
             patchPartSubviews(partId);
             showToast(
               `Accuracy graded: ${(res.part.accuracy_status || "").toUpperCase()}`,
-              "success"
+               "success"
             );
           }
         } finally {
@@ -1166,6 +1170,7 @@ export function attachEditorEvents() {
       }
 
       if (action === "insert-section-below") {
+        await flushPendingAutosaves();
         const pos = Number(btn.dataset.position);
         await api.createSection(paperId, {
           title: `${pos + 1}. New Section`,
@@ -1179,6 +1184,7 @@ export function attachEditorEvents() {
       }
 
       if (action === "insert-paragraph-below") {
+        await flushPendingAutosaves();
         await api.createParagraph(Number(btn.dataset.sectionId), {
           job: "",
           position: Number(btn.dataset.position),
@@ -1190,6 +1196,7 @@ export function attachEditorEvents() {
 
       // Hierarchy CRUD & Reordering
       if (action === "add-section") {
+        await flushPendingAutosaves();
         const nextNum = (state.currentPaper.sections || []).length + 1;
         await api.createSection(paperId, {
           title: `${nextNum}. New Section`,
@@ -1202,6 +1209,7 @@ export function attachEditorEvents() {
       }
 
       if (action === "move-section") {
+        await flushPendingAutosaves();
         await api.moveSection(Number(btn.dataset.sectionId), btn.dataset.direction);
         await callbacks.onReloadPaper(paperId);
         return;
@@ -1209,6 +1217,7 @@ export function attachEditorEvents() {
 
       if (action === "delete-section") {
         if (!window.confirm("Delete this Section and all of its Paragraphs and Parts?")) return;
+        await flushPendingAutosaves();
         await api.deleteSection(Number(btn.dataset.sectionId));
         await callbacks.onReloadPaper(paperId);
         await callbacks.onReloadPaperList();
@@ -1216,12 +1225,14 @@ export function attachEditorEvents() {
       }
 
       if (action === "add-paragraph") {
+        await flushPendingAutosaves();
         await api.createParagraph(Number(btn.dataset.sectionId), { job: "", init_children: true });
         await callbacks.onReloadPaper(paperId);
         return;
       }
 
       if (action === "move-paragraph") {
+        await flushPendingAutosaves();
         await api.moveParagraph(Number(btn.dataset.paragraphId), btn.dataset.direction);
         await callbacks.onReloadPaper(paperId);
         return;
@@ -1229,18 +1240,21 @@ export function attachEditorEvents() {
 
       if (action === "delete-paragraph") {
         if (!window.confirm("Delete this Paragraph and all of its Parts?")) return;
+        await flushPendingAutosaves();
         await api.deleteParagraph(Number(btn.dataset.paragraphId));
         await callbacks.onReloadPaper(paperId);
         return;
       }
 
       if (action === "add-part") {
+        await flushPendingAutosaves();
         await api.createPart(Number(btn.dataset.paragraphId), { job: "" });
         await callbacks.onReloadPaper(paperId);
         return;
       }
 
       if (action === "insert-part-below") {
+        await flushPendingAutosaves();
         await api.createPart(Number(btn.dataset.paragraphId), {
           job: "",
           position: Number(btn.dataset.position),
@@ -1250,6 +1264,7 @@ export function attachEditorEvents() {
       }
 
       if (action === "move-part") {
+        await flushPendingAutosaves();
         await api.movePart(Number(btn.dataset.partId), btn.dataset.direction);
         await callbacks.onReloadPaper(paperId);
         return;
@@ -1257,6 +1272,7 @@ export function attachEditorEvents() {
 
       if (action === "delete-part") {
         if (!window.confirm("Delete this Part?")) return;
+        await flushPendingAutosaves();
         await api.deletePart(Number(btn.dataset.partId));
         await callbacks.onReloadPaper(paperId);
         return;
@@ -1264,6 +1280,8 @@ export function attachEditorEvents() {
 
       if (action === "delete-paper") {
         if (!window.confirm(`Permanently delete "${state.currentPaper.title}"?`)) return;
+        discardPendingAutosaves();
+        clearAllCoachTimers();
         await api.deletePaper(paperId);
         await callbacks.onReloadPaperList(true);
       }

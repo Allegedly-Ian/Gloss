@@ -8,11 +8,11 @@ from typing import Any
 
 from .db import ValidationError
 
-_THESIS_LINE_RE = re.compile(r"^\s*(?:[-*>]+\s*)?\*{0,2}Thesis\*{0,2}\s*:\s*(.+)$", re.IGNORECASE)
-_AUTHOR_LINE_RE = re.compile(r"^\s*(?:[-*>]+\s*)?\*{0,2}Author\*{0,2}\s*:\s*(.+)$", re.IGNORECASE)
-_JOB_LINE_RE = re.compile(r"^\s*(?:[-*>]+\s*)?\*{0,2}Job\*{0,2}\s*:\s*(.+)$", re.IGNORECASE)
-_EXAMPLE_LINE_RE = re.compile(r"^\s*(?:[-*>]+\s*)?\*{0,2}Example\*{0,2}\s*:\s*(.+)$", re.IGNORECASE)
-_DRAFT_LINE_RE = re.compile(r"^\s*(?:[-*>]+\s*)?\*{0,2}Draft\*{0,2}\s*:\s*(.+)$", re.IGNORECASE)
+_THESIS_LINE_RE = re.compile(r"^\s*(?:[-*>]+\s*)?\*{0,2}Thesis\*{0,2}\s*:\*{0,2}\s*(.+)$", re.IGNORECASE)
+_AUTHOR_LINE_RE = re.compile(r"^\s*(?:[-*>]+\s*)?\*{0,2}Author\*{0,2}\s*:\*{0,2}\s*(.+)$", re.IGNORECASE)
+_JOB_LINE_RE = re.compile(r"^\s*(?:[-*>]+\s*)?\*{0,2}Job\*{0,2}\s*:\*{0,2}\s*(.+)$", re.IGNORECASE)
+_EXAMPLE_LINE_RE = re.compile(r"^\s*(?:[-*>]+\s*)?\*{0,2}Example\*{0,2}\s*:\*{0,2}\s*(.+)$", re.IGNORECASE)
+_DRAFT_LINE_RE = re.compile(r"^\s*(?:[-*>]+\s*)?\*{0,2}Draft\*{0,2}\s*:\*{0,2}\s*(.+)$", re.IGNORECASE)
 
 _H1_RE = re.compile(r"^\s*#\s+(.+?)\s*$")
 _H2_RE = re.compile(r"^\s*##\s+(.+?)\s*$")
@@ -20,11 +20,27 @@ _H3_RE = re.compile(r"^\s*###\s+(.+?)\s*$")
 _H4_RE = re.compile(r"^\s*####\s+(.+?)\s*$")
 _BULLET_RE = re.compile(r"^(\s*)(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
 _PARA_HEADING_PREFIX_RE = re.compile(
-    r"^(?:Paragraph|Para\.?)\s*\d*(?:\.\d+)*\s*[:.\-\u2014]\s*(.+)$",
+    r"^(?:"
+    r"(?:Paragraph|Para\.?)\s+\d+(?:\.\d+)*(?:\s*[:\u2013\u2014]\s*|\.(?=\s)\s*|\s+-\s+)"
+    r"|(?:Paragraph|Para)(?:\s*[:\u2013\u2014]\s*|\s+-\s+)"
+    r"|Para\.\s*(?:[:\u2013\u2014]\s*|-\s+)?"
+    r")(.+)$",
+    re.IGNORECASE,
+)
+_BARE_PARA_HEADING_RE = re.compile(
+    r"^(?:Paragraph|Para\.?)(?:\s+\d+(?:\.\d+)*)?\s*$",
     re.IGNORECASE,
 )
 _PART_HEADING_PREFIX_RE = re.compile(
-    r"^(?:Part\s*\d*(?:\.\d+)*|\[Part\])\s*[:.\-\u2014]?\s*(.+)$",
+    r"^(?:"
+    r"\[Part(?:\s+\d+(?:\.\d+)*)?\]\s*(?:[:.\-\u2013\u2014]\s*)?"
+    r"|Part\s+\d+(?:\.\d+)*(?:\s*[:\u2013\u2014]\s*|\.(?=\s)\s*|\s+-\s+)"
+    r"|Part(?:\s*[:\u2013\u2014]\s*|\s+-\s+)"
+    r")(.+)$",
+    re.IGNORECASE,
+)
+_BARE_PART_HEADING_RE = re.compile(
+    r"^(?:Part(?:\s+\d+(?:\.\d+)*)?|\[Part(?:\s+\d+(?:\.\d+)*)?\])\s*$",
     re.IGNORECASE,
 )
 
@@ -174,7 +190,7 @@ def _parse_markdown_outline(raw: str) -> dict[str, Any]:
             m_pjob = _PARA_HEADING_PREFIX_RE.match(heading_text)
             if m_pjob:
                 para_job = m_pjob.group(1).strip()
-            elif re.match(r"^(?:Paragraph|Para\.?)\s*\d*(?:\.\d+)*\s*$", heading_text, re.IGNORECASE):
+            elif _BARE_PARA_HEADING_RE.match(heading_text):
                 para_job = ""
             else:
                 para_job = heading_text
@@ -194,7 +210,12 @@ def _parse_markdown_outline(raw: str) -> dict[str, Any]:
                 cur_section["paragraphs"].append(cur_para)
             h4_text = m_h4.group(1).strip()
             m_pt = _PART_HEADING_PREFIX_RE.match(h4_text)
-            pt_job = m_pt.group(1).strip() if m_pt else h4_text
+            if m_pt:
+                pt_job = m_pt.group(1).strip()
+            elif _BARE_PART_HEADING_RE.match(h4_text):
+                pt_job = ""
+            else:
+                pt_job = h4_text
             cur_part = {"job": pt_job, "example_text": "", "draft_text": ""}
             cur_para["parts"].append(cur_part)
             active_scope = "part"

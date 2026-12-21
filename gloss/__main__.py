@@ -66,7 +66,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     bound_host, bound_port = httpd.server_address[:2]
 
     def _handle_signal(signum: int, _frame: object) -> None:
-        # Trigger server shutdown from a helper thread or flag? shutdown() must run off the serve_forever thread.
+        # Raise KeyboardInterrupt on the main thread to exit serve_forever cleanly.
         raise KeyboardInterrupt()
 
     signal.signal(signal.SIGINT, _handle_signal)

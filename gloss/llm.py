@@ -446,7 +446,11 @@ class LLMClient:
             parts = content.get("parts") if isinstance(content, dict) else None
             if not isinstance(parts, list) or not parts:
                 raise LLMSchemaError("Gemini candidate contained no text parts.")
-            chunks = [str(p["text"]) for p in parts if isinstance(p, dict) and "text" in p]
+            chunks = [
+                p["text"]
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("text"), str)
+            ]
             return "".join(chunks)
 
         if provider == "anthropic":

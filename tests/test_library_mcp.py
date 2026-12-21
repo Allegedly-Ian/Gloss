@@ -254,6 +254,89 @@ class LibraryMCPClientTests(unittest.TestCase):
         self.assertEqual(near_sim["match_type"], "near")
         self.assertEqual(near_sim["page"], "12")
 
+    def test_plain_text_verify_quote_does_not_misclassify_echoed_keywords_and_parses_pages(
+        self,
+    ) -> None:
+        # Exact match whose echoed quote contains "Approximate"
+        exact_with_approx = interpret_verify_quote_result(
+            quote="Approximate metric matching suffices to underwrite everyday modal discourse.",
+            doc_id="maudlin-1988",
+            doc_title="Maudlin (1988)",
+            tool_output={
+                "text": (
+                    'EXACT MATCH (printed p. 86): '
+                    '"Approximate metric matching suffices to underwrite everyday modal discourse."'
+                ),
+                "parsed": None,
+            },
+        )
+        self.assertEqual(exact_with_approx["match_type"], "exact")
+        self.assertEqual(exact_with_approx["page"], "86")
+
+        # Exact match whose echoed quote contains "no match", "partial", and "not found"
+        exact_with_negations = interpret_verify_quote_result(
+            quote="There is no match or partial overlap — not found in flat space.",
+            doc_id="earman-norton-1987",
+            doc_title="Earman & Norton (1987)",
+            tool_output={
+                "text": (
+                    "EXACT MATCH on page 12 (printed 518): "
+                    '"There is no match or partial overlap — not found in flat space."'
+                ),
+                "parsed": None,
+            },
+        )
+        self.assertEqual(exact_with_negations["match_type"], "exact")
+        self.assertEqual(exact_with_negations["page"], "518")
+
+        # Multi-line unquoted passage echoing "Approximate" and "no match"
+        multiline_exact = interpret_verify_quote_result(
+            quote="Approximate metric matching suffices; no match is needed for haecceities.",
+            doc_id="maudlin-1988",
+            doc_title="Maudlin (1988)",
+            tool_output={
+                "text": (
+                    "Verdict: Exact match\n"
+                    "Printed page: 86 (PDF page 5)\n"
+                    "Passage: Approximate metric matching suffices; no match is needed for haecceities."
+                ),
+                "parsed": None,
+            },
+        )
+        self.assertEqual(multiline_exact["match_type"], "exact")
+        self.assertEqual(multiline_exact["page"], "86")
+
+        # Converse: NOT FOUND and NEAR MATCH whose echoed quote contains "exact match" / "verified"
+        not_found_with_exact_words = interpret_verify_quote_result(
+            quote="An exact match between models is verified by observation.",
+            doc_id="earman-norton-1987",
+            doc_title="Earman & Norton (1987)",
+            tool_output={
+                "text": (
+                    'NOT FOUND in earman-norton-1987: '
+                    '"An exact match between models is verified by observation."'
+                ),
+                "parsed": None,
+            },
+        )
+        self.assertEqual(not_found_with_exact_words["match_type"], "not_found")
+        self.assertEqual(not_found_with_exact_words["page"], "")
+
+        near_with_exact_words = interpret_verify_quote_result(
+            quote="Diffeomorphic models represent the exact physical situation.",
+            doc_id="earman-norton-1987",
+            doc_title="Earman & Norton (1987)",
+            tool_output={
+                "text": (
+                    'NEAR MATCH (89% similarity, PDF p. 12): '
+                    '"Diffeomorphic models represent the exact physical situation."'
+                ),
+                "parsed": None,
+            },
+        )
+        self.assertEqual(near_with_exact_words["match_type"], "near")
+        self.assertEqual(near_with_exact_words["page"], "12")
+
 
 if __name__ == "__main__":
     unittest.main()

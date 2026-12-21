@@ -8,50 +8,92 @@ import re
 from typing import Any, Iterable
 
 # Single-letter scholarly abbreviations that are strictly lowercase ("p. 86", "c. 1700",
-# "v. Jones", "n. 4") so uppercase mathematical/logical variables ("Consider point P. It...")
-# are not swallowed as page/note abbreviations.
+# "v. Leibniz", "n. 4") and gated on following digits/lowercase/case-names so mathematical
+# or logical variables ("Consider point p. It...", "Consider point P. It...") split cleanly.
 LOWERCASE_SINGLE_LETTER_ABBREVS: frozenset[str] = frozenset({"p", "c", "v", "n"})
 
-# Abbreviations that introduce or qualify following material and never end a sentence
-# when followed by another token (even a capitalized name, number, or citation).
-NEVER_TERMINAL_ABBREVS: frozenset[str] = frozenset(
+# Unambiguous non-word introductory cues and titles that never end a sentence when followed
+# by another token (including a capitalized name, citation, or noun phrase).
+STRICT_NONTERMINAL_ABBREVS: frozenset[str] = frozenset(
     {
         "e.g",
         "i.e",
         "cf",
         "viz",
         "vs",
-        "sc",
         "s.v",
         "q.v",
         "n.b",
-        "ca",
-        "fl",
-        "approx",
+        "dr",
+        "prof",
+        "mr",
+        "mrs",
+        "mx",
+        "dept",
+        "univ",
+    }
+)
+
+# Exact-case titles ("St. Thomas", "Mt. Olympus", "Ms. Anscombe") that precede proper names,
+# kept distinct from lowercase "ms." (manuscript/milliseconds).
+CAPITALIZED_TITLE_ABBREVS: frozenset[str] = frozenset({"St", "Mt", "Ms"})
+
+# Non-word bibliographic locators ("pp. 21-23", "Vol. II", "Bk. I", "Ch. 3", "eq. (4)").
+NONWORD_LOCATOR_ABBREVS: frozenset[str] = frozenset(
+    {
         "pp",
-        "sec",
-        "secs",
-        "sect",
-        "sects",
-        "ch",
-        "chs",
-        "chap",
-        "chaps",
-        "pt",
-        "pts",
         "vol",
         "vols",
-        "no",
-        "nos",
-        "art",
-        "arts",
-        "fig",
-        "figs",
+        "ch",
+        "chs",
+        "bk",
+        "bks",
         "eq",
         "eqs",
         "fn",
         "fns",
         "nn",
+        "ca",
+        "fl",
+        "approx",
+    }
+)
+
+# Real-word or ambiguous abbreviations ("no. 4", "Art. IV", "par. 12", "app. B", "ms. 14",
+# "sec. 2", "fig. 1", "op. cit.") that CAN end ordinary English sentences ("The answer is no.",
+# "...in art.") and therefore suppress sentence breaks only before numbers/numerals/lowercase.
+AMBIGUOUS_WORD_ABBREVS: frozenset[str] = frozenset(
+    {
+        "no",
+        "nos",
+        "art",
+        "arts",
+        "par",
+        "paras",
+        "app",
+        "apps",
+        "ms",
+        "mss",
+        "pt",
+        "pts",
+        "sec",
+        "secs",
+        "sect",
+        "sects",
+        "fig",
+        "figs",
+        "chap",
+        "chaps",
+        "op",
+        "loc",
+        "sc",
+    }
+)
+
+# Bibliographic/editorial roles ("ed. J. Earman", "2nd rev. ed., p. 5", "trans. N. Kemp Smith")
+# that can also end a sentence when followed by a capitalized sentence starter ("...3rd ed. However...").
+EDITORIAL_ABBREVS: frozenset[str] = frozenset(
+    {
         "ed",
         "eds",
         "trans",
@@ -60,29 +102,12 @@ NEVER_TERMINAL_ABBREVS: frozenset[str] = frozenset(
         "repr",
         "supp",
         "suppl",
-        "app",
-        "ms",
-        "mss",
-        "bk",
-        "bks",
-        "par",
-        "paras",
-        "dr",
-        "prof",
-        "mr",
-        "mrs",
-        "mx",
-        "st",
-        "mt",
-        "op",
-        "loc",
-        "dept",
-        "univ",
     }
 )
 
-# Abbreviations that normally appear mid-sentence ("Earman et al. argue...", "points, etc., are...")
-# but CAN end a sentence if followed by whitespace + an uppercase sentence starter ("... Earman et al. However, ...").
+# Abbreviations that normally appear mid-sentence ("Earman et al. (1987) argue...",
+# "ibid. (p. 52)", "points, etc., are...") but CAN end a sentence if followed by
+# whitespace + an uppercase sentence starter ("... Earman et al. However, ...").
 CONTEXTUAL_ABBREVS: frozenset[str] = frozenset(
     {
         "etc",
@@ -104,7 +129,7 @@ CONTEXTUAL_ABBREVS: frozenset[str] = frozenset(
     }
 )
 
-# Words preceding a single capital initial ("by T. Maudlin", "see J. Earman") that indicate an author initial.
+# Words preceding a single capital initial ("by T. Maudlin", "ed. J. Earman") indicating an author initial.
 INITIAL_PRECEDING_CUES: frozenset[str] = frozenset(
     {
         "by",
@@ -124,6 +149,10 @@ INITIAL_PRECEDING_CUES: frozenset[str] = frozenset(
         "as",
         "unlike",
         "like",
+        "ed",
+        "eds",
+        "trans",
+        "tr",
     }
 )
 
@@ -138,6 +167,7 @@ SENTENCE_STARTER_WORDS: frozenset[str] = frozenset(
         "That",
         "These",
         "Those",
+        "I",
         "It",
         "Its",
         "They",
@@ -225,27 +255,43 @@ SENTENCE_STARTER_WORDS: frozenset[str] = frozenset(
         "Second",
         "Third",
         "Finally",
+        "Next",
         "Here",
         "There",
         "Now",
         "Then",
         "Still",
+        "Why",
+        "What",
+        "How",
+        "Whether",
+        "Perhaps",
+        "Clearly",
+        "Similarly",
+        "Likewise",
+        "Conversely",
+        "Otherwise",
     }
 )
 
+MID_SENTENCE_CONTINUATION_CHARS: frozenset[str] = frozenset(
+    {",", ";", ":", "\u2014", "\u2013", "-", "(", "["}
+)
 CLOSING_TRAILERS: frozenset[str] = frozenset({'"', "'", "\u201d", "\u2019", ")", "]", "}"})
 OPENING_LEADERS: frozenset[str] = frozenset({'"', "'", "\u201c", "\u2018", "(", "[", "{"})
 
 _ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 _NEXT_WORD_RE = re.compile(r"([A-Za-z]+(?:\.[A-Za-z]+)*\.?)")
+_ROMAN_NUMERAL_WITH_I_RE = re.compile(r"^[IVXLCDM]+$")
+_ROMAN_NUMERAL_NO_SINGLE_I_RE = re.compile(r"^(?:[VXLCDM][IVXLCDM]*|I[IVXLCDM]+)$")
 _STRAIGHT_QUOTE_RE = re.compile(r'"([^"]+)"')
 _CURLY_QUOTE_RE = re.compile(r"\u201c([^\u201c\u201d]+)\u201d")
 
 
 def _extract_word_before_dot(text: str, dot_idx: int) -> tuple[str, int]:
-    """Return the dotted/alphabetic token ending right before dot_idx and its start index."""
+    """Return the dotted/alphanumeric token ending right before dot_idx and its start index."""
     j = dot_idx - 1
-    while j >= 0 and (text[j].isalpha() or text[j] == "."):
+    while j >= 0 and (text[j].isalnum() or text[j] == "."):
         j -= 1
     start = j + 1
     token = text[start:dot_idx].strip(".")
@@ -253,12 +299,12 @@ def _extract_word_before_dot(text: str, dot_idx: int) -> tuple[str, int]:
 
 
 def _previous_word_before(text: str, pos: int) -> str:
-    """Return the immediately preceding word before index pos, stripped of punctuation."""
+    """Return the immediately preceding word before index pos, stripped of whitespace."""
     j = pos - 1
     while j >= 0 and text[j].isspace():
         j -= 1
     end = j + 1
-    while j >= 0 and (text[j].isalpha() or text[j] == "."):
+    while j >= 0 and (text[j].isalnum() or text[j] == "."):
         j -= 1
     return text[j + 1 : end]
 
@@ -266,11 +312,11 @@ def _previous_word_before(text: str, pos: int) -> str:
 def count_academic_sentences(text: str) -> int:
     """Count sentences in academic philosophical prose accurately.
 
-    Handles scholarly abbreviations (e.g., i.e., cf., p., pp., sec., et al., ibid.),
+    Handles scholarly abbreviations (e.g., i.e., cf., p., pp., sec., no., art., et al., ibid.),
     chained and single author initials (W. V. O. Quine, T. Maudlin), decimals/section
-    numbers (2.1, 3.14), parenthetical citations, embedded quoted questions/exclamations
-    followed by lowercase attribution ("Is spacetime substantival?" asks Earman.),
-    and trailing unpunctuated sentences currently being drafted.
+    numbers (2.1, 3.14), parenthetical citations (including after et al. / ibid. / etc.),
+    embedded quoted questions/exclamations followed by lowercase attribution
+    ("Is spacetime substantival?" asks Earman.), and trailing unpunctuated clauses.
     """
     if not text or not text.strip():
         return 0
@@ -302,13 +348,15 @@ def count_academic_sentences(text: str) -> int:
             if ch == ".":
                 k = i
                 dot_count = 0
-                while k < n and (src[k] == "." or (src[k] == " " and k + 1 < n and src[k + 1] == "." and dot_count >= 1)):
+                while k < n and (
+                    src[k] == "."
+                    or (src[k] == " " and k + 1 < n and src[k + 1] == "." and dot_count >= 1)
+                ):
                     if src[k] == ".":
                         dot_count += 1
                     k += 1
                 if dot_count >= 3:
                     is_ellipsis = True
-                    # Advance i to the final dot of the ellipsis run.
                     last_dot = dot_start
                     for pos in range(dot_start, k):
                         if src[pos] == ".":
@@ -329,6 +377,8 @@ def count_academic_sentences(text: str) -> int:
                     temp_depth -= 1
                 end_idx += 1
 
+            has_closing_trailer = end_idx > i + 1
+
             # Check whether we are still trapped inside an unclosed parenthetical citation/aside
             # that started mid-sentence (as opposed to a standalone parenthetical sentence "(This matters.)").
             seg_prefix = src[seg_start:dot_start].lstrip()
@@ -344,40 +394,127 @@ def count_academic_sentences(text: str) -> int:
                 look += 1
 
             # Check abbreviation / initial suppression for single periods.
-            if ch == "." and not is_ellipsis:
+            if ch == "." and not is_ellipsis and look < n:
                 token, token_start = _extract_word_before_dot(src, dot_start)
                 token_lower = token.lower()
+                next_ch = src[look]
+                rest = src[look:]
+                m_direct = _NEXT_WORD_RE.match(rest)
+                next_word_direct = m_direct.group(1).rstrip(".") if m_direct else ""
+                is_mid_cont = (
+                    next_ch.isdigit()
+                    or next_ch.islower()
+                    or next_ch in MID_SENTENCE_CONTINUATION_CHARS
+                )
 
-                if (
-                    token in LOWERCASE_SINGLE_LETTER_ABBREVS
-                    or token_lower in NEVER_TERMINAL_ABBREVS
-                ) and look < n:
+                # 1. Unambiguous non-word cues & titles ("e.g.", "i.e.", "cf.", "Dr.", "Prof.").
+                if not has_closing_trailer and token_lower in STRICT_NONTERMINAL_ABBREVS:
                     paren_depth = temp_depth
                     i = end_idx
                     continue
 
-                if token_lower in CONTEXTUAL_ABBREVS and look < n:
-                    # Mid-sentence if followed by punctuation (, ; : )) or lowercase/digit.
-                    next_ch = src[look]
-                    if next_ch in (",", ";", ":", "\u2014", "-") or next_ch.islower() or next_ch.isdigit():
+                # 2. Exact-case titles ("St. Thomas", "Mt. Olympus", "Ms. Anscombe").
+                if (
+                    not has_closing_trailer
+                    and token in CAPITALIZED_TITLE_ABBREVS
+                    and next_word_direct
+                    and next_word_direct[0].isupper()
+                    and next_word_direct not in SENTENCE_STARTER_WORDS
+                ):
+                    paren_depth = temp_depth
+                    i = end_idx
+                    continue
+
+                # 3. Single-letter lowercase scholarly abbreviations ("p. 86", "n. 4", "c. 1700", "Clarke v. Leibniz").
+                if not has_closing_trailer and token in LOWERCASE_SINGLE_LETTER_ABBREVS:
+                    if next_ch.isdigit() or next_ch.islower() or next_ch in ("(", "["):
+                        paren_depth = temp_depth
+                        i = end_idx
+                        continue
+                    if token == "v":
+                        prev_v = _previous_word_before(
+                            src[seg_start:n], token_start - seg_start
+                        ).strip(".")
+                        if (
+                            prev_v
+                            and prev_v[0].isupper()
+                            and next_word_direct
+                            and next_word_direct[0].isupper()
+                            and next_word_direct not in SENTENCE_STARTER_WORDS
+                        ):
+                            paren_depth = temp_depth
+                            i = end_idx
+                            continue
+
+                # 4. Non-word bibliographic locators ("pp. 21-23", "Vol. II", "Bk. I", "Ch. 3", "eq. (4)").
+                if not has_closing_trailer and token_lower in NONWORD_LOCATOR_ABBREVS:
+                    if (
+                        is_mid_cont
+                        or bool(_ROMAN_NUMERAL_WITH_I_RE.fullmatch(next_word_direct))
+                        or (
+                            len(next_word_direct) == 1
+                            and next_word_direct.isupper()
+                            and next_word_direct != "A"
+                        )
+                    ):
                         paren_depth = temp_depth
                         i = end_idx
                         continue
 
-                # Dotted initialism without spaces like "U.S." or "Ph.D." or "e.g."
-                if "." in token and len(token) <= 6 and look < n:
-                    # Split only when followed by a clear sentence-starter word; keep mid-sentence otherwise.
-                    m_next = _NEXT_WORD_RE.match(src[look:].lstrip("(\"'[\u201c\u2018"))
+                # 5. Ambiguous real-word abbreviations ("no. 4", "Art. IV", "par. 12", "app. B", "ms. 14", "sec. 2").
+                if not has_closing_trailer and token_lower in AMBIGUOUS_WORD_ABBREVS:
+                    if is_mid_cont or bool(
+                        _ROMAN_NUMERAL_NO_SINGLE_I_RE.fullmatch(next_word_direct)
+                    ):
+                        paren_depth = temp_depth
+                        i = end_idx
+                        continue
+                    if token_lower in ("app", "fig", "pt", "sec"):
+                        if (
+                            len(next_word_direct) == 1
+                            and next_word_direct.isupper()
+                            and next_word_direct not in ("A", "I")
+                        ):
+                            paren_depth = temp_depth
+                            i = end_idx
+                            continue
+                        if token and token[0].isupper() and next_word_direct == "A":
+                            after_a = rest[1:].lstrip()
+                            if not after_a or after_a[0].islower() or after_a[0] in (",", ";", ":", ")", "]"):
+                                paren_depth = temp_depth
+                                i = end_idx
+                                continue
+
+                # 6. Editorial/bibliographic abbreviations ("ed. J. Earman", "2nd rev. ed., p. 5", "trans. Kemp Smith").
+                if not has_closing_trailer and token_lower in EDITORIAL_ABBREVS:
+                    if is_mid_cont or (
+                        next_word_direct
+                        and next_word_direct[0].isupper()
+                        and next_word_direct not in SENTENCE_STARTER_WORDS
+                    ):
+                        paren_depth = temp_depth
+                        i = end_idx
+                        continue
+
+                # 7. Contextual abbreviations ("Earman et al. (1987)", "ibid. (p. 52)", "etc. (see sec. 2)").
+                if token_lower in CONTEXTUAL_ABBREVS:
+                    if is_mid_cont:
+                        paren_depth = temp_depth
+                        i = end_idx
+                        continue
+
+                # 8. Dotted initialism without spaces like "U.S." or "Ph.D." or "e.g."
+                if "." in token and len(token) <= 6:
+                    m_next = _NEXT_WORD_RE.match(rest.lstrip("(\"'[\u201c\u2018"))
                     next_word = m_next.group(1).rstrip(".") if m_next else ""
                     if next_word not in SENTENCE_STARTER_WORDS:
                         paren_depth = temp_depth
                         i = end_idx
                         continue
 
-                # Single uppercase initial like "W." in "W. V. O. Quine" or "T. Maudlin".
-                if len(token) == 1 and token.isupper() and look < n:
-                    rest = src[look:]
-                    # 1. Chained initial: followed immediately by another "[A-Z]."
+                # 9. Single uppercase initial like "W." in "W. V. O. Quine" or "T. Maudlin".
+                if len(token) == 1 and token.isupper():
+                    # Chained initial: followed immediately by another "[A-Z]."
                     if len(rest) >= 2 and rest[0].isupper() and rest[1] == ".":
                         paren_depth = temp_depth
                         i = end_idx
@@ -385,17 +522,15 @@ def count_academic_sentences(text: str) -> int:
 
                     prev_word = _previous_word_before(src[seg_start:n], token_start - seg_start)
                     prev_clean = prev_word.strip(".")
-                    m_next = _NEXT_WORD_RE.match(rest)
-                    next_word = m_next.group(1).rstrip(".") if m_next else ""
 
-                    # 2. First token in the sentence ("T. Maudlin argues..."): an initial alone isn't a sentence.
+                    # First token in the sentence ("T. Maudlin argues..."): an initial alone isn't a sentence.
                     seg_words_before = _ALNUM_RE.findall(src[seg_start:token_start])
                     if not seg_words_before:
                         paren_depth = temp_depth
                         i = end_idx
                         continue
 
-                    # 3. Preceded by another initial ("W. V. O. Quine") or citation cue ("by T. Maudlin"):
+                    # Preceded by another initial ("W. V. O. Quine") or citation cue ("by T. Maudlin"):
                     is_after_initial = (
                         prev_word.endswith(".")
                         and len(prev_clean) >= 1
@@ -403,7 +538,7 @@ def count_academic_sentences(text: str) -> int:
                         and len(prev_clean.split(".")[-1]) == 1
                     )
                     if (is_after_initial or prev_clean.lower() in INITIAL_PRECEDING_CUES) and (
-                        next_word not in SENTENCE_STARTER_WORDS
+                        next_word_direct not in SENTENCE_STARTER_WORDS
                     ):
                         paren_depth = temp_depth
                         i = end_idx

@@ -1446,7 +1446,7 @@ class Database:
 
             if seq is not None:
                 req_seq = int(seq)
-                if req_seq < current_seq:
+                if req_seq <= current_seq:
                     hydrated = self._hydrate_part_conn(conn, part_id)
                     return True, req_seq, {"part": hydrated}
                 effective_seq = req_seq

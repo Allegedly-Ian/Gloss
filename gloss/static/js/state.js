@@ -2,6 +2,8 @@
  * Centralized reactive client state, per-part coaching/autosave timers, and UI helpers.
  */
 
+export const AUTOSAVE_DEBOUNCE_MS = 400;
+
 export const state = {
   papers: [],
   currentPaper: null, // Full hydrated paper tree
@@ -29,7 +31,8 @@ export const state = {
   partCoachLoading: new Set(), // partIds currently awaiting fast coach
   partCoachHint: new Map(), // partId -> non-fatal inline hint (e.g. missing key)
 
-  autosaveTimers: new Map(), // string key -> timeout ID
+  autosaveTimers: new Map(), // string key -> { timerId, fn }
+  autosaveInFlight: new Map(), // string key -> Promise<void>
 };
 
 export function escapeHtml(str) {
@@ -128,7 +131,75 @@ export function nextCoachSeqForPart(partId, persistedSeq = 0) {
   return next;
 }
 
-export function clearAllPartTimers() {
+export function hasPendingAutosaves() {
+  return state.autosaveTimers.size > 0 || state.autosaveInFlight.size > 0;
+}
+
+function launchAutosaveTask(key, fn) {
+  const prior = state.autosaveInFlight.get(key) || Promise.resolve();
+  let hadError = false;
+  const tracked = prior
+    .catch(() => {})
+    .then(async () => {
+      try {
+        await fn();
+      } catch (err) {
+        hadError = true;
+        setAutosaveStatus("Save error");
+        showToast(`Autosave failed: ${err.message}`, "error");
+      }
+    })
+    .finally(() => {
+      if (state.autosaveInFlight.get(key) === tracked) {
+        state.autosaveInFlight.delete(key);
+      }
+      if (!hadError && !hasPendingAutosaves()) {
+        setAutosaveStatus("Saved");
+      }
+    });
+  state.autosaveInFlight.set(key, tracked);
+  return tracked;
+}
+
+export function scheduleAutosave(key, fn, delayMs = AUTOSAVE_DEBOUNCE_MS) {
+  setAutosaveStatus("Saving…");
+  if (state.autosaveTimers.has(key)) {
+    window.clearTimeout(state.autosaveTimers.get(key).timerId);
+  }
+  const timerId = window.setTimeout(() => {
+    const entry = state.autosaveTimers.get(key);
+    state.autosaveTimers.delete(key);
+    if (entry) {
+      launchAutosaveTask(key, entry.fn);
+    }
+  }, delayMs);
+  state.autosaveTimers.set(key, { timerId, fn });
+}
+
+export async function flushPendingAutosaves() {
+  while (state.autosaveTimers.size > 0 || state.autosaveInFlight.size > 0) {
+    if (state.autosaveTimers.size > 0) {
+      const pending = Array.from(state.autosaveTimers.entries());
+      state.autosaveTimers.clear();
+      for (const [key, entry] of pending) {
+        window.clearTimeout(entry.timerId);
+        launchAutosaveTask(key, entry.fn);
+      }
+    }
+    if (state.autosaveInFlight.size > 0) {
+      await Promise.allSettled(Array.from(state.autosaveInFlight.values()));
+    }
+  }
+}
+
+export function discardPendingAutosaves() {
+  for (const entry of state.autosaveTimers.values()) {
+    window.clearTimeout(entry.timerId);
+  }
+  state.autosaveTimers.clear();
+}
+
+export function clearAllCoachTimers() {
   for (const timer of state.partCoachTimers.values()) {
     window.clearTimeout(timer);
   }
@@ -137,10 +208,10 @@ export function clearAllPartTimers() {
     ctrl.abort();
   }
   state.partCoachAbort.clear();
-  for (const timer of state.autosaveTimers.values()) {
-    window.clearTimeout(timer);
-  }
-  state.autosaveTimers.clear();
+}
+
+export function clearAllPartTimers() {
+  clearAllCoachTimers();
 }
 
 export function listPaperScopes(paper) {

@@ -23,7 +23,14 @@ import {
   openNewPaperModal,
   openSettingsModal,
 } from "./modals.js";
-import { clearAllPartTimers, escapeHtml, showToast, state } from "./state.js";
+import {
+  clearAllCoachTimers,
+  escapeHtml,
+  flushPendingAutosaves,
+  hasPendingAutosaves,
+  showToast,
+  state,
+} from "./state.js";
 
 async function refreshPaperSelect(selectFirstIfMissing = false) {
   const res = await api.listPapers();
@@ -48,9 +55,12 @@ async function refreshPaperSelect(selectFirstIfMissing = false) {
   }
 }
 
-async function loadPaper(paperId, { resetDismissedRed = false } = {}) {
+async function loadPaper(paperId, { resetDismissedRed = false, skipFlush = false } = {}) {
+  if (!skipFlush) {
+    await flushPendingAutosaves();
+  }
   const switchingPaper = !state.currentPaper || state.currentPaper.id !== Number(paperId);
-  clearAllPartTimers();
+  clearAllCoachTimers();
   state.partCoachSeq.clear();
   state.partCoachLoading.clear();
   state.partCoachHint.clear();
@@ -132,7 +142,7 @@ async function pollSchedulerStatus() {
     if (
       state.pendingSweepReload &&
       state.currentPaper &&
-      state.autosaveTimers.size === 0
+      !hasPendingAutosaves()
     ) {
       state.pendingSweepReload = false;
       await loadPaper(state.currentPaper.id, { resetDismissedRed: true });
@@ -194,6 +204,7 @@ async function initApp() {
 
   document.getElementById("load-sample-btn")?.addEventListener("click", async () => {
     try {
+      await flushPendingAutosaves();
       const created = await api.createSamplePaper();
       await refreshPaperSelect(false);
       await loadPaper(created.id);
@@ -244,6 +255,7 @@ async function initApp() {
     const orig = btn.textContent;
     btn.textContent = "Grading…";
     try {
+      await flushPendingAutosaves();
       const res = await api.sweepPaperAccuracy(state.currentPaper.id, false);
       await loadPaper(state.currentPaper.id, { resetDismissedRed: true });
       showToast(
