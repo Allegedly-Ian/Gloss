@@ -4,7 +4,7 @@
  */
 
 import { api } from "./api.js";
-import { escapeHtml, flushPendingAutosaves, state } from "./state.js";
+import { escapeHtml, extractDirectQuotes, flushPendingAutosaves, state } from "./state.js";
 
 function formatLocator(raw) {
   const clean = String(raw || "").trim().replace(/\s+/g, " ");
@@ -109,13 +109,14 @@ function createFootnoteCollector(paper) {
     const add = (n) => {
       if (n !== null && !nums.includes(n)) nums.push(n);
     };
-    const normDraft = String(pt.draft_text || "").trim().replace(/\s+/g, " ");
+    const draftText = String(pt.draft_text || "");
+    const presentQuotes = new Set(draftText.trim() ? extractDirectQuotes(draftText, 1) : []);
     for (const qv of pt.quote_verifications || []) {
       if (!qv || typeof qv !== "object") continue;
       const mt = String(qv.best_match || qv.match_type || "").toLowerCase();
       if (mt !== "exact" && mt !== "near") continue;
       const qNorm = String(qv.quote || "").trim().replace(/\s+/g, " ");
-      if (!normDraft || !qNorm || !normDraft.includes(qNorm)) continue;
+      if (!qNorm || !presentQuotes.has(qNorm)) continue;
       const src = qv.matched_doc_title || qv.doc_title || qv.matched_doc_id || qv.doc_id || "";
       const did = qv.matched_doc_id || qv.doc_id || "";
       const page = qv.page || qv.locator || "";
@@ -311,6 +312,7 @@ export function renderManuscriptPreview() {
       const paperNums = footnotes.collectForScope("paper", paper.id);
       const unref = paperNums.filter((n) => !referencedNums.has(n));
       if (unref.length > 0) {
+        anyContent = true;
         html.push(
           `<div class="ms-annotated-paper-readings"><strong>Paper Readings:</strong> ${footnotes.renderMarkers(
             unref

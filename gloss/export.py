@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from .db import ValidationError
+from .text_metrics import extract_direct_quotes
 
 _LATEX_LEADING_SEC_NUM_RE = re.compile(
     r"^\s*(?:"
@@ -193,8 +194,13 @@ class _FootnoteRegistry:
             if num is not None and num not in nums:
                 nums.append(num)
 
-        # 1. Verified direct quotes (exact or near match currently present in draft_text)
-        norm_draft = " ".join(str(part.get("draft_text") or "").split())
+        # 1. Verified direct quotes (exact or near match currently quoted intact in draft_text)
+        draft_text = str(part.get("draft_text") or "")
+        present_quotes = (
+            set(extract_direct_quotes(draft_text, min_length=1))
+            if draft_text.strip()
+            else set()
+        )
         for qv in part.get("quote_verifications") or []:
             if not isinstance(qv, dict):
                 continue
@@ -202,7 +208,7 @@ class _FootnoteRegistry:
             if match_type not in ("exact", "near"):
                 continue
             q_norm = " ".join(str(qv.get("quote") or "").split()).strip()
-            if not norm_draft or not q_norm or q_norm not in norm_draft:
+            if not q_norm or q_norm not in present_quotes:
                 continue
             src = str(
                 qv.get("matched_doc_title")
@@ -351,6 +357,14 @@ def render_paper_markdown(
         lines.append(f"*{author}*")
 
     if norm_mode == "annotated":
+        referenced_md_nums: set[int] = set()
+
+        def _emit_md_markers(nums: list[int]) -> str:
+            if footnotes is None or not nums:
+                return ""
+            referenced_md_nums.update(nums)
+            return footnotes.format_md_markers(nums)
+
         if thesis:
             lines.append("")
             lines.append(f"> **Thesis:** {thesis}")
@@ -367,7 +381,7 @@ def render_paper_markdown(
             lines.append("")
             lines.append(f"## {sec_title}")
             if sec_job:
-                sec_suffix = footnotes.format_md_markers(sec_nums) if (footnotes and sec_nums) else ""
+                sec_suffix = _emit_md_markers(sec_nums)
                 lines.append("")
                 lines.append(f"> **Section Job:** {sec_job}{sec_suffix}")
                 sec_nums = []
@@ -386,11 +400,7 @@ def render_paper_markdown(
                 lines.append("")
                 lines.append(f"### Paragraph {s_idx}.{p_idx}")
                 if para_job:
-                    p_suffix = (
-                        footnotes.format_md_markers(combined_para_nums)
-                        if (footnotes and combined_para_nums)
-                        else ""
-                    )
+                    p_suffix = _emit_md_markers(combined_para_nums)
                     lines.append(f"> **Paragraph Job:** {para_job}{p_suffix}")
                     combined_para_nums = []
 
@@ -405,7 +415,7 @@ def render_paper_markdown(
                         else []
                     )
                     combined_para_nums = []
-                    markers = footnotes.format_md_markers(pt_nums) if (footnotes and pt_nums) else ""
+                    markers = _emit_md_markers(pt_nums)
 
                     lines.append("")
                     lines.append(f"#### Part {s_idx}.{p_idx}.{pt_idx} [{status}, {sent_cnt} sent.]")
@@ -429,24 +439,23 @@ def render_paper_markdown(
 
                 if footnotes is not None and combined_para_nums:
                     lines.append(
-                        f"> **Scoped Readings:** {footnotes.format_md_markers(combined_para_nums)}"
+                        f"> **Scoped Readings:** {_emit_md_markers(combined_para_nums)}"
                     )
                     combined_para_nums = []
 
             if footnotes is not None and sec_nums:
                 lines.append("")
-                lines.append(f"> **Section Readings:** {footnotes.format_md_markers(sec_nums)}")
+                lines.append(f"> **Section Readings:** {_emit_md_markers(sec_nums)}")
                 sec_nums = []
 
         if footnotes is not None:
             paper_nums = footnotes.collect_for_scope("paper", paper_id)
             if paper_nums:
-                joined_body = "\n".join(lines)
-                unreferenced = [n for n in paper_nums if f"[^{n}]" not in joined_body]
+                unreferenced = [n for n in paper_nums if n not in referenced_md_nums]
                 if unreferenced:
                     lines.append("")
                     lines.append(
-                        f"**Paper Readings:** {footnotes.format_md_markers(unreferenced)}"
+                        f"**Paper Readings:** {_emit_md_markers(unreferenced)}"
                     )
     else:
         # Clean manuscript mode (byte-for-byte backward compatible when include_footnotes=False)

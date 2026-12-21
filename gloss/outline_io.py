@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import textwrap
 from typing import Any
 
 from .db import ValidationError
@@ -313,13 +314,16 @@ _RAW_SECTION_LABEL_RE = re.compile(
     re.IGNORECASE,
 )
 _RAW_ROMAN_UPPER_RE = re.compile(
-    r"^((?:X{0,3})(?:IX|IV|V?I{0,3}))\s*([.):]|[\-\u2013\u2014]\s)\s*(.+)$"
+    r"^((?:X{0,3})(?:IX|IV|V?I{0,3}))\s*([.):]|[\-\u2013\u2014])\s+(.+)$"
 )
 _RAW_DECIMAL_SUB_RE = re.compile(r"^(\d+\.\d+(?:\.\d+)*)\s*[.):\-\u2013\u2014]?\s+(.+)$")
 _RAW_NUMBER_RE = re.compile(r"^(\d+)\s*[.):]\s+(.+)$")
 _RAW_ALPHA_UPPER_RE = re.compile(r"^([A-Z])\s*([.):])\s+(.+)$")
 _SCHOLAR_INITIAL_BODY_RE = re.compile(
-    r"^(?:[A-Z]\.\s+[A-Z]|[A-Z][a-zA-Z\-]+\s*\(\d{4}[a-z]?(?:[,;)\s]))"
+    r"^(?:"
+    r"[A-Z]\.\s+[A-Z]"
+    r"|[A-Z][a-zA-Z'\-\u2019]+(?:\s+(?:and|&)\s+(?:[A-Z]\.\s+)?[A-Z][a-zA-Z'\-\u2019]+)?\s*\(\d{4}[a-z]?(?:[,;)\s])"
+    r")"
 )
 _RAW_ROMAN_LOWER_RE = re.compile(r"^((?:x{0,2})(?:ix|iv|v?i{1,3}))\s*[.):]\s+(.+)$")
 _RAW_ALPHA_LOWER_RE = re.compile(r"^([a-z])\s*[.):]\s+(.+)$")
@@ -575,25 +579,44 @@ def _collect_leaf_parts(node: dict[str, Any]) -> list[dict[str, str]]:
 def _is_strict_markdown_only(raw: str) -> bool:
     """Return True iff every non-empty body line is handled natively by `_parse_markdown_outline`."""
     in_body = False
-    saw_title_fallback = False
+    has_title = False
+    has_part = False
     for raw_line in raw.splitlines():
         line = raw_line.rstrip()
         if not line.strip():
             continue
-        if _H1_RE.match(line) and not in_body:
-            continue
-        if _H2_RE.match(line) or _H3_RE.match(line) or _H4_RE.match(line):
+        if _H1_RE.match(line):
+            if not in_body and not has_title:
+                has_title = True
+                continue
+            return False
+        if _H2_RE.match(line) or _H3_RE.match(line):
             in_body = True
+            has_part = False
             continue
+        if _H4_RE.match(line):
+            in_body = True
+            has_part = True
+            continue
+        if not in_body and _RAW_TITLE_LINE_RE.match(line):
+            return False
         if not in_body and (_THESIS_LINE_RE.match(line) or _AUTHOR_LINE_RE.match(line)):
             continue
-        if _EXAMPLE_LINE_RE.match(line) or _DRAFT_LINE_RE.match(line) or _JOB_LINE_RE.match(line):
+        if _EXAMPLE_LINE_RE.match(line) or _DRAFT_LINE_RE.match(line):
+            if has_part:
+                continue
+            return False
+        if _JOB_LINE_RE.match(line):
+            if _BULLET_RE.match(line):
+                in_body = True
+                has_part = True
             continue
         if _BULLET_RE.match(line):
             in_body = True
+            has_part = True
             continue
-        if not in_body and not saw_title_fallback:
-            saw_title_fallback = True
+        if not in_body and not has_title and len(split_academic_sentences(line)) <= 1:
+            has_title = True
             continue
         # Plain prose or Roman/alpha markers would be dropped by `_parse_markdown_outline`.
         return False
@@ -635,6 +658,7 @@ def parse_raw_outline_deterministic(
         except ValidationError:
             pass
 
+    normalized_raw = textwrap.dedent(raw_text.expandtabs(4))
     title = ""
     thesis = ""
     author = ""
@@ -642,7 +666,7 @@ def parse_raw_outline_deterministic(
     blank_before = False
     started_body = False
 
-    for raw_line in raw_text.splitlines():
+    for raw_line in normalized_raw.splitlines():
         if not raw_line.strip():
             blank_before = True
             continue
@@ -688,29 +712,20 @@ def parse_raw_outline_deterministic(
             continue
 
         indent, kind, label, text = _classify_messy_line(line)
-        # Keep unindented single-letter 'I.', 'V.', 'X.' inside an active alphabetical run (H. -> I., U. -> V.).
+        # Keep unindented single-letter 'I.', 'V.', 'X.' inside an active alphabetical run
+        # (H. -> I., U. -> V., W. -> X.), even across intervening child bullets/prose.
         if kind == "roman_upper" and len(label) == 2 and label[0] in ("I", "V", "X"):
-            prev_alpha = next(
-                (
-                    t["label"][0]
-                    for t in reversed(tokens)
-                    if t["kind"] not in ("prose", "meta_job", "meta_example", "meta_draft")
-                ),
-                "",
-            )
-            prev_struct = next(
-                (
-                    t
-                    for t in reversed(tokens)
-                    if t["kind"] not in ("prose", "meta_job", "meta_example", "meta_draft")
-                ),
-                None,
-            )
-            if (
-                prev_struct is not None
-                and prev_struct["kind"] == "alpha_upper"
-                and ord(label[0]) == ord(prev_alpha) + 1
-            ):
+            last_alpha_letter = ""
+            for prev_tok in reversed(tokens):
+                prev_kind = prev_tok["kind"]
+                if prev_kind in ("h2", "section_label", "roman_upper", "heading_colon"):
+                    break
+                if prev_kind == "alpha_upper" and prev_tok.get("indent") == indent:
+                    prev_lbl = prev_tok.get("label") or ""
+                    if prev_lbl:
+                        last_alpha_letter = prev_lbl[0]
+                    break
+            if last_alpha_letter and ord(label[0]) == ord(last_alpha_letter) + 1:
                 kind = "alpha_upper"
                 prefix = f"{label} "
                 if text.startswith(prefix):
@@ -907,6 +922,11 @@ def parse_raw_outline_deterministic(
         and roots
         and all(not r["children"] and not r["prose_blocks"] for r in roots)
     )
+    all_explicit_para_roots = (
+        not has_explicit_sections
+        and roots
+        and all(r["kind"] in explicit_para_kinds for r in roots)
+    )
 
     if all_flat_items:
         # Group flat bullet/number items by blank lines into Paragraphs under a single Section.
@@ -932,6 +952,31 @@ def parse_raw_outline_deterministic(
                 "title": f"{len(sections_out) + 1}. {resolved_title}",
                 "job": "",
                 "paragraphs": paras_flat,
+            }
+        )
+    elif all_explicit_para_roots:
+        paras_wrapped: list[dict[str, Any]] = []
+        for ch in roots:
+            ch_parts: list[dict[str, Any]] = []
+            for blk in ch["prose_blocks"]:
+                ch_parts.extend(_prose_block_to_parts(blk))
+            for gc in ch["children"]:
+                ch_parts.extend(_collect_leaf_parts(gc))
+            if not ch_parts:
+                ch_parts.append(
+                    {
+                        "job": (ch["job"] or ch["text"]).strip() or "Develop this paragraph.",
+                        "example_text": ch["example_text"],
+                        "draft_text": ch["draft_text"],
+                    }
+                )
+            para_job = (ch["job"] or ch["text"]).strip()
+            paras_wrapped.append({"job": para_job, "parts": ch_parts})
+        sections_out.append(
+            {
+                "title": f"{len(sections_out) + 1}. {resolved_title}",
+                "job": "",
+                "paragraphs": paras_wrapped,
             }
         )
     else:

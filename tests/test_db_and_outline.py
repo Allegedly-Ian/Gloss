@@ -16,6 +16,7 @@ from gloss.config import ConfigStore, resolve_data_paths
 from gloss.db import SCHEMA_VERSION, Database, NotFoundError, ValidationError, compute_paragraph_job_rollup
 from gloss.export import render_paper_latex, render_paper_markdown, strip_leading_section_number
 from gloss.outline_io import (
+    _classify_messy_line,
     export_outline_json,
     parse_outline,
     parse_raw_outline_deterministic,
@@ -2195,6 +2196,328 @@ Putnam (1967, p. 242) leverages tilted hyperplanes to deduce eternalism. Stein (
         self.assertIn(r"\section{Empty Jobless Section}", ann_tex)
         self.assertIn(r"\footnote{Stein (1967), p. 175}", ann_tex)
         self.assertIn(r"\footnote{Maudlin (1988), p. 86}", ann_tex)
+
+    def test_raw_outline_classifier_hierarchy_and_mixed_prose_edge_cases(self) -> None:
+        # 1. Direct _classify_messy_line assertions: indented single letters & standalone C/D/L/M -> alpha_upper
+        for line, expected_kind in (
+            ("  C. Third paragraph move", "alpha_upper"),
+            ("  D. Fourth paragraph move", "alpha_upper"),
+            ("  L. Twelfth paragraph move", "alpha_upper"),
+            ("  M. Thirteenth paragraph move", "alpha_upper"),
+            ("  I. Indented ninth move", "alpha_upper"),
+            ("  V. Indented twenty-second move", "alpha_upper"),
+            ("  X. Indented twenty-fourth move", "alpha_upper"),
+            ("C. Standalone alpha paragraph", "alpha_upper"),
+            ("D. Standalone alpha paragraph", "alpha_upper"),
+            ("L. Standalone alpha paragraph", "alpha_upper"),
+            ("M. Standalone alpha paragraph", "alpha_upper"),
+            ("I. Top-level Roman section", "roman_upper"),
+            ("II. Second Roman section", "roman_upper"),
+            ("IV. Fourth Roman section", "roman_upper"),
+            ("I.E. no-space initialism prose.", "prose"),
+            ("V.1 technical notation prose.", "prose"),
+            ("J. Earman & J. Norton (1987) frame the hole argument.", "prose"),
+            ("D. Lewis's (1986) counterpart theory rejects haecceitism.", "prose"),
+        ):
+            with self.subTest(line=line):
+                _, kind, _, _ = _classify_messy_line(line)
+                self.assertEqual(kind, expected_kind)
+
+        # 2. H2 followed by indent-0 Roman I. must NOT raise IndexError on empty H2 label
+        h2_then_roman = "## Background\nI. Main Argument\n  - First step.\n"
+        t_h2_rom = parse_raw_outline_deterministic(h2_then_roman)
+        self.assertEqual(len(t_h2_rom["sections"]), 2)
+        self.assertEqual(t_h2_rom["sections"][1]["title"], "I. Main Argument")
+
+        # 3. Unindented A..H (with child bullets!) -> I. stays alpha_upper inside Section I (not bogus section)
+        bulleted_a_to_i = (
+            "I. Nine Objections\n"
+            "A. First objection\n"
+            "  - Detail A.\n"
+            "B. Second objection\n"
+            "C. Third objection\n"
+            "D. Fourth objection\n"
+            "E. Fifth objection\n"
+            "F. Sixth objection\n"
+            "G. Seventh objection\n"
+            "H. Eighth objection\n"
+            "  - Detail H.\n"
+            "I. Ninth objection\n"
+            "  - Detail I.\n"
+            "II. Unified Replies\n"
+            "  - Reply step.\n"
+        )
+        t_bi = parse_raw_outline_deterministic(bulleted_a_to_i)
+        self.assertEqual(len(t_bi["sections"]), 2)
+        self.assertEqual(len(t_bi["sections"][0]["paragraphs"]), 9)
+        self.assertEqual(t_bi["sections"][0]["paragraphs"][8]["job"], "Ninth objection")
+        self.assertEqual(t_bi["sections"][0]["paragraphs"][8]["parts"][0]["job"], "Detail I.")
+        self.assertEqual(t_bi["sections"][1]["title"], "II. Unified Replies")
+
+        # 4. Uniformly indented pasted I./A./B./C./D./II. outline dedents cleanly
+        pasted_indented = (
+            "  I. Setup\n"
+            "    A. Alpha\n"
+            "      - Step 1.\n"
+            "    B. Beta\n"
+            "    C. Gamma\n"
+            "    D. Delta\n"
+            "  II. Payoff\n"
+            "    A. Conclusion\n"
+        )
+        t_dedent = parse_raw_outline_deterministic(pasted_indented)
+        self.assertEqual([s["title"] for s in t_dedent["sections"]], ["I. Setup", "II. Payoff"])
+        self.assertEqual([p["job"] for p in t_dedent["sections"][0]["paragraphs"]], ["Alpha", "Beta", "Gamma", "Delta"])
+
+        # 5. H1 + introductory prose before H2 + H2 prose + H3 prose + H3 bullets -> ZERO prose dropped!
+        rich_mixed = (
+            "# Spacetime Modalities\n"
+            "Author: T. Maudlin\n"
+            "Thesis: Metric relations individuate points.\n"
+            "Introductory prose before section one. Second introductory sentence.\n\n"
+            "## 1. Direct H2 Prose\n"
+            "Section prose sentence one (cf. Earman 1989, p. 46). Section prose sentence two.\n\n"
+            "## 2. Mixed H3 Prose and Bullets\n"
+            "### Paragraph 1: Prose Move\n"
+            "First paragraph prose sentence. Second paragraph prose sentence.\n\n"
+            "### Paragraph 2: Bullet Move\n"
+            "- Explicit bullet one.\n"
+            "  Example: Sample prose.\n"
+            "  Draft: Drafted prose.\n"
+            "- Explicit bullet two.\n"
+        )
+        t_rich = parse_raw_outline_deterministic(rich_mixed)
+        self.assertEqual(t_rich["title"], "Spacetime Modalities")
+        self.assertEqual(t_rich["author"], "T. Maudlin")
+        self.assertEqual(t_rich["thesis"], "Metric relations individuate points.")
+        self.assertEqual(len(t_rich["sections"]), 3)
+        self.assertEqual(
+            [pt["job"] for pt in t_rich["sections"][0]["paragraphs"][0]["parts"]],
+            ["Introductory prose before section one.", "Second introductory sentence."],
+        )
+        self.assertEqual(
+            [pt["job"] for pt in t_rich["sections"][1]["paragraphs"][0]["parts"]],
+            ["Section prose sentence one (cf. Earman 1989, p. 46).", "Section prose sentence two."],
+        )
+        self.assertEqual(
+            [pt["job"] for pt in t_rich["sections"][2]["paragraphs"][0]["parts"]],
+            ["First paragraph prose sentence.", "Second paragraph prose sentence."],
+        )
+        b_parts = t_rich["sections"][2]["paragraphs"][1]["parts"]
+        self.assertEqual([pt["job"] for pt in b_parts], ["Explicit bullet one.", "Explicit bullet two."])
+        self.assertEqual(b_parts[0]["example_text"], "Sample prose.")
+        self.assertEqual(b_parts[0]["draft_text"], "Drafted prose.")
+
+        # 6. Title: prefix + H2 + bullet strips 'Title:' cleanly; H3-only outline keeps 1 section with 2 paragraphs
+        t_title_md = parse_raw_outline_deterministic("Title: Clean Title\n## 1. Sec\n- Item.\n")
+        self.assertEqual(t_title_md["title"], "Clean Title")
+
+        t_h3_only = parse_raw_outline_deterministic(
+            "### Paragraph 1: Setup\nFirst sentence. Second sentence.\n\n### Paragraph 2: Payoff\n- Bullet.\n",
+            fallback_title="H3 Outline",
+        )
+        self.assertEqual(len(t_h3_only["sections"]), 1)
+        self.assertEqual(len(t_h3_only["sections"][0]["paragraphs"]), 2)
+        self.assertEqual(
+            [pt["job"] for pt in t_h3_only["sections"][0]["paragraphs"][0]["parts"]],
+            ["First sentence.", "Second sentence."],
+        )
+
+    def test_export_footnote_quote_filtering_parity_and_annotated_empty_scopes(self) -> None:
+        q_exact = "Diffeomorphic models represent the same physical situation."
+        q_other = "Spacetime points bear their spatiotemporal metric relations essentially."
+
+        # Construct a raw tree exercising:
+        # - Part 1: unquoted paraphrase containing exact words of q_exact WITHOUT quotation marks -> NO phantom footnote!
+        # - Part 2: edited quote inside quotes (no longer matches q_exact) -> NO phantom footnote!
+        # - Part 3: curly-quoted + multiline q_other alongside stale q_exact -> emits ONLY q_other!
+        # - Part 4: literal "[^1]" in prose while a paper-scoped reading exists -> paper reading still emitted!
+        # - Empty jobless section with section reading + jobless section with empty jobless para carrying sec & para readings
+        raw_tree = {
+            "id": 99,
+            "title": "Footnote Precision & Empty Scopes",
+            "author": "A. Author",
+            "thesis": "Exact quote filtering prevents phantom footnotes.",
+            "readings": [
+                {
+                    "id": 1,
+                    "scope_type": "paper",
+                    "scope_id": 99,
+                    "doc_id": "earman-1989",
+                    "doc_title": "Earman (1989)",
+                    "kind": "pages",
+                    "locator": "p. 46",
+                },
+                {
+                    "id": 2,
+                    "scope_type": "section",
+                    "scope_id": 201,
+                    "doc_id": "stein-1967",
+                    "doc_title": "Stein (1967)",
+                    "kind": "pages",
+                    "locator": "p. 175",
+                },
+                {
+                    "id": 3,
+                    "scope_type": "section",
+                    "scope_id": 202,
+                    "doc_id": "norton-2019",
+                    "doc_title": "Norton (2019)",
+                    "kind": "pages",
+                    "locator": "pp. 12-14",
+                },
+                {
+                    "id": 4,
+                    "scope_type": "paragraph",
+                    "scope_id": 302,
+                    "doc_id": "putnam-1967",
+                    "doc_title": "Putnam (1967)",
+                    "kind": "pages",
+                    "locator": "p. 242",
+                },
+            ],
+            "sections": [
+                {
+                    "id": 200,
+                    "title": "I. Quote Filtering Cases",
+                    "job": "Verify intact direct quotes only.",
+                    "paragraphs": [
+                        {
+                            "id": 300,
+                            "job": "Test unquoted, edited, and curly-quoted parts.",
+                            "parts": [
+                                {
+                                    "id": 401,
+                                    "job": "Unquoted paraphrase",
+                                    "draft_text": f"Earman holds that {q_exact}",
+                                    "sentence_count": 1,
+                                    "accuracy_status": "green",
+                                    "accuracy_summary": "",
+                                    "accuracy_citations": [],
+                                    "quote_verifications": [
+                                        {
+                                            "quote": q_exact,
+                                            "best_match": "exact",
+                                            "matched_doc_id": "earman-norton-1987",
+                                            "matched_doc_title": "Earman & Norton (1987)",
+                                            "page": "518",
+                                        }
+                                    ],
+                                },
+                                {
+                                    "id": 402,
+                                    "job": "Edited direct quote",
+                                    "draft_text": 'Earman writes "Diffeomorphic models represent the same physical situation in vacuum."',
+                                    "sentence_count": 1,
+                                    "accuracy_status": "green",
+                                    "accuracy_summary": "",
+                                    "accuracy_citations": [],
+                                    "quote_verifications": [
+                                        {
+                                            "quote": q_exact,
+                                            "best_match": "exact",
+                                            "matched_doc_id": "earman-norton-1987",
+                                            "matched_doc_title": "Earman & Norton (1987)",
+                                            "page": "518",
+                                        }
+                                    ],
+                                },
+                                {
+                                    "id": 403,
+                                    "job": "Curly-quoted intact quote alongside stale split quote",
+                                    "draft_text": (
+                                        "Maudlin insists \u201cSpacetime points bear their\n"
+                                        "spatiotemporal   metric relations essentially.\u201d"
+                                    ),
+                                    "sentence_count": 1,
+                                    "accuracy_status": "green",
+                                    "accuracy_summary": "",
+                                    "accuracy_citations": [],
+                                    "quote_verifications": [
+                                        {
+                                            "quote": q_exact,
+                                            "best_match": "exact",
+                                            "matched_doc_id": "earman-norton-1987",
+                                            "matched_doc_title": "Earman & Norton (1987)",
+                                            "page": "518",
+                                        },
+                                        {
+                                            "quote": q_other,
+                                            "best_match": "near",
+                                            "matched_doc_id": "maudlin-1988",
+                                            "matched_doc_title": "Maudlin (1988)",
+                                            "page": "86",
+                                        },
+                                    ],
+                                },
+                                {
+                                    "id": 404,
+                                    "job": "Literal markdown footnote marker in prose",
+                                    "draft_text": "Note how raw Markdown writes [^1] and [^5] inline.",
+                                    "sentence_count": 1,
+                                    "accuracy_status": "ungraded",
+                                    "accuracy_summary": "",
+                                    "accuracy_citations": [],
+                                    "quote_verifications": [],
+                                },
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "id": 201,
+                    "title": "II. Empty Jobless Section",
+                    "job": "",
+                    "paragraphs": [],
+                },
+                {
+                    "id": 202,
+                    "title": "III. Jobless Section With Empty Jobless Paragraph",
+                    "job": "",
+                    "paragraphs": [
+                        {
+                            "id": 302,
+                            "job": "",
+                            "parts": [],
+                        }
+                    ],
+                },
+            ],
+        }
+
+        ann_md = render_paper_markdown(raw_tree, mode="annotated", include_footnotes=True)
+        ann_tex = render_paper_latex(raw_tree, mode="annotated", include_footnotes=True)
+        clean_md = render_paper_markdown(raw_tree, mode="clean", include_footnotes=True)
+        clean_tex = render_paper_latex(raw_tree, mode="clean", include_footnotes=True)
+
+        # Stale/unquoted/edited Earman & Norton p. 518 must NEVER appear in any export
+        for out in (ann_md, ann_tex, clean_md, clean_tex):
+            self.assertNotIn("Earman & Norton", out)
+            self.assertNotIn(r"Earman \& Norton", out)
+            self.assertNotIn("verified exact quote", out)
+
+        # Curly-quoted intact Maudlin near-match MUST appear in all exports
+        self.assertIn("Maudlin (1988), p. 86 (verified near-match quote)", ann_md)
+        self.assertIn("Maudlin (1988), p. 86 (verified near-match quote)", clean_md)
+        self.assertIn(r"\footnote{Maudlin (1988), p. 86 (verified near-match quote)}", ann_tex)
+        self.assertIn(r"\footnote{Maudlin (1988), p. 86 (verified near-match quote)}", clean_tex)
+
+        # Annotated Markdown: all 5 footnotes defined AND referenced in body (including Paper Readings despite literal [^5] in prose!)
+        body_md, _, defs_md = ann_md.partition("\n---\n")
+        def_nums = re.findall(r"^\[\^(\d+)\]:", defs_md, flags=re.MULTILINE)
+        self.assertEqual(def_nums, ["1", "2", "3", "4", "5"])
+        self.assertIn("> **Section Readings:** [^2]", body_md)
+        self.assertIn("> **Scoped Readings:** [^3][^4]", body_md)
+        self.assertIn("**Paper Readings:** [^5]", body_md)
+        for num in def_nums:
+            self.assertIn(f"[^{num}]", body_md)
+
+        # Annotated LaTeX: zero dropped footnotes across empty section, empty paragraph, and paper scope
+        self.assertIn(r"\footnote{Stein (1967), p. 175}", ann_tex)
+        self.assertIn(r"\footnote{Norton (2019), pp. 12-14}", ann_tex)
+        self.assertIn(r"\footnote{Putnam (1967), p. 242}", ann_tex)
+        self.assertIn(r"\footnote{Earman (1989), p. 46}", ann_tex)
+        self.assertIsNone(re.search(r"(?<!\\)[%&$#_]", ann_tex))
 
 
 if __name__ == "__main__":

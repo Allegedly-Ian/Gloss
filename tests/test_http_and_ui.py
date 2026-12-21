@@ -698,6 +698,9 @@ class HTTPAndUIContractTests(unittest.TestCase):
         self.assertIn("exportMode", state_js)
         self.assertIn("includeFootnotes", state_js)
         self.assertIn("createFootnoteCollector", manuscript_js)
+        self.assertIn("extractDirectQuotes", manuscript_js)
+        self.assertIn("Section Readings:", manuscript_js)
+        self.assertIn("Scoped Readings:", manuscript_js)
 
         # Wave-2 Quote Badges, Suggest Readings, Persistent History Drawer, Readiness Filter, & Keyboard/Focus Mode UI contracts
         self.assertIn("openHistory: new Set()", state_js)
@@ -2053,6 +2056,94 @@ class HTTPAndUIContractTests(unittest.TestCase):
             self.assertNotIn("verified exact quote", exp_tex)
             self.assertIn(r"\section{Empty Appendix}", exp_tex)
             self.assertIn(r"\footnote{Maudlin (1988), p. 86}", exp_tex)
+
+            # 4. HTTP parse-outline on H2+Roman, bulleted A..H->I, H1+intro prose+H3 prose, & empty-para HTTP export
+            for outline_name, raw_text, exp_summary in (
+                (
+                    "h2_then_roman",
+                    "## Background\nI. Main Argument\n  - First step.\n",
+                    {"section_count": 2, "paragraph_count": 2, "part_count": 2},
+                ),
+                (
+                    "unindented_a_to_i_with_bullets",
+                    (
+                        "I. Objections\n"
+                        "A. First\n  - sub a\n"
+                        "B. Second\nC. Third\nD. Fourth\nE. Fifth\nF. Sixth\nG. Seventh\n"
+                        "H. Eighth\n  - sub h\n"
+                        "I. Ninth\n  - sub i\n"
+                        "II. Replies\n  - sub r\n"
+                    ),
+                    {"section_count": 2, "paragraph_count": 10, "part_count": 10},
+                ),
+                (
+                    "h1_intro_prose_and_h3_prose",
+                    (
+                        "# Title\n"
+                        "Intro sentence one. Intro sentence two.\n\n"
+                        "## 1. Setup\n"
+                        "### Paragraph 1: Move\n"
+                        "Body sentence one. Body sentence two.\n"
+                    ),
+                    {"section_count": 2, "paragraph_count": 2, "part_count": 4},
+                ),
+            ):
+                with self.subTest(outline_name=outline_name):
+                    st_p, res_p = srv.request_json(
+                        "POST",
+                        f"/api/papers/{paper_id}/parse-outline",
+                        {"raw_text": raw_text, "mode": "deterministic", "apply": False},
+                    )
+                    self.assertEqual(st_p, 200)
+                    self.assertEqual(res_p["summary"], exp_summary)
+
+            # Attach a reading to an empty jobless paragraph inside empty_sec and verify BOTH HTTP exports
+            _, empty_para = srv.request_json(
+                "POST",
+                f"/api/sections/{empty_sec['id']}/paragraphs",
+                {"job": "", "init_children": False},
+            )
+            srv.request_json(
+                "POST",
+                f"/api/papers/{paper_id}/readings",
+                {
+                    "scope_type": "paragraph",
+                    "scope_id": empty_para["id"],
+                    "kind": "pages",
+                    "doc_id": "putnam-1967",
+                    "doc_title": "Putnam (1967)",
+                    "locator": "p. 242",
+                    "content_text": "Empty para reading.",
+                    "pull": False,
+                },
+            )
+            # Also unquote q_exact in pt0_id (keeping exact words without quotes) -> still NO phantom verified quote!
+            srv.request_json(
+                "PATCH",
+                f"/api/parts/{pt0_id}",
+                {"draft_text": f"Earman claims that {q_exact}"},
+            )
+
+            _, _, exp_md2_raw = srv.request(
+                "GET",
+                f"/api/papers/{paper_id}/export?format=markdown&mode=annotated&include_footnotes=1",
+            )
+            exp_md2 = exp_md2_raw.decode("utf-8")
+            self.assertNotIn("verified exact quote", exp_md2)
+            self.assertIn("Putnam (1967), p. 242", exp_md2)
+            md2_body, _, md2_defs = exp_md2.partition("\n---\n")
+            for num in re.findall(r"^\[\^(\d+)\]:", md2_defs, flags=re.MULTILINE):
+                self.assertIn(f"[^{num}]", md2_body)
+
+            _, _, exp_tex2_raw = srv.request(
+                "GET",
+                f"/api/papers/{paper_id}/export?format=latex&mode=annotated&include_footnotes=1",
+            )
+            exp_tex2 = exp_tex2_raw.decode("utf-8")
+            self.assertNotIn("verified exact quote", exp_tex2)
+            self.assertIn(r"\footnote{Maudlin (1988), p. 86}", exp_tex2)
+            self.assertIn(r"\footnote{Putnam (1967), p. 242}", exp_tex2)
+            self.assertIsNone(re.search(r"(?<!\\)[%&$#_]", exp_tex2))
 
 
 if __name__ == "__main__":
