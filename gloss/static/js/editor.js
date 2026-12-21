@@ -44,6 +44,7 @@ import {
 const COACH_DEBOUNCE_MS = 650;
 
 const partDraftSelection = new Map(); // partId -> { start, end }
+let lastRenderedPaperId = null;
 
 let callbacks = {
   onReloadPaper: async () => {},
@@ -2027,6 +2028,11 @@ export function renderOutlineEditor() {
   const root = document.getElementById("outline-editor-root");
   if (!root) return;
   const paper = state.currentPaper;
+  const nextPaperId = paper ? Number(paper.id) : null;
+  if (nextPaperId !== lastRenderedPaperId) {
+    partDraftSelection.clear();
+    lastRenderedPaperId = nextPaperId;
+  }
   if (!paper) {
     state.focusMode = false;
     state.focusedPartId = null;

@@ -3178,6 +3178,11 @@ body {
   box-shadow: 0 0 0 2px #e6effa, inset 0 -2px 0 var(--accent-primary);
 }
 
+.ms-part-span.is-active-empty-anchor {
+  color: var(--accent-primary);
+  font-style: italic;
+}
+
 .ms-annotated-part[data-ms-part-id] {
   cursor: pointer;
   transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;

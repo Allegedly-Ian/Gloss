@@ -501,15 +501,13 @@ class Database:
     def _initialize(self) -> None:
         with _get_db_init_lock(self.db_path):
             if not self._is_memory:
-                if self.db_path.exists():
-                    self._chmod_db_files(include_sidecars=True)
-                else:
+                if not self.db_path.exists():
                     try:
                         fd = os.open(str(self.db_path), os.O_RDWR | os.O_CREAT, 0o600)
                         os.close(fd)
                     except OSError:
                         pass
-                    self._chmod_db_files(include_sidecars=True)
+                self._chmod_db_files(include_sidecars=True)
 
             max_attempts = 20
             for attempt in range(max_attempts):
@@ -532,7 +530,6 @@ class Database:
                 finally:
                     if not self._is_memory:
                         conn.close()
-            self._chmod_db_files(include_sidecars=True)
 
     @staticmethod
     def _ensure_column_conn(
@@ -3008,6 +3005,7 @@ class Database:
             "source_paragraph_id": source_para_id,
             "target_paragraph_id": effective_target_para_id,
             "moved_across_paragraphs": moved_across_paragraphs,
+            "reparented": moved_across_paragraphs,
             "source_paragraph_rollup": source_para_hydrated["job_rollup"],
             "target_paragraph_rollup": target_para_hydrated["job_rollup"],
             "source_paragraph": source_para_hydrated,

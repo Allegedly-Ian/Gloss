@@ -186,7 +186,7 @@ test("formatQuotedCitationInsertion formats verbatim quotes with scholarly sourc
       "  Diffeomorphic   models\nrepresent the same physical situation. ",
       { docTitle: "Earman 1989", locator: "printed 175" }
     ),
-    '"Diffeomorphic models represent the same physical situation." (Earman 1989, p. 175)'
+    '"Diffeomorphic models represent the same physical situation" (Earman 1989, p. 175).'
   );
 
   // Strips one pair of outer straight or curly quotes while preserving inner quotes
@@ -195,17 +195,21 @@ test("formatQuotedCitationInsertion formats verbatim quotes with scholarly sourc
       '\u201cEarman rejects "hole" indeterminism.\u201d',
       { source: "Maudlin 1988", locator: "86-87" }
     ),
-    '"Earman rejects "hole" indeterminism." (Maudlin 1988, pp. 86-87)'
+    '"Earman rejects "hole" indeterminism" (Maudlin 1988, pp. 86-87).'
   );
 
-  // String locator shorthand, source-only, and bare quote
+  // String locator shorthand, source-only, scholarly abbreviations, and bare quote
   assert.equal(
     formatQuotedCitationInsertion("Metric relations are essential.", "86"),
-    '"Metric relations are essential." (p. 86)'
+    '"Metric relations are essential" (p. 86).'
   );
   assert.equal(
     formatQuotedCitationInsertion("Metric relations are essential.", { docId: "maudlin-1988" }),
-    '"Metric relations are essential." (maudlin-1988)'
+    '"Metric relations are essential" (maudlin-1988).'
+  );
+  assert.equal(
+    formatQuotedCitationInsertion("Points, regions, etc.", { source: "Maudlin 1988", locator: "86" }),
+    '"Points, regions, etc." (Maudlin 1988, p. 86)'
   );
   assert.equal(
     formatQuotedCitationInsertion("Metric relations are essential."),
@@ -214,7 +218,7 @@ test("formatQuotedCitationInsertion formats verbatim quotes with scholarly sourc
 });
 
 test("insertTextAtCursor handles start, middle, end, selection replacement, and context-aware spacing", () => {
-  const quote = '"Metric relations are essential." (Maudlin 1988, p. 86)';
+  const quote = '"Metric relations are essential" (Maudlin 1988, p. 86).';
 
   // Empty draft
   const intoEmpty = insertTextAtCursor("", quote, 0, 0);

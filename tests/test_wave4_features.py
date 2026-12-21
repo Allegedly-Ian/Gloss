@@ -238,6 +238,7 @@ class CrossParagraphMovePartTests(unittest.TestCase):
             self.assertEqual(moved_down["paragraph_id"], p1)
             self.assertEqual(moved_down["position"], 1)
             self.assertFalse(moved_down["moved_across_paragraphs"])
+            self.assertFalse(moved_down["reparented"])
             self.assertEqual(moved_down["source_paragraph_id"], p1)
             self.assertEqual(moved_down["target_paragraph_id"], p1)
             self.assertEqual(moved_down["coach_seq"], seq_before)
@@ -286,6 +287,7 @@ class CrossParagraphMovePartTests(unittest.TestCase):
             )
             self.assertEqual(st, 200)
             self.assertTrue(m1["moved_across_paragraphs"])
+            self.assertTrue(m1["reparented"])
             self.assertEqual(m1["source_paragraph_id"], p1)
             self.assertEqual(m1["target_paragraph_id"], p2)
             self.assertEqual(m1["paragraph_id"], p2)
@@ -1086,10 +1088,17 @@ class AccuracySweepPreviewTests(unittest.TestCase):
             self.assertEqual(preview["dirty_count"], 2)
             self.assertEqual(preview["cached_count"], 1)
             self.assertEqual(preview["empty_count"], 1)
+            self.assertEqual(preview["modified_since_grade_count"], 1)
             self.assertEqual(preview["modified_since_last_grade_count"], 1)
             self.assertEqual(preview["never_graded_count"], 1)
+            self.assertEqual(preview["will_grade_incremental"], 2)
+            self.assertEqual(preview["will_grade_force"], 3)
             self.assertEqual(preview["would_grade_default_count"], 2)
             self.assertEqual(preview["would_grade_force_count"], 3)
+            self.assertTrue(preview["frontier_configured"])
+            for bucket in (preview["dirty_parts"], preview["cached_parts"], preview["empty_parts"]):
+                for item in bucket:
+                    self.assertEqual(item["id"], item["part_id"])
             self.assertEqual(
                 preview["counts"],
                 {
@@ -1697,6 +1706,12 @@ class Wave4PolishAndFrontendContractTests(unittest.TestCase):
             "rollup_stale = (has_drafts or rollup_feedback is not None) and (current_hash != stored_hash)",
             db_src,
         )
+        init_match = re.search(
+            r"def _initialize\(self\) -> None:[\s\S]*?(?=\n    @staticmethod|\n    def )",
+            db_src,
+        )
+        self.assertIsNotNone(init_match)
+        self.assertEqual(init_match.group(0).count("_chmod_db_files("), 2)
 
         # Runtime invariants on temporary Database
         with tempfile.TemporaryDirectory(prefix="gloss-w4-dbpolish-") as td:
@@ -1844,6 +1859,8 @@ class Wave4PolishAndFrontendContractTests(unittest.TestCase):
         # Split-Screen Writing Workbench & Pinned Reading quote+locator insertion hooks
         for ms_token in (
             "is-active-part",
+            "is-active-empty-anchor",
+            "sel.isCollapsed",
             "syncManuscriptActivePart",
             "renderPinnedReadingPane",
             'data-workbench-action="insert-selected-quote"',

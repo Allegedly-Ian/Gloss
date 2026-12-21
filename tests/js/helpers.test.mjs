@@ -122,24 +122,33 @@ test("parseReadingPassages and findSelectionLocator handle CRLF, empty page bann
   assert.equal(findSelectionLocator("", passages, "520"), "p. 520");
 });
 
-test("formatQuotedCitationInsertion respects source precedence and preserves mismatched quotes", () => {
-  // source > docTitle > docId precedence
-  assert.equal(
-    formatQuotedCitationInsertion("Spacetime points bear metric relations essentially.", {
+test("formatQuotedCitationInsertion respects source precedence, moves terminal period outside parenthetical, and preserves mismatched quotes", () => {
+  // source > docTitle > docId precedence, with terminal period moved outside parenthetical for 1-sentence counting
+  const maudlinQuote = formatQuotedCitationInsertion(
+    "Spacetime points bear metric relations essentially.",
+    {
       source: "Maudlin (1988)",
       docTitle: "The Essence of Space-Time",
       docId: "maudlin-1988",
       locator: "page 86",
-    }),
-    '"Spacetime points bear metric relations essentially." (Maudlin (1988), p. 86)'
+    }
   );
+  assert.equal(
+    maudlinQuote,
+    '"Spacetime points bear metric relations essentially" (Maudlin (1988), p. 86).'
+  );
+  assert.equal(countAcademicSentences(maudlinQuote), 1);
+  assert.deepEqual(extractDirectQuotes(maudlinQuote, 20), [
+    "Spacetime points bear metric relations essentially",
+  ]);
+
   assert.equal(
     formatQuotedCitationInsertion("Spacetime points bear metric relations essentially.", {
       docTitle: "Maudlin 1988",
       docId: "maudlin-1988",
       locator: "86-86",
     }),
-    '"Spacetime points bear metric relations essentially." (Maudlin 1988, p. 86)'
+    '"Spacetime points bear metric relations essentially" (Maudlin 1988, p. 86).'
   );
 
   // Mismatched outer quotes are not stripped
@@ -192,9 +201,10 @@ test("formatAccuracyPreviewSummary covers single-reason dirty breakdowns and unc
     dirty_count: 1,
     cached_count: 0,
     empty_count: 2,
-    modified_since_last_grade_count: 0,
+    modified_since_grade_count: 0,
     never_graded_count: 1,
-    frontier: { configured: true },
+    will_grade_force: 1,
+    frontier_configured: true,
   });
   assert.equal(onlyNeverGraded.badgeLabel, "1 dirty");
   assert.equal(onlyNeverGraded.summaryLine, "1 dirty (1 ungraded) \u00b7 0 cached \u00b7 2 empty");
@@ -222,6 +232,20 @@ test("end-to-end pure workbench composition: pinned passage -> quote insertion -
   const html = renderReadingPassagesHtml(reading, { activePartCode: "1.1.2" });
   assert.ok(html.includes("Earman") === false); // Header rendered separately; passage cards render escaped blocks
   assert.ok(html.includes("Printed p. 524 \u00b7 PDF p. 13"));
+
+  // Full sentence block insertion places terminal period outside parenthetical so sentence count stays 1
+  const fullBlockInserted = formatQuotedCitationInsertion(blocks[0].text, {
+    docTitle: reading.doc_title,
+    locator: blocks[0].locator,
+  });
+  assert.equal(
+    fullBlockInserted,
+    '"Diffeomorphic models represent the same physical situation" (Earman & Norton 1987, p. 518).'
+  );
+  assert.equal(countAcademicSentences(fullBlockInserted), 1);
+  assert.deepEqual(extractDirectQuotes(fullBlockInserted, 20), [
+    "Diffeomorphic models represent the same physical situation",
+  ]);
 
   const selectedPhrase = "Diffeomorphic models represent the same physical situation";
   const locator = findSelectionLocator(selectedPhrase, blocks, reading.locator);

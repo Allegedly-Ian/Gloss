@@ -23,6 +23,8 @@ const NUMBERED_SEARCH_HIT_RE =
 
 const STRICT_ROMAN_RE =
   /^(?=.)m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$/i;
+const TRAILING_QUOTE_ABBREV_RE =
+  /\b(?:et\s+al|etc|ibid|e\.g|i\.e|cf|vs|pp|p|vol|no|ch|sec|fig|ed|trans|st|dr|mr|ms|prof)\.$/i;
 
 /**
  * Normalize a raw page or locator token into canonical scholarly page notation
@@ -320,7 +322,20 @@ export function formatQuotedCitationInsertion(quoteText, options = {}) {
   if (locator) citeParts.push(locator);
 
   if (citeParts.length > 0) {
-    return `"${cleanQuote}" (${citeParts.join(", ")})`;
+    let body = cleanQuote;
+    let trailingPeriod = "";
+    if (
+      body.endsWith(".") &&
+      !body.endsWith("..") &&
+      !TRAILING_QUOTE_ABBREV_RE.test(body)
+    ) {
+      const stripped = body.slice(0, -1).trimEnd();
+      if (stripped) {
+        body = stripped;
+        trailingPeriod = ".";
+      }
+    }
+    return `"${body}" (${citeParts.join(", ")})${trailingPeriod}`;
   }
   return `"${cleanQuote}"`;
 }
@@ -455,13 +470,21 @@ export function formatAccuracyPreviewSummary(preview) {
   const cachedCount = Number(preview.cached_count ?? counts.cached ?? 0);
   const emptyCount = Number(preview.empty_count ?? counts.empty ?? 0);
   const modifiedCount = Number(
-    preview.modified_since_last_grade_count ?? counts.modified_since_last_grade ?? 0
+    preview.modified_since_grade_count ??
+      preview.modified_since_last_grade_count ??
+      counts.modified_since_last_grade ??
+      0
   );
   const neverGradedCount = Number(preview.never_graded_count ?? counts.never_graded ?? 0);
   const forceCount = Number(
-    preview.would_grade_force_count ?? counts.would_grade_force ?? dirtyCount + cachedCount
+    preview.will_grade_force ??
+      preview.would_grade_force_count ??
+      counts.would_grade_force ??
+      dirtyCount + cachedCount
   );
-  const frontierConfigured = Boolean(preview.frontier?.configured);
+  const frontierConfigured = Boolean(
+    preview.frontier?.configured ?? preview.frontier_configured
+  );
 
   const badgeLabel =
     dirtyCount > 0 ? `${dirtyCount} dirty` : cachedCount > 0 ? "Up to date" : "0 dirty";

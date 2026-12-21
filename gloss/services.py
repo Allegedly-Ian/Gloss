@@ -2763,6 +2763,7 @@ class AccuracyService:
                     modified = bool(pt.get("modified_since_last_grade"))
 
                     entry_base = {
+                        "id": part_id,
                         "part_id": part_id,
                         "paragraph_id": para_id,
                         "section_id": sec_id,
@@ -2806,10 +2807,14 @@ class AccuracyService:
             "dirty_count": len(dirty_parts),
             "cached_count": len(cached_parts),
             "empty_count": len(empty_parts),
+            "modified_since_grade_count": modified_count,
             "modified_since_last_grade_count": modified_count,
             "never_graded_count": never_graded_count,
+            "will_grade_incremental": len(dirty_parts),
+            "will_grade_force": len(dirty_parts) + len(cached_parts),
             "would_grade_default_count": len(dirty_parts),
             "would_grade_force_count": len(dirty_parts) + len(cached_parts),
+            "frontier_configured": frontier_configured,
             "counts": {
                 "total": total_parts,
                 "drafted": drafted_parts,

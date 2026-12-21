@@ -99,6 +99,25 @@ export function syncManuscriptActivePart(
   const root = document.getElementById("manuscript-preview-root");
   if (!pane || !root) return false;
 
+  if (
+    state.viewMode === "split" &&
+    state.companionMode === "manuscript" &&
+    state.exportMode !== "annotated" &&
+    !state.includePlaceholders
+  ) {
+    const existingAnchor = root.querySelector(".is-active-empty-anchor");
+    const staleAnchor =
+      existingAnchor &&
+      (partId == null || Number(existingAnchor.dataset.msPartId) !== Number(partId));
+    const missingTarget =
+      partId != null &&
+      !root.querySelector(`[data-ms-part-id="${Number(partId)}"]`) &&
+      Boolean(findPartInPaper(state.currentPaper, partId));
+    if (staleAnchor || missingTarget) {
+      renderManuscriptPreview({ syncScroll: false });
+    }
+  }
+
   root.querySelectorAll(".is-active-part").forEach((node) => {
     if (partId == null || Number(node.dataset.msPartId) !== Number(partId)) {
       node.classList.remove("is-active-part");
@@ -478,13 +497,19 @@ export function renderManuscriptPreview({ syncScroll = false } = {}) {
   } else {
     let attachedPaperScope = false;
 
-    for (const sec of paper.sections || []) {
+    const sections = paper.sections || [];
+    for (let sIdx = 0; sIdx < sections.length; sIdx += 1) {
+      const sec = sections[sIdx];
       let attachedSecScope = false;
       const paraBlocks = [];
-      for (const para of sec.paragraphs || []) {
+      const paragraphs = sec.paragraphs || [];
+      for (let pIdx = 0; pIdx < paragraphs.length; pIdx += 1) {
+        const para = paragraphs[pIdx];
         const partSpans = [];
         const paraSeenNums = new Set();
-        for (const pt of para.parts || []) {
+        const parts = para.parts || [];
+        for (let ptIdx = 0; ptIdx < parts.length; ptIdx += 1) {
+          const pt = parts[ptIdx];
           const draft = (pt.draft_text || "").trim().replace(/\s+/g, " ");
           let inner = "";
           let cls = "ms-part-span";
@@ -494,6 +519,11 @@ export function renderManuscriptPreview({ syncScroll = false } = {}) {
             const job = (pt.job || "Unwritten part").trim().replace(/\s+/g, " ");
             inner = `[TODO: ${escapeHtml(job)}]`;
             cls = "ms-part-span placeholder";
+          } else if (state.viewMode === "split" && activePartId === Number(pt.id)) {
+            const code = `${sIdx + 1}.${pIdx + 1}.${ptIdx + 1}`;
+            const job = (pt.job || "Unwritten part").trim().replace(/\s+/g, " ");
+            inner = `[Writing Part ${code}: ${escapeHtml(job)}]`;
+            cls = "ms-part-span placeholder is-active-empty-anchor";
           }
           if (inner) {
             let markers = "";
@@ -723,8 +753,8 @@ export function attachManuscriptEvents() {
 
     const msPartEl = ev.target.closest("#manuscript-preview-root [data-ms-part-id]");
     if (msPartEl) {
-      const selText = window.getSelection?.()?.toString?.().trim() || "";
-      if (selText) return;
+      const sel = window.getSelection?.();
+      if (sel && !sel.isCollapsed) return;
       const partId = Number(msPartEl.dataset.msPartId);
       if (partId) {
         msCallbacks.onFocusPart(partId);
@@ -746,11 +776,16 @@ export function attachManuscriptEvents() {
     pinnedRoot.addEventListener("mouseup", recordSel);
     pinnedRoot.addEventListener("keyup", recordSel);
 
-    // Keep text selection alive when clicking "Insert Selected Quote".
+    // Keep reading text selection & active Part textarea caret alive on insert-button mousedown.
     pinnedRoot.addEventListener("mousedown", (ev) => {
       const selBtn = ev.target.closest('[data-workbench-action="insert-selected-quote"]');
       if (selBtn) {
         recordSel();
+        ev.preventDefault();
+        return;
+      }
+      const blockBtn = ev.target.closest('[data-workbench-action="insert-passage-quote"]');
+      if (blockBtn) {
         ev.preventDefault();
       }
     });
