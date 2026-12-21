@@ -458,6 +458,29 @@ export function jumpReadinessMatch(delta = 1) {
   return ok;
 }
 
+export function closeMovePartPanel({ restoreFocus = false } = {}) {
+  const openId = state.openMovePartId;
+  if (openId === null || openId === undefined) return false;
+  state.openMovePartId = null;
+  const root = document.getElementById("outline-editor-root");
+  const panel = root?.querySelector(`[data-move-part-panel="${openId}"]`);
+  if (panel) {
+    panel.classList.add("hidden");
+    panel.innerHTML = "";
+  }
+  const toggleBtn = root?.querySelector(
+    `[data-action="toggle-move-part-panel"][data-part-id="${openId}"]`
+  );
+  if (toggleBtn) {
+    toggleBtn.classList.remove("active");
+    toggleBtn.setAttribute("aria-expanded", "false");
+    if (restoreFocus && typeof toggleBtn.focus === "function") {
+      toggleBtn.focus();
+    }
+  }
+  return true;
+}
+
 export function togglePartExample(partId) {
   const found = findPartInPaper(state.currentPaper, partId);
   if (!found) return;
@@ -3115,49 +3138,33 @@ export function attachEditorEvents() {
 
       if (action === "toggle-move-part-panel" || action === "close-move-part-panel") {
         const partId = Number(btn.dataset.partId);
-        const prevOpen = state.openMovePartId;
-        const nextOpen =
-          action === "close-move-part-panel" || prevOpen === partId ? null : partId;
-        state.openMovePartId = nextOpen;
-
-        if (prevOpen && prevOpen !== nextOpen) {
-          const oldPanel = root.querySelector(`[data-move-part-panel="${prevOpen}"]`);
-          if (oldPanel) {
-            oldPanel.classList.add("hidden");
-            oldPanel.innerHTML = "";
-          }
-          const oldBtn = root.querySelector(
-            `[data-action="toggle-move-part-panel"][data-part-id="${prevOpen}"]`
-          );
-          if (oldBtn) {
-            oldBtn.classList.remove("active");
-            oldBtn.setAttribute("aria-expanded", "false");
-          }
+        if (action === "close-move-part-panel") {
+          closeMovePartPanel({ restoreFocus: true });
+          return;
         }
+        if (state.openMovePartId === partId) {
+          closeMovePartPanel({ restoreFocus: false });
+          return;
+        }
+        closeMovePartPanel({ restoreFocus: false });
+        state.openMovePartId = partId;
 
         const panel = root.querySelector(`[data-move-part-panel="${partId}"]`);
         const toggleBtn = root.querySelector(
           `[data-action="toggle-move-part-panel"][data-part-id="${partId}"]`
         );
-        if (nextOpen === partId) {
-          const found = findPartInPaper(state.currentPaper, partId);
-          if (panel && found) {
-            panel.innerHTML = renderMovePartPanelInner(found.part);
-            panel.classList.remove("hidden");
+        const found = findPartInPaper(state.currentPaper, partId);
+        if (panel && found) {
+          panel.innerHTML = renderMovePartPanelInner(found.part);
+          panel.classList.remove("hidden");
+          const paraSelect = panel.querySelector(`[data-move-target-paragraph="${partId}"]`);
+          if (paraSelect && typeof paraSelect.focus === "function") {
+            paraSelect.focus();
           }
-          if (toggleBtn) {
-            toggleBtn.classList.add("active");
-            toggleBtn.setAttribute("aria-expanded", "true");
-          }
-        } else {
-          if (panel) {
-            panel.classList.add("hidden");
-            panel.innerHTML = "";
-          }
-          if (toggleBtn) {
-            toggleBtn.classList.remove("active");
-            toggleBtn.setAttribute("aria-expanded", "false");
-          }
+        }
+        if (toggleBtn) {
+          toggleBtn.classList.add("active");
+          toggleBtn.setAttribute("aria-expanded", "true");
         }
         return;
       }
@@ -3823,6 +3830,9 @@ export function attachEditorEvents() {
             await flushPendingAutosaves();
             if (!state.currentPaper || state.currentPaper.id !== paperId) return;
             const delPartId = Number(btn.dataset.partId);
+            if (state.openMovePartId === delPartId) {
+              state.openMovePartId = null;
+            }
             // Preserve neighboring focus target if deleting the currently focused Part.
             if (state.focusedPartId === delPartId) {
               const ordered = getOrderedPartRefs(state.currentPaper);

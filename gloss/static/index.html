@@ -32,13 +32,13 @@
 
       <div class="topbar-center">
         <div class="view-mode-group" role="tablist" aria-label="Workspace view mode">
-          <button class="view-tab active" data-view-mode="outline" role="tab" aria-selected="true" type="button">
+          <button class="view-tab active" data-view-mode="outline" role="tab" aria-selected="true" type="button" title="Box-by-box outline editor">
             Outline Boxes
           </button>
-          <button class="view-tab" data-view-mode="split" role="tab" aria-selected="false" type="button">
+          <button class="view-tab" data-view-mode="split" role="tab" aria-selected="false" type="button" title="Side-by-side Split View workbench (Alt+S)">
             Split View
           </button>
-          <button class="view-tab" data-view-mode="manuscript" role="tab" aria-selected="false" type="button">
+          <button class="view-tab" data-view-mode="manuscript" role="tab" aria-selected="false" type="button" title="Full-width assembled manuscript view">
             Manuscript
           </button>
         </div>
@@ -123,14 +123,15 @@
 
       <!-- Right Companion Pane: Live Assembled Manuscript or Pinned PDF Library Reading -->
       <section id="manuscript-pane" class="manuscript-pane" aria-label="Companion workbench pane">
-        <div class="companion-mode-bar" role="tablist" aria-label="Right companion pane mode">
-          <div class="companion-tabs">
+        <div class="companion-mode-bar">
+          <div class="companion-tabs" role="tablist" aria-label="Right companion pane mode">
             <button
               class="companion-tab active"
               type="button"
               role="tab"
               aria-selected="true"
               data-companion-mode="manuscript"
+              title="Live synchronized manuscript preview"
             >Live Manuscript</button>
             <button
               class="companion-tab"
@@ -138,6 +139,7 @@
               role="tab"
               aria-selected="false"
               data-companion-mode="reading"
+              title="Pinned PDF Library reading workbench (Alt+R)"
             >Pinned Reading</button>
           </div>
           <span id="companion-active-part-badge" class="companion-active-part-badge"></span>

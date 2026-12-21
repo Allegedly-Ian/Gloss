@@ -5,6 +5,7 @@
 import { api } from "./api.js";
 import {
   attachEditorEvents,
+  closeMovePartPanel,
   configureEditorCallbacks,
   focusPartById,
   insertQuoteIntoActivePart,
@@ -228,12 +229,17 @@ async function duplicateCurrentPaper(triggerBtn = null) {
   }
 }
 
-function closeSweepPreviewPopover() {
+function closeSweepPreviewPopover({ restoreFocus = false } = {}) {
   state.sweepPreviewOpen = false;
   const popover = document.getElementById("sweep-preview-popover");
   const btn = document.getElementById("sweep-preview-btn");
   if (popover) popover.classList.add("hidden");
-  if (btn) btn.setAttribute("aria-expanded", "false");
+  if (btn) {
+    btn.setAttribute("aria-expanded", "false");
+    if (restoreFocus && typeof btn.focus === "function") {
+      btn.focus();
+    }
+  }
 }
 
 function renderSweepPreviewPopover() {
@@ -439,6 +445,44 @@ async function loadSweepPreview({ skipFlush = false } = {}) {
       if (state.sweepPreviewOpen) renderSweepPreviewPopover();
     }
   }
+}
+
+function attachTablistArrowNav(containerSelector, tabSelector) {
+  const container = document.querySelector(containerSelector);
+  if (!container) return;
+  container.addEventListener("keydown", (ev) => {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+    if (
+      ev.key !== "ArrowLeft" &&
+      ev.key !== "ArrowRight" &&
+      ev.key !== "Home" &&
+      ev.key !== "End"
+    ) {
+      return;
+    }
+    const tabs = Array.from(container.querySelectorAll(tabSelector));
+    if (tabs.length < 2) return;
+    const currentTab = ev.target.closest?.(tabSelector);
+    const curIdx = currentTab ? tabs.indexOf(currentTab) : -1;
+    if (curIdx === -1) return;
+
+    ev.preventDefault();
+    let nextIdx = curIdx;
+    if (ev.key === "ArrowRight") {
+      nextIdx = (curIdx + 1) % tabs.length;
+    } else if (ev.key === "ArrowLeft") {
+      nextIdx = (curIdx - 1 + tabs.length) % tabs.length;
+    } else if (ev.key === "Home") {
+      nextIdx = 0;
+    } else if (ev.key === "End") {
+      nextIdx = tabs.length - 1;
+    }
+    const nextTab = tabs[nextIdx];
+    if (nextTab) {
+      if (typeof nextTab.focus === "function") nextTab.focus();
+      if (typeof nextTab.click === "function") nextTab.click();
+    }
+  });
 }
 
 function setViewMode(mode) {
@@ -657,6 +701,8 @@ async function initApp() {
   document.querySelectorAll("[data-view-mode]").forEach((btn) => {
     btn.addEventListener("click", () => setViewMode(btn.dataset.viewMode));
   });
+  attachTablistArrowNav(".view-mode-group", "[data-view-mode]");
+  attachTablistArrowNav(".companion-tabs", "[data-companion-mode]");
 
   document.querySelectorAll("[data-export-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -722,16 +768,21 @@ async function initApp() {
         drawerEl.contains(document.activeElement)
     );
 
-    // Escape closes sweep preview popover, focused Library drawer, or exits Focus Mode
+    // Escape closes sweep preview popover, focused Library drawer, open Move panel, or exits Focus Mode
     if (ev.key === "Escape") {
       if (state.sweepPreviewOpen) {
         ev.preventDefault();
-        closeSweepPreviewPopover();
+        closeSweepPreviewPopover({ restoreFocus: true });
         return;
       }
       if (focusInLibrary) {
         ev.preventDefault();
         closeLibraryDrawer();
+        return;
+      }
+      if (state.openMovePartId !== null) {
+        ev.preventDefault();
+        closeMovePartPanel({ restoreFocus: true });
         return;
       }
       if (state.focusMode) {
@@ -745,6 +796,28 @@ async function initApp() {
     if (focusInLibrary) return;
 
     const isAltOnly = ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey;
+
+    // Alt+S: toggle Split-Screen Writing Workbench view
+    if (isAltOnly && (ev.code === "KeyS" || ev.key.toLowerCase() === "s")) {
+      if (ev.repeat) return;
+      ev.preventDefault();
+      setViewMode(state.viewMode === "split" ? "outline" : "split");
+      return;
+    }
+
+    // Alt+R: toggle Split View Pinned Reading companion pane
+    if (isAltOnly && (ev.code === "KeyR" || ev.key.toLowerCase() === "r")) {
+      if (ev.repeat) return;
+      ev.preventDefault();
+      if (state.viewMode === "split" && state.companionMode === "reading") {
+        setCompanionMode("manuscript");
+        renderCompanionPane({ syncScroll: true });
+      } else {
+        setCompanionMode("reading");
+        setViewMode("split");
+      }
+      return;
+    }
 
     // Alt+F: toggle Focus Mode (works even from Manuscript view; switches to Outline automatically)
     if (isAltOnly && (ev.code === "KeyF" || ev.key.toLowerCase() === "f")) {
@@ -844,7 +917,7 @@ async function initApp() {
     const action = actBtn.dataset.sweepAction;
 
     if (action === "close") {
-      closeSweepPreviewPopover();
+      closeSweepPreviewPopover({ restoreFocus: true });
       return;
     }
     if (action === "refresh") {

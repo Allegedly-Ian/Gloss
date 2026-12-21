@@ -3235,7 +3235,7 @@ body {
 
 .pinned-reading-toolbar {
   position: sticky;
-  top: -20px;
+  top: 0;
   z-index: 10;
   background: var(--bg-surface);
   border: 1px solid var(--border-medium);
@@ -3243,6 +3243,7 @@ body {
   padding: 11px 13px;
   margin-bottom: 12px;
   box-shadow: var(--shadow-card);
+  user-select: none;
 }
 
 .pinned-reading-picker-row {
@@ -3315,6 +3316,7 @@ body {
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 7px;
+  user-select: none;
 }
 
 .pinned-page-badge {

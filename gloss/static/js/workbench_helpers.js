@@ -23,6 +23,7 @@ const NUMBERED_SEARCH_HIT_RE =
 
 const STRICT_ROMAN_RE =
   /^(?=.)m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$/i;
+const ROMAN_VALUES = { i: 1, v: 5, x: 10, l: 50, c: 100, d: 500, m: 1000 };
 const TRAILING_QUOTE_ABBREV_RE =
   /\b(?:et\s+al|etc|ibid|e\.g|i\.e|cf|vs|pp|p|vol|no|ch|sec|fig|ed|trans|st|dr|mr|ms|prof)\.$/i;
 
@@ -31,6 +32,48 @@ function isStrictRomanRange(raw) {
   return Boolean(
     m && STRICT_ROMAN_RE.test(m[1]) && (!m[2] || STRICT_ROMAN_RE.test(m[2]))
   );
+}
+
+function romanToInt(raw) {
+  const s = String(raw ?? "").toLowerCase();
+  let total = 0;
+  for (let idx = 0; idx < s.length; idx += 1) {
+    const cur = ROMAN_VALUES[s[idx]] || 0;
+    const next = idx + 1 < s.length ? ROMAN_VALUES[s[idx + 1]] || 0 : 0;
+    total += cur < next ? -cur : cur;
+  }
+  return total;
+}
+
+function parseNumericLocatorBounds(normalizedLocator) {
+  const m = String(normalizedLocator ?? "").match(/^pp?\.\s*(\d+)(?:-(\d+))?$/);
+  if (!m) return null;
+  const a = Number.parseInt(m[1], 10);
+  const b = m[2] ? Number.parseInt(m[2], 10) : a;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  return [Math.min(a, b), Math.max(a, b)];
+}
+
+function parseRomanLocatorBounds(normalizedLocator) {
+  const m = String(normalizedLocator ?? "").match(
+    /^pp?\.\s*([ivxlcdm]+)(?:-([ivxlcdm]+))?$/i
+  );
+  if (!m) return null;
+  const r1 = m[1].toLowerCase();
+  const r2 = m[2] ? m[2].toLowerCase() : r1;
+  if (!STRICT_ROMAN_RE.test(r1) || !STRICT_ROMAN_RE.test(r2)) return null;
+  const v1 = romanToInt(r1);
+  const v2 = romanToInt(r2);
+  if (v1 <= 0 || v2 <= 0) return null;
+  return v1 <= v2
+    ? [
+        { val: v1, text: r1 },
+        { val: v2, text: r2 },
+      ]
+    : [
+        { val: v2, text: r2 },
+        { val: v1, text: r1 },
+      ];
 }
 
 /**
@@ -125,6 +168,43 @@ export function formatPageLocator(raw, { allowBareRoman = false } = {}) {
   }
 
   return clean;
+}
+
+/**
+ * Merge two page locators (e.g. from a cross-card selection spanning two pages)
+ * into a single canonical scholarly page or range locator.
+ *
+ * Examples:
+ * - ("p. 518", "p. 518") -> "p. 518"
+ * - ("p. 518", "p. 519") -> "pp. 518-519"
+ * - ("p. 519", "p. 518") -> "pp. 518-519"
+ * - ("pp. 518-519", "p. 520") -> "pp. 518-520"
+ * - ("p. xii", "p. xiii") -> "pp. xii-xiii"
+ */
+export function mergePageLocators(startLocator, endLocator) {
+  const start = formatPageLocator(startLocator);
+  const end = formatPageLocator(endLocator);
+  if (!start) return end;
+  if (!end) return start;
+  if (start === end) return start;
+
+  const numA = parseNumericLocatorBounds(start);
+  const numB = parseNumericLocatorBounds(end);
+  if (numA && numB) {
+    const lo = Math.min(numA[0], numB[0]);
+    const hi = Math.max(numA[1], numB[1]);
+    return lo === hi ? `p. ${lo}` : `pp. ${lo}-${hi}`;
+  }
+
+  const romA = parseRomanLocatorBounds(start);
+  const romB = parseRomanLocatorBounds(end);
+  if (romA && romB) {
+    const lo = romA[0].val <= romB[0].val ? romA[0] : romB[0];
+    const hi = romA[1].val >= romB[1].val ? romA[1] : romB[1];
+    return lo.val === hi.val ? `p. ${lo.text}` : `pp. ${lo.text}-${hi.text}`;
+  }
+
+  return start;
 }
 
 /**

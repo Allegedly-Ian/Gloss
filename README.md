@@ -156,9 +156,12 @@ All shortcuts work across Linux, Windows, and macOS (using physical key codes fo
 | `Alt+ArrowUp` | Outline / Split view | Jump focus to the previous Part draft box across paragraphs and sections |
 | `Ctrl+Enter` / `Cmd+Enter` | Outline / Split view | Trigger immediate SSE fast coaching on the focused Part |
 | `Alt+E` (`Option+E` on macOS) | Outline / Split view | Toggle the Example drawer on the focused Part |
+| `Alt+S` (`Option+S` on macOS) | Global (with active paper) | Toggle Split View (side-by-side Outline Boxes + Right Companion Pane) |
+| `Alt+R` (`Option+R` on macOS) | Global (with active paper) | Toggle Split View Pinned Reading companion pane (switches between Pinned Reading and Live Manuscript) |
 | `Alt+F` (`Option+F` on macOS) | Global (with active paper) | Toggle Focus Mode (dimming sibling boxes and pinning the Paragraph context header) |
 | `Alt+D` (`Option+D` on macOS) | Global (with active paper) | Open the Paper Argument-Chain Diagnostics modal |
-| `Escape` | Global | Close an open modal first, else close the focused Readings drawer, else exit Focus Mode |
+| `ArrowLeft` / `ArrowRight` | View mode & companion tab bars | Navigate between `Outline Boxes` / `Split View` / `Manuscript` tabs or `Live Manuscript` / `Pinned Reading` tabs |
+| `Escape` | Global | Close an open modal first, else close the Sweep Preview popover (restoring focus), else close the focused Readings drawer, else close an open Move to Paragraph panel (restoring focus), else exit Focus Mode |
 
 ---
 

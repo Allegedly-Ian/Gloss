@@ -23,6 +23,7 @@ import {
 } from "./state.js";
 import {
   findSelectionLocator,
+  mergePageLocators,
   parseReadingPassages,
   renderReadingPassagesHtml,
 } from "./workbench_helpers.js";
@@ -69,11 +70,8 @@ function resolveManuscriptActivePartId(paper, explicitPartId = state.focusedPart
     const found = findPartInPaper(paper, Number(explicitPartId));
     if (found) return Number(found.part.id);
   }
-  if (state.viewMode === "split") {
-    const fallback = resolveDisplayActivePart(paper);
-    return fallback ? Number(fallback.part.id) : null;
-  }
-  return null;
+  const fallbackId = resolveDisplayActivePart(paper)?.part?.id;
+  return fallbackId !== null && fallbackId !== undefined ? Number(fallbackId) : null;
 }
 
 function describeReadingScope(paper, scopeType, scopeId) {
@@ -96,6 +94,13 @@ export function updateCompanionActivePartBadge() {
       ? `Insert into Part ${activeRef.code}`
       : "No Part selected";
   }
+  const targetHint = activeRef ? ` into Part ${activeRef.code}` : "";
+  document.querySelectorAll(".pinned-insert-block-btn").forEach((btn) => {
+    const card = btn.closest?.("[data-passage-locator]");
+    const loc = card?.dataset?.passageLocator ? card.dataset.passageLocator.trim() : "";
+    const btnLoc = loc ? ` (${loc})` : "";
+    btn.title = `Insert quotation${btnLoc}${targetHint}`;
+  });
 }
 
 export function syncCompanionModeUi() {
@@ -760,6 +765,12 @@ function findPassageLocatorForNode(node) {
   return card?.dataset?.passageLocator ? card.dataset.passageLocator.trim() : "";
 }
 
+function isNodeInPassageText(node) {
+  if (!node) return false;
+  const el = node.nodeType === 1 ? node : node.parentElement;
+  return Boolean(el?.closest?.("[data-passage-text]"));
+}
+
 function captureCurrentReadingSelection(pinnedRoot, pinnedReading) {
   if (!pinnedRoot || !pinnedReading || typeof window === "undefined") return null;
   const passagesList = pinnedRoot.querySelector("#pinned-passages-list");
@@ -772,11 +783,64 @@ function captureCurrentReadingSelection(pinnedRoot, pinnedReading) {
   if (!passagesList.contains(anchorNode) || !passagesList.contains(focusNode)) {
     return null;
   }
-  const raw = String(sel.toString() || "").replace(/\s+/g, " ").trim();
+
+  const range =
+    sel.rangeCount > 0 && typeof sel.getRangeAt === "function" ? sel.getRangeAt(0) : null;
+  const endpointsInPassageText =
+    isNodeInPassageText(anchorNode) || isNodeInPassageText(focusNode);
+  const rangeIntersectsPassageText =
+    !endpointsInPassageText &&
+    range &&
+    typeof range.intersectsNode === "function" &&
+    Array.from(passagesList.querySelectorAll("[data-passage-text]")).some((el) =>
+      range.intersectsNode(el)
+    );
+  if (!endpointsInPassageText && !rangeIntersectsPassageText) {
+    return null;
+  }
+
+  let raw = "";
+  const selectedCardLocators = [];
+  if (range && typeof range.cloneContents === "function") {
+    const frag = range.cloneContents();
+    if (frag && typeof frag.querySelectorAll === "function") {
+      frag
+        .querySelectorAll(".pinned-passage-head, .pinned-reading-toolbar, button")
+        .forEach((el) => el.remove());
+      frag.querySelectorAll("[data-passage-locator]").forEach((card) => {
+        const textEl = card.querySelector("[data-passage-text]");
+        const cardText = String((textEl || card).textContent || "")
+          .replace(/\s+/g, " ")
+          .trim();
+        const loc = card.dataset?.passageLocator ? card.dataset.passageLocator.trim() : "";
+        if (cardText && loc) {
+          selectedCardLocators.push(loc);
+        }
+      });
+      const passageNodes = Array.from(frag.querySelectorAll("[data-passage-text]"));
+      if (passageNodes.length > 0) {
+        raw = passageNodes
+          .map((el) => String(el.textContent || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .join(" ");
+      } else {
+        raw = String(frag.textContent || "").replace(/\s+/g, " ").trim();
+      }
+    } else if (frag && typeof frag.textContent === "string") {
+      raw = frag.textContent.replace(/\s+/g, " ").trim();
+    }
+  } else {
+    raw = String(sel.toString() || "").replace(/\s+/g, " ").trim();
+  }
   if (!raw) return null;
 
-  let locator =
-    findPassageLocatorForNode(anchorNode) || findPassageLocatorForNode(focusNode);
+  let anchorLoc = findPassageLocatorForNode(anchorNode);
+  let focusLoc = findPassageLocatorForNode(focusNode);
+  if (selectedCardLocators.length > 0) {
+    anchorLoc = selectedCardLocators[0];
+    focusLoc = selectedCardLocators[selectedCardLocators.length - 1];
+  }
+  let locator = mergePageLocators(anchorLoc, focusLoc);
   if (!locator) {
     const passages = parseReadingPassages(
       pinnedReading.content_text || "",
