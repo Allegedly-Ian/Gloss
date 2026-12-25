@@ -2470,9 +2470,9 @@ class Wave4PolishAndFrontendContractTests(unittest.TestCase):
         self.assertIn("data-part-modified-badge", editor_js)
         self.assertIn("Modified since last grade", editor_js)
 
-        # Cross-paragraph Move to Paragraph & Paper card Duplicate hooks
+        # The menu is now the single entry point for Duplicate.
+        self.assertIn('getElementById("duplicate-paper-btn")', app_js)
         for ed_token in (
-            'data-action="duplicate-paper"',
             'data-action="toggle-move-part-panel"',
             "data-move-part-panel",
             "data-move-target-paragraph",

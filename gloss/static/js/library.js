@@ -309,9 +309,8 @@ export function closeLibraryDrawer() {
   if (drawer) drawer.classList.add("hidden");
   if (hadFocus) {
     const toggleBtn = document.getElementById("toggle-library-btn");
-    if (toggleBtn && typeof toggleBtn.focus === "function") {
-      toggleBtn.focus();
-    }
+    const target = toggleBtn?.offsetParent ? toggleBtn : document.getElementById("gloss-menu-btn");
+    target?.focus();
   }
 }
 

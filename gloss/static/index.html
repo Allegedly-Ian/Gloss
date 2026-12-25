@@ -8,111 +8,54 @@
 </head>
 <body>
   <div id="app-shell" class="app-shell">
-    <!-- Top Editorial Command Bar -->
-    <header class="topbar" role="banner">
-      <div class="topbar-left">
-        <button id="toggle-nav-btn" class="icon-btn" type="button" title="Toggle Outline Navigator">
-          <span aria-hidden="true">&#9776;</span>
-        </button>
-        <div class="brand">
-          <span class="brand-mark">&#167;</span>
-          <span class="brand-name">Gloss</span>
+    <header class="topbar">
+      <button id="toggle-nav-btn" class="icon-btn" type="button" aria-label="Toggle outline navigator" title="Toggle outline navigator">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <rect x="2" y="3" width="16" height="14" rx="2"/><path d="M8 3v14"/>
+        </svg>
+      </button>
+      <span class="brand"><span aria-hidden="true">&sect;</span> Gloss</span>
+      <span id="view-label">Outline</span>
+      <button id="gloss-menu-btn" class="icon-btn" type="button" aria-expanded="false" aria-controls="gloss-menu" aria-label="Gloss menu" title="Gloss menu">
+        <svg width="22" height="18" viewBox="0 0 22 18" fill="currentColor" aria-hidden="true">
+          <circle cx="4" cy="9" r="1.7"/><circle cx="11" cy="9" r="1.7"/><circle cx="18" cy="9" r="1.7"/>
+        </svg>
+      </button>
+      <div id="gloss-menu" role="group" aria-label="Paper and workspace commands" hidden>
+        <label for="paper-select" class="menu-label">Paper</label>
+        <select id="paper-select" class="paper-select" aria-label="Select paper"></select>
+        <div class="menu-pair">
+          <button id="new-paper-btn" type="button">New paper</button>
+          <button id="duplicate-paper-btn" type="button">Duplicate</button>
+          <button id="import-outline-btn" type="button">Import outline</button>
+          <button id="parse-outline-btn" type="button">Parse notes</button>
+          <button id="load-sample-btn" type="button">Templates</button>
+          <button type="button" data-action="add-section">Add section</button>
         </div>
-
-        <div class="paper-switcher-group">
-          <label for="paper-select" class="sr-only">Active Paper</label>
-          <select id="paper-select" class="paper-select" aria-label="Select paper"></select>
-          <button id="new-paper-btn" class="btn btn-subtle" type="button" title="Create a new paper">+ New</button>
-          <button id="duplicate-paper-btn" class="btn btn-subtle" type="button" title="Duplicate active paper (outline, drafts, and readings)">Duplicate</button>
-          <button id="import-outline-btn" class="btn btn-subtle" type="button" title="Import Markdown or JSON outline">Import</button>
-          <button id="parse-outline-btn" class="btn btn-subtle" type="button" title="Parse messy raw notes or outlines into boxes with preview">Parse Notes</button>
-          <button id="load-sample-btn" class="btn btn-subtle" type="button" title="Choose a physics-to-metaphysics philosophy template">Templates</button>
-        </div>
-      </div>
-
-      <div class="topbar-center">
+        <details id="paper-properties">
+          <summary>Paper details &amp; tools</summary>
+          <div id="paper-fields"></div>
+        </details>
+        <div class="menu-label">Workspace</div>
         <div class="view-mode-group" role="tablist" aria-label="Workspace view mode">
-          <button class="view-tab active" data-view-mode="outline" role="tab" aria-selected="true" type="button" title="Box-by-box outline editor">
-            Outline Boxes
-          </button>
-          <button class="view-tab" data-view-mode="split" role="tab" aria-selected="false" type="button" title="Side-by-side Split View workbench (Alt+S)">
-            Split View
-          </button>
-          <button class="view-tab" data-view-mode="manuscript" role="tab" aria-selected="false" type="button" title="Full-width assembled manuscript view">
-            Manuscript
-          </button>
+          <button class="view-tab active" data-view-mode="outline" role="tab" aria-selected="true" type="button">Outline</button>
+          <button class="view-tab" data-view-mode="split" role="tab" aria-selected="false" type="button" title="Split View (Alt+S)">Split View</button>
+          <button class="view-tab" data-view-mode="manuscript" role="tab" aria-selected="false" type="button">Manuscript</button>
         </div>
-      </div>
-
-      <div class="topbar-right">
+        <button id="toggle-focus-btn" type="button" aria-pressed="false" title="Toggle Focus Mode (Alt+F)">Focus Mode</button>
+        <button id="toggle-library-btn" type="button">Readings <span id="readings-count-badge" class="pill-count">0</span></button>
+        <button id="open-diagnostics-btn" type="button" title="Diagnostics (Alt+D)">Diagnostics</button>
+        <button id="run-sweep-btn" type="button" title="Grade changed Parts">Grade Accuracy</button>
         <div class="export-dropdown-wrap">
-          <button id="export-md-btn" class="btn btn-subtle" type="button" title="Export assembled Markdown manuscript">.md</button>
-          <button id="export-tex-btn" class="btn btn-subtle" type="button" title="Export standalone LaTeX manuscript">.tex</button>
-          <button id="export-json-btn" class="btn btn-subtle" type="button" title="Export structured JSON outline">.json</button>
+          <span>Export</span>
+          <button id="export-md-btn" type="button" title="Markdown">.md</button>
+          <button id="export-tex-btn" type="button" title="LaTeX">.tex</button>
+          <button id="export-json-btn" type="button" title="JSON outline">.json</button>
         </div>
-
-        <button id="toggle-focus-btn" class="btn btn-outline" type="button" aria-pressed="false" title="Toggle Focus Mode (Alt+F; Esc to exit)">
-          Focus Mode
-        </button>
-
-        <button id="open-diagnostics-btn" class="btn btn-outline" type="button" title="Paper Argument-Chain Diagnostics (Alt+D)">
-          Diagnostics
-        </button>
-
-        <button id="toggle-library-btn" class="btn btn-outline" type="button" title="Open PDF Library &amp; Reading Extracts">
-          <span>Readings</span>
-          <span id="readings-count-badge" class="pill-count">0</span>
-        </button>
-
-        <button id="run-sweep-btn" class="btn btn-primary" type="button" title="Run frontier Red/Yellow/Green accuracy check on changed parts">
-          Grade Accuracy
-        </button>
-
-        <button
-          id="api-key-status-btn"
-          class="btn btn-key-warning hidden"
-          type="button"
-          title="Configure an API key for AI coaching, examples, and accuracy grading"
-        >
-          <span class="api-key-status-dot" aria-hidden="true"></span>
-          <span>Set API Key</span>
-        </button>
-
-        <button id="open-settings-btn" class="btn btn-subtle" type="button" title="Configure LLM providers, API keys, PDF Library, and hourly scheduler">
-          Settings
-        </button>
+        <button id="api-key-status-btn" class="btn-key-warning hidden" type="button">Set API Key</button>
+        <button id="open-settings-btn" type="button">Settings</button>
       </div>
     </header>
-
-    <!-- Status Sub-bar -->
-    <div class="statusbar" role="status" aria-live="polite">
-      <div id="paper-stats-strip" class="statusbar-left">Loading outline&hellip;</div>
-      <div class="statusbar-right">
-        <span id="autosave-indicator" class="status-indicator">Saved</span>
-        <span class="status-sep">&middot;</span>
-        <span id="scheduler-status-pill" class="status-indicator">Hourly Accuracy: checking&hellip;</span>
-        <span class="status-sep">&middot;</span>
-        <div class="sweep-preview-wrap">
-          <button
-            id="sweep-preview-btn"
-            class="btn btn-light sweep-preview-trigger"
-            type="button"
-            aria-expanded="false"
-            aria-controls="sweep-preview-popover"
-            title="Inspect dirty vs cached Parts before running an Accuracy Sweep"
-          >
-            <span>Sweep Preview</span>
-            <span id="sweep-dirty-badge" class="sweep-dirty-badge">0</span>
-          </button>
-          <div
-            id="sweep-preview-popover"
-            class="sweep-preview-popover hidden"
-            role="dialog"
-            aria-label="Hourly Accuracy Sweep Preview"
-          ></div>
-        </div>
-      </div>
-    </div>
 
     <!-- Main 3-Column Workspace -->
     <div id="workspace-grid" class="workspace-grid mode-outline">
@@ -203,6 +146,36 @@
         <div id="library-tab-attached" class="drawer-body"></div>
         <div id="library-tab-browse" class="drawer-body hidden"></div>
       </aside>
+    </div>
+
+    <!-- Status and sweep preview -->
+    <div class="statusbar" role="status" aria-live="polite">
+      <div id="paper-stats-strip" class="statusbar-left">Loading outline&hellip;</div>
+      <div class="statusbar-right">
+        <span id="autosave-indicator" class="status-indicator">Saved</span>
+        <span class="status-sep">&middot;</span>
+        <span id="scheduler-status-pill" class="status-indicator">Hourly Accuracy: checking&hellip;</span>
+        <span class="status-sep">&middot;</span>
+        <div class="sweep-preview-wrap">
+          <button
+            id="sweep-preview-btn"
+            class="btn btn-light sweep-preview-trigger"
+            type="button"
+            aria-expanded="false"
+            aria-controls="sweep-preview-popover"
+            title="Inspect dirty vs cached Parts before running an Accuracy Sweep"
+          >
+            <span>Sweep Preview</span>
+            <span id="sweep-dirty-badge" class="sweep-dirty-badge">0</span>
+          </button>
+          <div
+            id="sweep-preview-popover"
+            class="sweep-preview-popover hidden"
+            role="dialog"
+            aria-label="Hourly Accuracy Sweep Preview"
+          ></div>
+        </div>
+      </div>
     </div>
   </div>
 

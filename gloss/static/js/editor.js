@@ -49,14 +49,12 @@ let lastRenderedPaperId = null;
 let callbacks = {
   onReloadPaper: async () => {},
   onReloadPaperList: async () => {},
-  onDuplicatePaper: async () => {},
   onOpenLibraryForScope: () => {},
   onOpenLibrarySuggestions: () => {},
   onOpenLibraryVerifyQuote: () => {},
   onOpenSettings: () => {},
   onOpenApiKeyPrompt: () => {},
-  onOpenParseOutline: () => {},
-  onOpenDiagnostics: () => {},
+  onOutlineJump: () => {},
   onFocusModeChanged: () => {},
 };
 
@@ -377,12 +375,14 @@ export function setFocusedPart(partId, { updateFocusDom = true } = {}) {
 export function focusPartById(partId, { focusDraft = true, scroll = true } = {}) {
   const paper = state.currentPaper;
   if (!paper || !findPartInPaper(paper, partId)) return false;
+  callbacks.onOutlineJump();
   state.focusedPartId = partId;
   if (state.focusMode) {
-    applyFocusModeDom();
+    applyFocusModeDom(partId);
   }
   setFocusedPart(partId, { updateFocusDom: false });
   const card = document.getElementById(`part-card-${partId}`);
+  revealThread(card);
   if (scroll && card && typeof card.scrollIntoView === "function") {
     card.scrollIntoView({ behavior: "smooth", block: "center" });
   }
@@ -475,14 +475,17 @@ export function closeMovePartPanel({ restoreFocus = false } = {}) {
   if (toggleBtn) {
     toggleBtn.classList.remove("active");
     toggleBtn.setAttribute("aria-expanded", "false");
-    if (restoreFocus && typeof toggleBtn.focus === "function") {
-      toggleBtn.focus();
+    if (restoreFocus) {
+      const tools = toggleBtn.closest("details");
+      const target = tools && !tools.open ? tools.querySelector("summary") : toggleBtn;
+      if (target?.getClientRects().length) target.focus();
     }
   }
   return true;
 }
 
 export function togglePartExample(partId) {
+  revealThread(document.getElementById(`part-card-${partId}`));
   const found = findPartInPaper(state.currentPaper, partId);
   if (!found) return;
   const willOpen = !state.openExamples.has(partId);
@@ -490,8 +493,6 @@ export function togglePartExample(partId) {
   else state.openExamples.delete(partId);
   const drawer = document.querySelector(`[data-example-drawer="${partId}"]`);
   if (drawer) drawer.classList.toggle("hidden", !willOpen);
-  const chevron = document.querySelector(`[data-example-chevron="${partId}"]`);
-  if (chevron) chevron.innerHTML = willOpen ? "&#9662;" : "&#9656;";
   const btn = document.querySelector(`[data-action="toggle-example"][data-part-id="${partId}"]`);
   if (btn) btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
 }
@@ -507,7 +508,7 @@ export function renderFocusContextHeader() {
   }
 
   const ordered = getOrderedPartRefs(paper);
-  const activeId = resolveActivePartId();
+  const activeId = state.focusedPartId ?? resolveActivePartId();
   const idx = ordered.findIndex((ref) => ref.part.id === activeId);
   const ref = idx >= 0 ? ordered[idx] : ordered[0];
   if (!ref) {
@@ -563,7 +564,7 @@ export function renderFocusContextHeader() {
   `;
 }
 
-export function applyFocusModeDom() {
+export function applyFocusModeDom(requestedId = null) {
   const shell = document.getElementById("app-shell");
   const pane = document.getElementById("outline-pane");
   const btn = document.getElementById("toggle-focus-btn");
@@ -591,7 +592,8 @@ export function applyFocusModeDom() {
     return;
   }
 
-  const targetId = resolveActivePartId();
+  // During keyboard navigation the old textarea still owns DOM focus.
+  const targetId = requestedId ?? resolveActivePartId();
   if (!targetId) {
     renderFocusContextHeader();
     return;
@@ -603,6 +605,7 @@ export function applyFocusModeDom() {
   }
 
   state.focusedPartId = targetId;
+  revealThread(document.getElementById(`part-card-${targetId}`));
   document.getElementById(`part-card-${targetId}`)?.classList.add("focus-target", "is-focused");
   document.getElementById(`paragraph-card-${found.paragraph.id}`)?.classList.add("focus-ancestor");
   document.getElementById(`section-card-${found.section.id}`)?.classList.add("focus-ancestor");
@@ -1810,6 +1813,54 @@ function renderMovePartPanelInner(part) {
   `;
 }
 
+// Keep fold state by durable id, never by position. Hiding a branch leaves its
+// inputs, selections, open drawers and pending autosaves in place.
+const folded = new Set();
+
+function threadHeader(level, code, node, count = null, metadata = "") {
+  const id = `${level}-card-${node.id}`;
+  const label = `${level[0].toUpperCase()}${level.slice(1)} ${code}`;
+  const collapsed = folded.has(id);
+  const noun = level === "section" ? "paragraph" : "part";
+  const preview = level === "section" ? node.title : node.job;
+  return `
+    <div class="thread-heading">
+      <button type="button" data-fold="${level}" aria-expanded="${!collapsed}"
+        aria-controls="${id}-body" class="thread-toggle">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <circle cx="10" cy="10" r="8"/><path d="M6 10h8"/><path class="fold-plus" d="M10 6v8"/>
+        </svg>
+        <span class="tier-${level}">${label}</span>
+        <span class="thread-preview">${escapeHtml(preview || "")}</span>
+        ${count === null ? "" : `<span class="thread-count">${count} ${noun}${count === 1 ? "" : "s"}</span>`}
+      </button>
+      ${metadata}
+    </div>
+    <div id="${id}-body" class="thread-body" ${collapsed ? "hidden" : ""}>
+  `;
+}
+
+function setFold(button, collapse) {
+  const body = document.getElementById(button.getAttribute("aria-controls"));
+  const card = body.parentElement;
+  if (collapse) {
+    folded.add(card.id);
+    const field = body.querySelector('[data-field="section-title"], .job-input');
+    button.querySelector(".thread-preview").textContent = field.value;
+  } else {
+    folded.delete(card.id);
+  }
+  body.hidden = collapse;
+  button.setAttribute("aria-expanded", String(!collapse));
+}
+
+function revealThread(card) {
+  // A jump should open only the path to the target, not its siblings.
+  for (let node = card; node; node = node.parentElement?.closest(".section-card, .paragraph-card")) {
+    if (folded.has(node.id)) setFold(node.querySelector("[data-fold]"), false);
+  }
+}
+
 function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
   const sentCount =
     typeof part.sentence_count === "number"
@@ -1833,13 +1884,8 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
   const suggestOpen = Boolean(suggestEntry && suggestEntry.open);
   const focusedCls = state.focusedPartId === part.id ? " is-focused" : "";
 
-  return `
-    <div class="part-card status-${escapeHtml(st)}${focusedCls}" id="part-card-${part.id}" data-part-id="${
-    part.id
-  }">
-      <div class="part-top-bar">
+  const metadata = `
         <div class="part-top-left">
-          <span class="tier-badge tier-part">Part ${code}</span>
           <span class="sentence-meter ${meter.cssClass}" data-part-meter="${part.id}">${escapeHtml(
     meter.label
   )}</span>
@@ -1856,6 +1902,16 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
             data-part-modified-badge="${part.id}"
             title="This Part's draft, job, or attached readings changed since its last frontier accuracy grade"
           >Modified since last grade</span>
+        </div>
+  `;
+  return `
+    <div class="part-card status-${escapeHtml(st)}${focusedCls}" id="part-card-${part.id}" data-part-id="${
+    part.id
+  }">
+      ${threadHeader("part", code, part, null, metadata)}
+      <details class="node-tools" ${moveOpen ? "open" : ""}>
+        <summary aria-label="Part ${code} tools">Tools</summary>
+        <div class="part-top-right">
           <button
             class="btn btn-ghost history-toggle-btn ${historyExpanded ? "active" : ""}"
             type="button"
@@ -1874,9 +1930,6 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
             aria-expanded="${revisionsExpanded ? "true" : "false"}"
             title="Toggle non-destructive Part revision snapshots &amp; restore drawer"
           >Revisions <span class="eval-count-badge" data-rev-count="${part.id}">${revCount}</span></button>
-        </div>
-
-        <div class="part-top-right">
           <button class="btn btn-ghost" type="button" data-action="verify-part-quotes" data-part-id="${
             part.id
           }" title="Verify >=20-char direct quotes via PDF Library MCP (zero LLM calls)">Verify Quotes</button>
@@ -1904,9 +1957,7 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
             part.id
           }" title="Delete Part">&times;</button>
         </div>
-      </div>
-
-      <div class="part-structure-bar" aria-label="Part structural controls">
+        <div class="part-structure-bar" aria-label="Part structural controls">
         <span class="structure-bar-label">Structure:</span>
         <button
           class="btn btn-ghost structure-btn"
@@ -1957,7 +2008,8 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
           aria-expanded="${moveOpen ? "true" : "false"}"
           title="Move this Part to another Paragraph while preserving revisions &amp; evaluations"
         >Move to Paragraph</button>
-      </div>
+        </div>
+      </details>
 
       <div class="part-move-panel ${moveOpen ? "" : "hidden"}" data-move-part-panel="${part.id}">
         ${moveOpen ? renderMovePartPanelInner(part) : ""}
@@ -1968,7 +2020,7 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
         <textarea
           class="job-input"
           rows="2"
-          data-field="part-job"
+          aria-label="Part ${code} job" data-field="part-job"
           data-part-id="${part.id}"
           placeholder="State the explicit 1–3 sentence job necessary for this paragraph to accomplish its job..."
         >${escapeHtml(part.job || "")}</textarea>
@@ -1979,7 +2031,7 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
           <button class="example-toggle-btn" type="button" data-action="toggle-example" data-part-id="${
             part.id
           }" aria-expanded="${exampleExpanded ? "true" : "false"}">
-            <span data-example-chevron="${part.id}">${exampleExpanded ? "&#9662;" : "&#9656;"}</span>
+            <span data-example-chevron="${part.id}" aria-hidden="true"></span>
             <span data-example-label="${part.id}">Example: what this might sound like${
               hasExample ? "" : " (none yet)"
             }</span>
@@ -2017,7 +2069,7 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
       <textarea
         class="part-draft-textarea"
         rows="3"
-        data-field="part-draft"
+        aria-label="Part ${code} draft" data-field="part-draft"
         data-part-id="${part.id}"
         placeholder="Write 1 to 3 academic sentences fulfilling this Part's job..."
       >${escapeHtml(part.draft_text || "")}</textarea>
@@ -2060,6 +2112,7 @@ function renderPartCardHtml(part, code, partIndex = 0, totalPartsInPara = 1) {
       >
         ${renderRevisionsDrawerInner(part)}
       </div>
+      </div>
     </div>
   `;
 }
@@ -2068,9 +2121,25 @@ export function renderOutlineEditor() {
   const root = document.getElementById("outline-editor-root");
   if (!root) return;
   const paper = state.currentPaper;
+  const fields = document.getElementById("paper-fields");
+  fields.innerHTML = paper ? `
+    <label>Author
+      <input type="text" data-field="paper-author" value="${escapeHtml(paper.author || "")}" placeholder="Author name" />
+    </label>
+    <label>Central thesis &amp; dialectical aim
+      <textarea data-field="paper-thesis" rows="5" placeholder="What will this paper argue?">${escapeHtml(paper.thesis || "")}</textarea>
+    </label>
+    <button type="button" data-action="attach-paper-reading">Attach paper reading</button>
+    <button type="button" data-action="generate-paper-examples">Generate missing examples</button>
+    <button type="button" data-action="regenerate-paper-examples">Regenerate all examples</button>
+    <button type="button" data-action="delete-paper">Delete paper</button>
+  ` : "";
+  document.getElementById("paper-properties").hidden = !paper;
+  document.querySelector('#gloss-menu [data-action="add-section"]').disabled = !paper;
   const nextPaperId = paper ? Number(paper.id) : null;
   if (nextPaperId !== lastRenderedPaperId) {
     partDraftSelection.clear();
+    folded.clear();
     lastRenderedPaperId = nextPaperId;
   }
   if (!paper) {
@@ -2090,87 +2159,21 @@ export function renderOutlineEditor() {
 
   const html = [];
 
-  // Paper Header Card
   html.push(`
-    <section class="paper-header-card">
-      <div class="paper-meta-top">
-        <input
-          type="text"
-          class="paper-title-input"
-          data-field="paper-title"
-          value="${escapeHtml(paper.title || "")}"
-          placeholder="Paper Title"
-          aria-label="Paper title"
-        />
-        <div class="paper-meta-top-actions">
-          <button class="btn btn-light" type="button" data-action="duplicate-paper" title="Duplicate this paper (outline, drafts, and attached readings)">
-            Duplicate Paper
-          </button>
-          <button class="btn btn-danger-ghost" type="button" data-action="delete-paper" title="Delete this paper">
-            Delete Paper
-          </button>
-        </div>
-      </div>
-      <div class="paper-author-row">
-        <span class="field-inline-label">Author</span>
-        <input
-          type="text"
-          class="paper-author-input"
-          data-field="paper-author"
-          value="${escapeHtml(paper.author || "")}"
-          placeholder="Author name"
-        />
-      </div>
-      <div class="thesis-box">
-        <span class="field-inline-label">Central Thesis &amp; Dialectical Aim</span>
-        <textarea
-          class="thesis-textarea"
-          data-field="paper-thesis"
-          rows="2"
-          placeholder="State the paper's overarching philosophical thesis..."
-        >${escapeHtml(paper.thesis || "")}</textarea>
-      </div>
-      <div class="paper-actions-bar">
-        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-          <button class="btn btn-light" type="button" data-action="add-section">+ Add Section</button>
-          <button class="btn btn-light" type="button" data-action="open-parse-outline">
-            Parse Raw Notes
-          </button>
-          <button class="btn btn-light" type="button" data-action="generate-paper-examples" title="Generate coherent 1-3 sentence examples for all Parts missing an example (only_missing=true)">
-            Generate Missing Examples
-          </button>
-          <button class="btn btn-light" type="button" data-action="regenerate-paper-examples" title="Regenerate coherent 1-3 sentence examples across every Part in this paper">
-            Regen All Examples
-          </button>
-          <button class="btn btn-light" type="button" data-action="open-diagnostics" title="Run Paper Argument-Chain Diagnostics">
-            Diagnostics
-          </button>
-          <button class="btn btn-light" type="button" data-action="attach-paper-reading">
-            Attach Paper Reading
-          </button>
-        </div>
-        <div style="font-size: 12px; color: var(--ink-muted);">
-          Each Part targets <strong>1&ndash;3 sentences</strong> accomplishing its explicit job.
-        </div>
-      </div>
-    </section>
+    <textarea class="paper-title-input" data-field="paper-title" aria-label="Paper title"
+      rows="2" placeholder="Paper title">${escapeHtml(paper.title || "")}</textarea>
   `);
 
   // Sections -> Paragraphs -> Parts
   (paper.sections || []).forEach((sec, sIdx) => {
     html.push(`
       <section class="section-card" id="section-card-${sec.id}" data-section-id="${sec.id}">
-        <div class="section-header">
-          <span class="tier-badge tier-section">Section ${sIdx + 1}</span>
-          <input
-            type="text"
-            class="section-title-input"
-            data-field="section-title"
-            data-section-id="${sec.id}"
-            value="${escapeHtml(sec.title || "")}"
-            placeholder="Section Title (e.g. 1. The Hole Argument and Substantivalism)"
-          />
-          <div style="display: flex; align-items: center; gap: 4px; flex-wrap: wrap;">
+        ${threadHeader("section", sIdx + 1, sec, (sec.paragraphs || []).length)}
+        <textarea class="section-title-input" rows="2" data-field="section-title" data-section-id="${sec.id}"
+          aria-label="Section ${sIdx + 1} title" placeholder="Section title">${escapeHtml(sec.title || "")}</textarea>
+        <details class="node-tools">
+          <summary aria-label="Section ${sIdx + 1} tools">Tools</summary>
+          <div class="node-commands">
             <button class="btn btn-ghost" type="button" data-action="attach-section-reading" data-section-id="${
               sec.id
             }">Readings</button>
@@ -2193,14 +2196,14 @@ export function renderOutlineEditor() {
               sec.id
             }" title="Delete Section">&times;</button>
           </div>
-        </div>
+        </details>
 
         <div class="job-row">
           <span class="job-tag">Section Job</span>
           <textarea
             class="job-input"
             rows="2"
-            data-field="section-job"
+            aria-label="Section ${sIdx + 1} job" data-field="section-job"
             data-section-id="${sec.id}"
             placeholder="Explicitly state the dialectical/argumentative job of this section..."
           >${escapeHtml(sec.job || "")}</textarea>
@@ -2210,9 +2213,10 @@ export function renderOutlineEditor() {
     (sec.paragraphs || []).forEach((para, pIdx) => {
       html.push(`
         <div class="paragraph-card" id="paragraph-card-${para.id}" data-paragraph-id="${para.id}">
-          <div class="paragraph-header">
-            <span class="tier-badge tier-paragraph">Paragraph ${sIdx + 1}.${pIdx + 1}</span>
-            <div style="display: flex; align-items: center; gap: 4px;">
+          ${threadHeader("paragraph", `${sIdx + 1}.${pIdx + 1}`, para, (para.parts || []).length)}
+          <details class="node-tools">
+            <summary aria-label="Paragraph ${sIdx + 1}.${pIdx + 1} tools">Tools</summary>
+            <div class="node-commands">
               <button class="btn btn-ghost" type="button" data-action="attach-paragraph-reading" data-paragraph-id="${
                 para.id
               }">Readings</button>
@@ -2232,14 +2236,14 @@ export function renderOutlineEditor() {
                 para.id
               }" title="Delete Paragraph">&times;</button>
             </div>
-          </div>
+          </details>
 
           <div class="job-row">
             <span class="job-tag">Paragraph Job</span>
             <textarea
               class="job-input"
               rows="2"
-              data-field="paragraph-job"
+              aria-label="Paragraph ${sIdx + 1}.${pIdx + 1} job" data-field="paragraph-job"
               data-paragraph-id="${para.id}"
               placeholder="Explicitly state what this paragraph must accomplish for its enclosing section..."
             >${escapeHtml(para.job || "")}</textarea>
@@ -2256,7 +2260,7 @@ export function renderOutlineEditor() {
         html.push(renderPartCardHtml(pt, code, ptIdx, paraParts.length));
       });
 
-      html.push(`</div>`);
+      html.push(`</div></div>`);
     });
 
     html.push(`
@@ -2264,6 +2268,7 @@ export function renderOutlineEditor() {
           <button class="btn btn-light" type="button" data-action="add-paragraph" data-section-id="${sec.id}">
             + Add Paragraph to Section ${sIdx + 1}
           </button>
+        </div>
         </div>
       </section>
     `);
@@ -2452,8 +2457,6 @@ export function patchPartSubviews(partId, { updateExampleValue = false } = {}) {
   const exampleOpen = state.openExamples.has(partId);
   const exDrawer = document.querySelector(`[data-example-drawer="${partId}"]`);
   if (exDrawer) exDrawer.classList.toggle("hidden", !exampleOpen);
-  const exChevron = document.querySelector(`[data-example-chevron="${partId}"]`);
-  if (exChevron) exChevron.innerHTML = exampleOpen ? "&#9662;" : "&#9656;";
   const exToggleBtn = document.querySelector(
     `[data-action="toggle-example"][data-part-id="${partId}"]`
   );
@@ -2540,6 +2543,7 @@ export function insertQuoteIntoActivePart(
   }
 
   const draftEl = document.querySelector(`[data-field="part-draft"][data-part-id="${partId}"]`);
+  revealThread(document.getElementById(`part-card-${partId}`));
   const currentVal = draftEl ? draftEl.value : found.part.draft_text || "";
   const savedSel = partDraftSelection.get(partId);
   const selStart = savedSel
@@ -2630,7 +2634,7 @@ export async function triggerPartCoach(partId, draftText, { explicit = false } =
 
   // Flush pending job/context autosaves AND serialize past any in-flight draft PATCH
   // so coaching grades the latest Part/Paragraph/Section job and an older PATCH cannot clobber SQLite.
-  cancelAutosaveTimer(`part-draft-${partId}`);
+  // Coaching may be offline or fail before it saves anything. Never cancel the draft write.
   await flushAutosaveKeys([
     `part-meta-${partId}`,
     `paragraph-${found.paragraph.id}`,
@@ -2638,19 +2642,14 @@ export async function triggerPartCoach(partId, draftText, { explicit = false } =
     `part-draft-${partId}`,
   ]);
 
-  if (
-    controller.signal.aborted ||
-    !state.currentPaper ||
-    state.currentPaper.id !== ownerPaperId ||
-    (state.partCoachSeq.get(partId) || 0) !== seq
-  ) {
-    return;
-  }
-
   try {
+    if (controller.signal.aborted || state.currentPaper?.id !== ownerPaperId ||
+        state.partCoachSeq.get(partId) !== seq) return;
+    if (state.failedSaves.has(`part-draft-${partId}`) ||
+        findPartInPaper(state.currentPaper, partId)?.part.draft_text !== draftText) return;
     const res = await api.streamCoachPart(
       partId,
-      { draft_text: draftText, seq },
+      { seq }, // Use the committed text; late coach requests must never rewrite a draft.
       {
         signal: controller.signal,
         getFallbackSeq: () => {
@@ -2730,7 +2729,7 @@ export async function triggerPartCoach(partId, draftText, { explicit = false } =
       showToast(`Coach error: ${err.message}`, "error");
     }
   } finally {
-    if ((state.partCoachSeq.get(partId) || 0) === seq) {
+    if (state.partCoachAbort.get(partId) === controller) {
       state.partCoachLoading.delete(partId);
       state.partCoachStream.delete(partId);
       state.partCoachAbort.delete(partId);
@@ -2918,7 +2917,9 @@ export function attachEditorEvents() {
             return;
           }
         }
+        callbacks.onOutlineJump();
         const el = document.getElementById(`section-card-${secId}`);
+        revealThread(el);
         if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
         return;
       }
@@ -2985,7 +2986,8 @@ export function attachEditorEvents() {
   });
 
   // Input listeners (delegated; never replaces active input element)
-  root.addEventListener("input", (ev) => {
+  const commands = document.getElementById("gloss-menu");
+  const handleInput = (ev) => {
     const target = ev.target;
     const field = target.dataset.field;
     const paper = state.currentPaper;
@@ -2995,6 +2997,7 @@ export function attachEditorEvents() {
       paper.title = target.value;
       if (state.viewMode !== "outline") renderManuscriptPreview();
       if (!paper.title.trim()) {
+        state.editVersion++; // Even an invalid title is an edit during a paper switch.
         cancelAutosaveTimer(`paper-meta-${paper.id}`);
         setAutosaveStatus("Title required");
         return;
@@ -3004,8 +3007,13 @@ export function attachEditorEvents() {
           setAutosaveStatus("Title required");
           return;
         }
-        await api.updatePaper(paper.id, { title: paper.title });
-        await callbacks.onReloadPaperList();
+        const updated = await api.updatePaper(paper.id, { title: paper.title });
+        // The PATCH already returned the saved title. A second GET could fail
+        // independently and turn a successful write into a false close warning.
+        const item = state.papers.find((p) => p.id === paper.id);
+        if (item) item.title = updated.title;
+        const option = document.querySelector(`#paper-select option[value="${paper.id}"]`);
+        if (option) option.textContent = updated.title;
       });
       return;
     }
@@ -3149,10 +3157,18 @@ export function attachEditorEvents() {
       const immediate = isBoundaryTrigger(ev.data, val, target.selectionStart, ev.inputType || "");
       scheduleDebouncedCoach(partId, val, immediate);
     }
-  });
+  };
+  root.addEventListener("input", handleInput);
+  commands.addEventListener("input", handleInput);
 
-  // Action clicks (delegated)
-  root.addEventListener("click", async (ev) => {
+  // Both surfaces use the same save ordering and confirmation checks.
+  const handleCommand = async (ev) => {
+    const fold = ev.target.closest("[data-fold]");
+    if (fold) {
+      setFold(fold, fold.getAttribute("aria-expanded") === "true");
+      fold.focus();
+      return;
+    }
     const btn = ev.target.closest("[data-action]");
     if (!btn || !state.currentPaper) return;
     const action = btn.dataset.action;
@@ -3169,21 +3185,6 @@ export function attachEditorEvents() {
           reason: "missing_api_key",
           slot: btn.dataset.slot || null,
         });
-        return;
-      }
-
-      if (action === "open-parse-outline") {
-        callbacks.onOpenParseOutline();
-        return;
-      }
-
-      if (action === "open-diagnostics") {
-        callbacks.onOpenDiagnostics();
-        return;
-      }
-
-      if (action === "duplicate-paper") {
-        await callbacks.onDuplicatePaper(btn);
         return;
       }
 
@@ -3932,5 +3933,7 @@ export function attachEditorEvents() {
         showToast(err.message, "error");
       }
     }
-  });
+  };
+  root.addEventListener("click", handleCommand);
+  commands.addEventListener("click", handleCommand);
 }

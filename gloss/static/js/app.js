@@ -51,6 +51,7 @@ import {
 } from "./modals.js";
 import {
   clearAllCoachTimers,
+  discardPendingAutosaves,
   escapeHtml,
   findPartInPaper,
   flushPendingAutosaves,
@@ -67,6 +68,7 @@ import {
 } from "./workbench_helpers.js";
 
 let loadPaperToken = 0;
+let loadingPaper = false;
 let sweepPreviewToken = 0;
 let pollInFlight = false;
 
@@ -93,16 +95,65 @@ async function refreshPaperSelect(selectFirstIfMissing = false) {
   }
 }
 
-async function loadPaper(paperId, { resetDismissedRed = false, skipFlush = false } = {}) {
+async function loadPaper(paperId, options = {}) {
   const reqToken = ++loadPaperToken;
-  if (!skipFlush) {
-    await flushPendingAutosaves();
-    if (reqToken !== loadPaperToken) return;
+  loadingPaper = true;
+  try {
+    await fetchAndApplyPaper(paperId, reqToken, options);
+  } finally {
+    if (reqToken === loadPaperToken) loadingPaper = false;
   }
-  const switchingPaper = !state.currentPaper || state.currentPaper.id !== Number(paperId);
+}
+
+async function fetchAndApplyPaper(paperId, reqToken, { resetDismissedRed = false }) {
+  const select = document.getElementById("paper-select");
+  // The select changes before its event. Keep it on the actual document until
+  // the replacement is ready and the author has resolved any failed writes.
+  if (state.currentPaper && select) select.value = String(state.currentPaper.id);
+  const source = state.currentPaper;
+  const switchingPaper = !source || source.id !== Number(paperId);
+  const superseded = () => reqToken !== loadPaperToken || state.currentPaper !== source;
+  let tree;
+  for (let attempt = 0; ; attempt++) {
+    await flushPendingAutosaves();
+    if (superseded()) return;
+    const failed = state.failedSaves.size > 0;
+    if (failed && !window.confirm(
+      "Some edits could not be saved. Discard them and load the paper from disk? Cancel to keep editing and retry by changing the affected field."
+    )) return;
+
+    const version = state.editVersion;
+    try {
+      tree = await api.getPaper(paperId);
+    } catch (err) {
+      if (superseded()) return;
+      throw err;
+    }
+    if (superseded()) return;
+    if (version === state.editVersion && !hasPendingAutosaves() && (failed || !state.failedSaves.size)) {
+      if (failed) discardPendingAutosaves();
+      break;
+    }
+    if (switchingPaper) {
+      showToast("You continued editing. Your current paper is still open.", "info");
+      return;
+    }
+    // Do not lose a committed structural change or a completed background sweep.
+    // Retry once after a quiet interval. If the author is still working, use the
+    // existing idle refresh instead of repeatedly replacing an active textarea.
+    if (attempt > 0) {
+      state.pendingSweepReload = true;
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    if (superseded()) return;
+    if (isUserActivelyEditing() || state.failedSaves.size) {
+      state.pendingSweepReload = true;
+      return;
+    }
+  }
   clearAllCoachTimers();
   state.partCoachSeq.clear();
-  state.partCoachLoading.clear();
   state.partCoachHint.clear();
   state.pendingSweepReload = false;
   if (switchingPaper) {
@@ -135,16 +186,12 @@ async function loadPaper(paperId, { resetDismissedRed = false, skipFlush = false
     }
   }
 
-  const tree = await api.getPaper(paperId);
-  if (reqToken !== loadPaperToken) return;
-
   state.currentPaper = tree;
   syncPinnedReading(tree);
   if (switchingPaper || !state.activeScope) {
     state.activeScope = { scope_type: "paper", scope_id: tree.id };
   }
 
-  const select = document.getElementById("paper-select");
   if (select) select.value = String(tree.id);
 
   renderOutlineEditor();
@@ -180,7 +227,7 @@ function isUserActivelyEditing() {
   const tag = active.tagName;
   if (tag !== "TEXTAREA" && tag !== "INPUT") return false;
   const editorRoot = document.getElementById("outline-editor-root");
-  return Boolean(editorRoot && editorRoot.contains(active));
+  return Boolean(editorRoot?.contains(active) || active.closest("#paper-fields"));
 }
 
 function isModalOpen() {
@@ -219,9 +266,13 @@ async function duplicateCurrentPaper(triggerBtn = null) {
   try {
     await flushPendingAutosaves();
     if (!state.currentPaper || state.currentPaper.id !== sourcePaperId) return;
+    if (state.failedSaves.size) {
+      showToast("Save the current edits before duplicating this paper.", "error");
+      return;
+    }
     const cloned = await api.duplicatePaper(sourcePaperId, {});
     await refreshPaperSelect(false);
-    await loadPaper(cloned.id, { skipFlush: true });
+    await loadPaper(cloned.id);
     showToast(`Duplicated paper as "${cloned.title}".`, "success");
   } catch (err) {
     showToast(`Duplicate failed: ${err.message}`, "error");
@@ -484,13 +535,52 @@ function attachTablistArrowNav(containerSelector, tabSelector) {
     const nextTab = tabs[nextIdx];
     if (nextTab) {
       if (typeof nextTab.focus === "function") nextTab.focus();
-      if (typeof nextTab.click === "function") nextTab.click();
+      if (nextTab.dataset.viewMode) setViewMode(nextTab.dataset.viewMode);
+      else nextTab.click();
     }
   });
 }
 
+// A disclosure (not an ARIA menu): the panel also contains a select, tabs and form fields.
+function attachCommandMenu() {
+  const button = document.getElementById("gloss-menu-btn");
+  const menu = document.getElementById("gloss-menu");
+  const select = document.getElementById("paper-select");
+  const close = (restore = false) => {
+    menu.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+    if (restore) button.focus();
+  };
+  button.addEventListener("click", () => {
+    if (!menu.hidden) return close(true);
+    closeSweepPreviewPopover();
+    menu.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    menu.scrollTop = 0;
+    select.focus({ preventScroll: true });
+  });
+  // Restore focus before a command opens a modal or moves focus to the draft.
+  menu.addEventListener("click", (event) => {
+    if (event.target.closest("button")) close(true);
+  }, true);
+  select.addEventListener("change", () => close(true));
+  const outside = (event) => {
+    if (!menu.hidden && !menu.contains(event.target) && !button.contains(event.target)) close();
+  };
+  document.addEventListener("pointerdown", outside);
+  document.addEventListener("focusin", outside);
+  document.addEventListener("keydown", (event) => {
+    if (menu.hidden || event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    close(true);
+  }, true);
+}
+
 function setViewMode(mode) {
   state.viewMode = mode;
+  document.getElementById("view-label").textContent =
+    document.querySelector(`[data-view-mode="${mode}"]`).textContent.trim();
   if (mode === "manuscript" && state.companionMode !== "manuscript") {
     setCompanionMode("manuscript");
   }
@@ -547,14 +637,15 @@ async function pollSchedulerStatus() {
 
     if (
       state.pendingSweepReload &&
+      !loadingPaper &&
       state.currentPaper &&
       !hasPendingAutosaves() &&
+      !state.failedSaves.size &&
       state.partCoachLoading.size === 0 &&
       state.partQuoteChecking.size === 0 &&
       !isUserActivelyEditing() &&
       !isModalOpen()
     ) {
-      state.pendingSweepReload = false;
       await loadPaper(state.currentPaper.id, { resetDismissedRed: true });
     }
   } catch {
@@ -585,15 +676,16 @@ async function initApp() {
   configureEditorCallbacks({
     onReloadPaper: async (paperId) => loadPaper(paperId),
     onReloadPaperList: async (selectFirst = false) => refreshPaperSelect(selectFirst),
-    onDuplicatePaper: async (btn) => duplicateCurrentPaper(btn),
     onOpenLibraryForScope: (scope, filterPartId) => openLibraryDrawer(scope, filterPartId),
     onOpenLibrarySuggestions: (partId, preloaded) =>
       openLibrarySuggestionsForPart(partId, preloaded),
     onOpenLibraryVerifyQuote: (docId, quote) => openLibraryVerifyQuote(docId, quote),
     onOpenSettings: () => openSettingsModal(),
     onOpenApiKeyPrompt: (opts) => openApiKeyPromptModal(opts),
-    onOpenParseOutline: () => openParseOutlineModal(),
-    onOpenDiagnostics: () => openDiagnosticsModal(),
+    onOutlineJump: () => {
+      if (state.viewMode === "manuscript") setViewMode("outline");
+      if (window.innerWidth <= 960) document.getElementById("navigator-rail").classList.add("collapsed");
+    },
     onFocusModeChanged: (enabled) => {
       if (enabled && state.viewMode === "manuscript") {
         setViewMode("outline");
@@ -704,9 +796,21 @@ async function initApp() {
   attachManuscriptEvents();
   attachModalEvents();
 
+  // The native host pauses window close until debounced and in-flight writes settle.
+  const host = window.chrome?.webview;
+  host?.addEventListener("message", async ({ data }) => {
+    const request = typeof data === "string" && data.match(/^gloss:close:([0-9]+)$/);
+    if (!request) return;
+    await flushPendingAutosaves();
+    const invalidTitle = [...document.querySelectorAll('.paper-title-input, .section-title-input')]
+      .some((input) => !input.value.trim());
+    const status = state.failedSaves.size || invalidTitle ? "unsaved" : "saved";
+    host.postMessage(`gloss:${request[1]}:${status}`);
+  });
+
   // Warn before page unload when unsaved debounced/in-flight autosaves exist
   window.addEventListener("beforeunload", (ev) => {
-    if (hasPendingAutosaves()) {
+    if (hasPendingAutosaves() || state.failedSaves.size) {
       ev.preventDefault();
       ev.returnValue = "";
     }
@@ -717,14 +821,19 @@ async function initApp() {
     document.getElementById("navigator-rail")?.classList.add("collapsed");
   }
 
-  // Topbar bindings
+  attachCommandMenu();
   document.getElementById("toggle-nav-btn")?.addEventListener("click", () => {
     document.getElementById("navigator-rail")?.classList.toggle("collapsed");
   });
 
   document.getElementById("paper-select")?.addEventListener("change", async (ev) => {
     const pid = Number(ev.target.value);
-    if (pid) await loadPaper(pid);
+    if (!pid) return;
+    try {
+      await loadPaper(pid);
+    } catch (err) {
+      showToast(`Could not open the paper: ${err.message}`, "error");
+    }
   });
 
   document.getElementById("new-paper-btn")?.addEventListener("click", () => openNewPaperModal());
@@ -920,7 +1029,10 @@ async function initApp() {
 
   document.getElementById("toggle-library-btn")?.addEventListener("click", () => {
     if (state.libraryDrawerOpen) closeLibraryDrawer();
-    else openLibraryDrawer();
+    else {
+      openLibraryDrawer();
+      document.getElementById("close-library-btn")?.focus();
+    }
   });
 
   document.getElementById("api-key-status-btn")?.addEventListener("click", () => {

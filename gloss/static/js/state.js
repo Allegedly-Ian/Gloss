@@ -61,6 +61,8 @@ export const state = {
   autosaveTimers: new Map(), // string key -> { timerId, fn }
   autosaveInFlight: new Map(), // string key -> Promise<void>
   autosaveGeneration: 0,
+  editVersion: 0, // Also counts programmatic edits such as inserted quotations.
+  failedSaves: new Set(), // A successful, unrelated save must not mask an error.
 };
 
 export function escapeHtml(str) {
@@ -88,7 +90,7 @@ export function showToast(message, kind = "info", durationMs = 4200) {
 export function setAutosaveStatus(label) {
   if (typeof document === "undefined") return;
   const el = document.getElementById("autosave-indicator");
-  if (el) el.textContent = label;
+  if (el) el.textContent = label === "Saved" && state.failedSaves.size ? "Save error" : label;
 }
 
 export function setCompanionMode(mode) {
@@ -456,9 +458,11 @@ function launchAutosaveTask(key, fn, gen = state.autosaveGeneration) {
       if (gen !== state.autosaveGeneration) return;
       try {
         await fn();
+        if (gen === state.autosaveGeneration) state.failedSaves.delete(key);
       } catch (err) {
         if (gen !== state.autosaveGeneration) return;
         hadError = true;
+        state.failedSaves.add(key);
         setAutosaveStatus("Save error");
         showToast(`Autosave failed: ${err.message}`, "error");
       }
@@ -476,6 +480,7 @@ function launchAutosaveTask(key, fn, gen = state.autosaveGeneration) {
 }
 
 export function scheduleAutosave(key, fn, delayMs = AUTOSAVE_DEBOUNCE_MS) {
+  state.editVersion++;
   const gen = state.autosaveGeneration;
   setAutosaveStatus("Saving…");
   if (state.autosaveTimers.has(key)) {
@@ -541,6 +546,7 @@ export async function flushPendingAutosaves() {
 
 export function discardPendingAutosaves() {
   state.autosaveGeneration += 1;
+  state.failedSaves.clear();
   for (const entry of state.autosaveTimers.values()) {
     globalThis.clearTimeout(entry.timerId);
   }
@@ -557,6 +563,7 @@ export function clearAllCoachTimers() {
     ctrl.abort();
   }
   state.partCoachAbort.clear();
+  state.partCoachLoading.clear();
   state.partCoachStream.clear();
 }
 

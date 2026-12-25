@@ -11,11 +11,34 @@ Gloss turns a structured three-tier philosophical outline — **Sections** (each
 - **Structured Outline Tooling & Non-Destructive Revisions**: 3 built-in physics-to-metaphysics templates (`Templates`), Markdown/JSON import, Raw-Outline Parser (`Parse Notes`, `POST /api/papers/{id}/parse-outline`), atomic Split/Merge/Bridge & cross-paragraph Move, Paper duplication, and automatic `part_revisions` snapshots with non-destructive restore.
 - **Coherent Section & Paper Batch Example Generation** passing sibling Part jobs/examples and enclosing Section paragraph structure so generated 1–3 sentence examples flow cleanly across each paragraph and section.
 - **Paper Argument-Chain Diagnostics** auditing a paper deterministically (zero LLM calls) for Parts over 3 sentences, dirty/ungraded drafted Parts, unverified direct quotations, Red/Yellow accuracy blockers, and Paragraphs with incomplete rollup.
-- **Zero-dependency architecture**: Python 3.11+ standard library backend (SQLite + `http.server`) and zero-build ES2022 browser frontend, with Clean & Annotated Markdown, standalone LaTeX (`.tex`), and JSON export.
+- **Zero-dependency browser edition**: Python 3.11+ standard library backend (SQLite + `http.server`) and zero-build ES2022 browser frontend, with Clean & Annotated Markdown, standalone LaTeX (`.tex`), and JSON export.
 
 ---
 
-## Requirements & Quickstart
+## Windows desktop (x64)
+
+1. Extract **Gloss-Windows-x64.zip** using **Extract All**. Keep the files together.
+2. Open the extracted **Gloss** folder and double-click **Gloss.exe**. No terminal, Python install, or separate browser tab is needed. You can create a shortcut to the EXE.
+3. Choose **Skip for now (outline only)** to write without a model key. Open the **•••** menu at the top right for papers, views, readings, exports, and settings. **Paper details & tools** contains the author, thesis, example generation and deletion controls.
+
+The portable app targets Windows 10/11 x64 with .NET Framework 4.8 and the [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Both are normally present on updated systems. The build is unsigned; Windows may show an unknown-publisher warning. Use only a copy from a source you trust.
+
+The desktop window starts its own loopback service on a free port, waits for pending autosaves on normal close, and stops the service. It uses the same database location as the browser edition: normally `%USERPROFILE%\.local\share\gloss`, outside the program folder. The same environment overrides apply. **Do not run both editions on the same papers at once.** Back up this folder with Gloss closed; it can contain credentials. Windows uses inherited folder permissions, not Unix `0600` modes. Remembered keys are stored unencrypted; use session-only storage on a shared computer. WebView2's separate browser profile lives under `%LOCALAPPDATA%\Gloss\WebView2`.
+
+### Working in the outline
+
+- Edit the paper title, section titles, jobs and drafts in place. **Tools** beside a section, paragraph or part reveals its actions.
+- Click the **−** beside a heading or anywhere along its thread line to fold the branch. **+** reopens it. Tab to the heading and press **Space** or **Enter** for the same action.
+- Closing a section keeps its paragraphs' and parts' fold choices. Jumping to a part opens just the path to that draft. Folds last while the paper is open, survive structural edits and never change the manuscript or export.
+- Use the sidebar icon to hide the navigator. The bottom bar shows autosave and sweep status. **Escape** closes the command menu and returns focus to its button.
+
+### Building the Windows ZIP
+
+From a clean source checkout with Python 3.11+ and the .NET SDK (8 or later) on PATH, run `python desktop/build.py`. This downloads checksum-pinned CPython for Windows, WebView2 SDK components and .NET Framework reference assemblies, cross-compiles the x64 host and writes `dist/Gloss-Windows-x64.zip`. Only the desktop build needs these extra tools. No local data files should be placed in the source directories.
+
+On Windows, `python desktop/smoke.py dist/Gloss-Windows-x64.zip` checks the embedded interpreter, HTTP assets, edit, stop and restart against disposable data. Run `./desktop/window-smoke.ps1 dist/Gloss-Windows-x64.zip` in PowerShell to open the actual application and check window shutdown on an idle desktop with no other Gloss instance. For optional real-browser tests, install Playwright in a test environment, run `python -m playwright install chromium`, then `python -m tests.browser_workspace`.
+
+## Requirements & Quickstart (browser edition)
 
 - **Python**: 3.11 or newer (standard library only — no `pip install`, no virtual environment, and no Node.js build step required).
 - **Browser**: Any modern browser supporting ES2022 modules.
@@ -30,9 +53,9 @@ By default, Gloss binds to `http://127.0.0.1:8765`, initializes a SQLite databas
 
 When launching Gloss interactively in a terminal (`stdin` and `stdout` are TTYs) and an active model slot lacks an API key, Gloss offers a masked startup prompt (`getpass`) so you can paste a key immediately (choosing local `0600` storage or session-only memory storage) or press **Enter** to skip. Non-TTY/piped launches, `--no-prompt`, and `--quiet` skip the terminal prompt automatically and never block.
 
-Open `http://127.0.0.1:8765` in your browser to start writing. If an active model slot still lacks an API key, Gloss automatically opens a focused **API Key Setup** modal where you can choose a provider, paste a masked key, pick **Remember locally on this machine (0600)** or **Session only (in memory)**, or click **Skip for now (outline only)** — and a **Set API Key** button remains visible in the top bar (and opens on demand whenever an AI action reports `missing_api_key`) until active slots are configured.
+Open `http://127.0.0.1:8765` in your browser to start writing. If an active model slot still lacks an API key, Gloss automatically opens a focused **API Key Setup** modal where you can choose a provider, paste a masked key, pick **Remember locally on this machine (0600)** or **Session only (in memory)**, or click **Skip for now (outline only)** — and **Set API Key** stays available in the **•••** menu (and opens on demand whenever an AI action reports `missing_api_key`) until active slots are configured.
 
-### Local Storage & Security Defaults
+### Local Storage & Security Defaults (permission modes are for Unix)
 
 - **Data directory**: Created with `0700` permissions outside the repository tree (`$XDG_DATA_HOME/gloss` or `~/.local/share/gloss`, overridable via `--data-dir` or `GLOSS_DATA_DIR`).
 - **`--db` / `GLOSS_DB_PATH` without `--data-dir` / `GLOSS_DATA_DIR`**: In `resolve_data_paths()`, passing a file-backed `--db` (or `GLOSS_DB_PATH`) without an explicit `--data-dir` / `GLOSS_DATA_DIR` derives the data directory (where `secrets.json` is stored) from the resolved parent directory of `--db`. If that parent directory already existed (for example `/tmp` or `$HOME`), Gloss preserves its existing directory permissions instead of running `chmod 0700` on it; if Gloss creates the parent directory, it sets `0700`. Passing `--db :memory:` (or `GLOSS_DB_PATH=:memory:`) without `--data-dir` / `GLOSS_DATA_DIR` keeps SQLite in memory while storing `secrets.json` in the default `$XDG_DATA_HOME/gloss` (or `~/.local/share/gloss`, `0700`) directory. When both `--data-dir` and `--db` are passed, `secrets.json` is placed inside `--data-dir` (`0700`) and SQLite uses `--db`.
@@ -71,7 +94,7 @@ Gloss integrates natively with a Streamable HTTP PDF Library MCP server (protoco
 
 ### Configuring in Settings
 
-1. Click **Settings** in the top bar and scroll to **PDF Library MCP Server (OAuth 2.1 + PKCE)**.
+1. Choose **••• → Settings** and scroll to **PDF Library MCP Server (OAuth 2.1 + PKCE)**.
 2. Enter your **Library Server Base URL** (for example `https://library.example.org` — trailing slashes and `/mcp` suffixes are normalized automatically).
 3. Provide **either**:
    - **Library Password** (recommended for OAuth 2.1 PKCE): Gloss automatically runs OAuth 2.1 authorization server metadata discovery (`/.well-known/oauth-authorization-server`), Dynamic Client Registration (`/register`) with redirect URI `http://127.0.0.1/gloss/oauth/callback`, PKCE `S256` authorization and `/login` submission, and `/token` exchange. Access and refresh tokens are stored in `secrets.json` (`0600`) and refreshed automatically when expiring.
@@ -115,7 +138,7 @@ Open **Settings** (or `PUT /api/settings`) to configure:
 
 - **Custom Base URLs**: Each slot accepts an optional `http://` or `https://` `base_url` override (for OpenAI-compatible gateways or proxies; trailing `/v1` or `/v1beta` segments are normalized automatically).
 - **Hourly Scheduler Controls**: Toggle `scheduler_enabled` and set `scheduler_interval_seconds` (default `3600`, minimum `1`) in Settings. Saving unrelated settings does not reset the hourly countdown timer or tear down an active MCP session. Only drafted Parts whose content/job/readings hash has changed since `last_graded_hash` are re-graded.
-- **Secret Handling & Ephemeral Keys**: Leaving an API key or masked placeholder (`••••••••1234`) unchanged preserves the current key; submitting an explicit empty string clears it. `PUT /api/settings` accepts an optional `persist` boolean (default `true`): `persist: true` writes API keys to `secrets.json` (`0600`), while `persist: false` (or launching Gloss with `--ephemeral-keys`) keeps API keys strictly in process memory for the current session without writing them to disk. `GET /api/settings` exposes `frontier_configured`, `fast_configured`, `needs_api_key_prompt`, and `ephemeral_only` (with all secrets masked) so the browser UI can prompt automatically on startup or via the top-bar **Set API Key** button.
+- **Secret Handling & Ephemeral Keys**: Leaving an API key or masked placeholder (`••••••••1234`) unchanged preserves the current key; submitting an explicit empty string clears it. `PUT /api/settings` accepts an optional `persist` boolean (default `true`): `persist: true` writes API keys to `secrets.json` (`0600`), while `persist: false` (or launching Gloss with `--ephemeral-keys`) keeps API keys strictly in process memory for the current session without writing them to disk. `GET /api/settings` exposes `frontier_configured`, `fast_configured`, `needs_api_key_prompt`, and `ephemeral_only` (with all secrets masked) so the browser UI can prompt automatically on startup or via **••• → Set API Key**.
 
 ---
 
@@ -137,12 +160,12 @@ Gloss maintains a `part_revisions` table (additive SQLite migration to schema ve
 
 ### 3. Coherent Section & Paper Batch Example Generation
 
-- Use **Gen Examples** (missing only, `only_missing=true` by default) or **Regen All** (`only_missing=false`) at the Section header (`POST /api/sections/{id}/generate-examples`) or Paper header (`POST /api/papers/{id}/generate-examples`).
+- Use **Gen Examples** (missing only, `only_missing=true` by default) or **Regen All** (`only_missing=false`) under Section **Tools** (`POST /api/sections/{id}/generate-examples`) or **••• → Paper details & tools** (`POST /api/papers/{id}/generate-examples`).
 - Each generated 1–3 sentence example receives the paper thesis, section job, enclosing section paragraph structure, and sibling Part jobs and examples so examples maintain argumentative continuity across paragraphs and sections without duplicating neighboring Parts.
 
 ### 4. Paper Argument-Chain Diagnostics
 
-- Click **Diagnostics** in the top bar or press `Alt+D` (`GET /api/papers/{id}/diagnostics`) for an instant zero-LLM structural audit reporting overall `health` (`clean`, `warning`, or `blocked`), `ready_to_export`, and five actionable categories with direct **Jump** links to each Part:
+- Choose **••• → Diagnostics** or press `Alt+D` (`GET /api/papers/{id}/diagnostics`) for an instant zero-LLM structural audit reporting overall `health` (`clean`, `warning`, or `blocked`), `ready_to_export`, and five actionable categories with direct **Jump** links to each Part:
   1. **Over 3-Sentence Budget**: Parts exceeding the 1–3 sentence limit.
   2. **Stale / Ungraded Drafts**: Drafted Parts whose hash is dirty since `last_graded_hash` (or never graded).
   3. **Unverified Direct Quotations**: Direct quotes (`>= 20` characters) lacking an `exact` or `near` PDF Library verification match.
@@ -178,7 +201,7 @@ All shortcuts work across Linux, Windows, and macOS (using physical key codes fo
 
 ## Running Tests & Verification
 
-All tests run offline using Python's `unittest` framework, temporary directories via `tempfile.TemporaryDirectory()`, and built-in mock HTTP/MCP/LLM servers (no live API keys or network access required):
+The core tests run offline using Python's `unittest` framework, temporary directories via `tempfile.TemporaryDirectory()`, and built-in mock HTTP/MCP/LLM servers (no live API keys or network access required):
 
 ```bash
 # 1. Bytecode compile check across backend and tests

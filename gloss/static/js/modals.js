@@ -232,8 +232,8 @@ export async function openApiKeyPromptModal({
               ${localDisabled}
             />
             <span>
-              <strong>Remember locally on this machine (0600)</strong>
-              <span class="key-persist-desc">Saved to <code>secrets.json</code> with owner-only <code>0600</code> permissions.</span>
+              <strong>${window.chrome?.webview ? "Remember locally on this machine" : "Remember locally on this machine (0600)"}</strong>
+              <span class="key-persist-desc">Saved unencrypted in <code>secrets.json</code> in your Gloss data folder.</span>
             </span>
           </label>
           <label class="key-persist-option" for="key-persist-session">
@@ -291,7 +291,7 @@ export async function openApiKeyPromptModal({
     state.apiKeyPromptDismissed = true;
     closeModal();
     showToast(
-      "Continuing in outline-only mode. Click 'Set API Key' in the top bar anytime.",
+      "Continuing in outline-only mode. Choose 'Set API Key' in the Gloss menu anytime.",
       "info"
     );
   });
@@ -327,7 +327,7 @@ export async function openApiKeyPromptModal({
       if (modalGenAtOpen === modalGeneration) closeModal();
       const label = getProviderLabel(chosenProvider);
       if (persist) {
-        showToast(`Saved ${label} API key locally (0600).`, "success");
+        showToast(`Saved ${label} API key locally.`, "success");
       } else {
         showToast(`Set ${label} API key for this session only (in memory).`, "success");
       }
@@ -443,7 +443,7 @@ export async function openSettingsModal() {
       </div>
 
       <div class="form-section">
-        <h3 class="form-section-title">3. Provider API Keys (Stored Locally with 0600 Permissions or Session Only)</h3>
+        <h3 class="form-section-title">3. Provider API Keys (Local File or Session Only)</h3>
         ${renderKeyField("gemini", "Google Gemini")}
         ${renderKeyField("anthropic", "Anthropic")}
         ${renderKeyField("openai", "OpenAI / Compatible")}
@@ -458,7 +458,7 @@ export async function openSettingsModal() {
             <span>${
               settings.ephemeral_only
                 ? "Session only (in memory) — locked by --ephemeral-keys"
-                : "Remember newly entered API keys locally on this machine (0600)"
+                : "Remember newly entered API keys in the local secrets.json file"
             }</span>
           </label>
         </div>
