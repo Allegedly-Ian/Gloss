@@ -48,6 +48,18 @@ function resetClientState() {
   state.partCoachSeq.clear();
 }
 
+test("cancelling all coaching releases loading markers along with the streams", () => {
+  const controller = new AbortController();
+  state.partCoachAbort.set(7, controller);
+  state.partCoachLoading.add(7);
+  state.partCoachStream.set(7, { mode: "stream" });
+  clearAllCoachTimers();
+  assert.equal(controller.signal.aborted, true);
+  assert.equal(state.partCoachAbort.size, 0);
+  assert.equal(state.partCoachStream.size, 0);
+  assert.equal(state.partCoachLoading.size, 0);
+});
+
 function sleep(ms) {
   return new Promise((resolve) => {
     globalThis.setTimeout(resolve, ms);
